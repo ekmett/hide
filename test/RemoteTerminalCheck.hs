@@ -195,7 +195,9 @@ packetChecks=unless (os=="mingw32") $ bracket temporary removePathForcibly $ \ro
           "name" .= (name::T.Text),"row" .= ([2,3,20,1]::[Int]),"view" .= ([1,2,3]::[Int])])
         rows=replicate 12 (toJSON ([]::[Value]))
         frame=P.BinaryPacket (BL.toStrict (P.framePacket True [] rows ["size" .= ([40,12]::[Int]),"bindings" .= ([]::[(T.Text,T.Text)])]))
-    writeFile helper "#!/bin/sh\nprintf '%s\\000' \"$@\" > \"$THC_TERMINAL_EXPORT_ARGS\"\n/bin/cp \"$2\" \"$THC_TERMINAL_EXPORT_SNAPSHOT\"\nexec /bin/sleep 60\n"
+    -- Publish only after cp closes the snapshot; file existence alone does not
+    -- mean a concurrently written copy is ready for the exact-byte assertion.
+    writeFile helper "#!/bin/sh\nprintf '%s\\000' \"$@\" > \"$THC_TERMINAL_EXPORT_ARGS\"\n/bin/cp \"$2\" \"$THC_TERMINAL_EXPORT_SNAPSHOT.pending\" && /bin/mv \"$THC_TERMINAL_EXPORT_SNAPSHOT.pending\" \"$THC_TERMINAL_EXPORT_SNAPSHOT\"\nexec /bin/sleep 60\n"
     permissions<-getPermissions helper
     setPermissions helper permissions {executable=True}
     setEnv "HOME" root
