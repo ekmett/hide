@@ -71,6 +71,15 @@ checks=bracket temporary removePathForcibly $ \root -> do
     Left reason->check "missing provider gives actionable guidance without launch details"
       (reason=="ACP provider executable could not be found or started. Check Executable in Options > Agents on the host running Hide.")
     Right unexpected->driverStop unexpected >> error "missing provider started"
+  let unauthenticated=launch {environment=("AUTH_REQUIRED","yes"):environment launch}
+  loginRequired<-startChild unauthenticated [] "" denyPermission request emit
+  case loginRequired of
+    Left reason->check "authentication failure gives guidance without provider error details"
+      (reason=="ACP provider requires authentication. Sign in using the agent's own tools on the host running Hide, then retry.")
+    Right unexpected->driverStop unexpected >> error "provider started without authentication"
+  attempts<-logs
+  check "authentication failure ends acquisition after session/new"
+    (map (field "method") attempts==[Just ("initialize"::T.Text),Just "session/new"])
   let launcher = startChild launch [] "" denyPermission
   (currentChoices, releasesCapacity) <- bracket (newAgentHub (HubLimits 1 0) launcher) closeAgentHub $ \hub -> do
     ident <- spawnAgent hub Human spec {spawnModel=Just "model-b",spawnEffort=Just "high"} >>= right "configured child"
@@ -401,6 +410,8 @@ fixture=unlines
   , " m=json.loads(line); log.write(json.dumps(m)+'\\n'); method=m.get('method'); p=m.get('params',{}); i=m.get('id')"
   , " if method=='initialize': reply(i,{'protocolVersion':1,'_meta':{'steering':{'supported':os.environ.get('STEER')=='yes'}},'agentCapabilities':{'loadSession':os.environ.get('RESUME')=='load','sessionCapabilities':dict(([('fork',{})] if os.environ.get('FORK')=='yes' else [])+([('resume',{})] if os.environ.get('RESUME')=='resume' else []))}})"
   , " elif method=='session/new':"
+  , "  if os.environ.get('AUTH_REQUIRED')=='yes':"
+  , "   send({'id':i,'error':{'code':-32000,'message':'private login details','data':{'token':'private auth token'}}}); continue"
   , "  servers=p['mcpServers']; reply(i,{'sessionId':sid,'configOptions':options()})"
   , "  if os.environ.get('STARTUP_UPDATES')=='yes': selected['model-id']='model-b'; update({'sessionUpdate':'config_option_update','configOptions':options()}); update({'sessionUpdate':'usage_update','used':42,'size':100})"
   , " elif method=='session/fork': sid=p['sessionId'] if os.environ.get('REUSE')=='yes' else 'private-fork-key'; reply(i,{'sessionId':sid,'configOptions':options()})"

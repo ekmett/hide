@@ -48,7 +48,9 @@ path or a command on Hide's PATH. Put any adapter or stdio flags in
 Open **Tools > Conversation** and send a short query. Hide negotiates ACP
 protocol version 1, opens a session and streams replies into the conversation.
 If the provider cannot be found, check the executable and PATH on the host
-running Hide. Fork, resume, model controls and steering depend on the
+running Hide. If the agent reports that authentication is required, sign in
+using its own tools on that host, then retry your query. Fork, resume, model
+controls and steering depend on the
 capabilities that the adapter advertises. See the
 [provider integration contract](design/haskell-plugins.md#provider-acquisition-and-delivery)
 to integrate a different transport into the editor.

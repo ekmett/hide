@@ -353,6 +353,7 @@ pump runtime=do
     handle (A.Response ident result) = mask $ \restore->do
       correlated<-withMVar (pending runtime) (pure . M.lookup ident)
       forM_ correlated $ \(method,reply)->do
+        let openingSession=method `elem` ["session/new","session/fork","session/load","session/resume"]
         -- Correlation remains installed while the pump prepares completion. The
         -- active turn prevents a new prompt; cancellation takes only metadata.
         completed<-restore $ do
@@ -361,7 +362,7 @@ pump runtime=do
             forM_ (M.toList tails) (\(kind,text)->emitChunk runtime kind text False)
           -- Establish the session before waking setup, so adjacent updates use
           -- the same opening response. Framing/publication runs outside pending.
-          when (method `elem` ["session/new","session/fork","session/load","session/resume"]) $ case result of
+          when openingSession $ case result of
             Right value->case field "sessionId" value <|> (if method `elem` ["session/load","session/resume"] then parentKey runtime else Nothing) of
               Just sid | not (T.null sid),T.length sid<=4096,not (T.any (<' ') sid),
                 method/="session/fork" || Just sid/=parentKey runtime,
@@ -381,7 +382,12 @@ pump runtime=do
             let redact original=foldr (\key->T.replace key "[private]") original keys
             pure (either (const (Left "ACP request failed.")) (\replyValue->Right (object ["text" .= text,"truncated" .= truncated,
               "stopReason" .= fmap redact (field "stopReason" replyValue::Maybe Text)])) result)
-            else pure (either (const (Left "ACP request failed.")) Right result)
+            else pure $ case result of
+              Left rpcFailure
+                | openingSession && field "code" rpcFailure==Just (-32000::Int)->
+                    Left "ACP provider requires authentication. Sign in using the agent's own tools on the host running Hide, then retry."
+                | otherwise->Left "ACP request failed."
+              Right response->Right response
           prepared<-evaluate (force value)
           when (method=="session/prompt") $ do
             current<-readIORef (activeTurn runtime)
