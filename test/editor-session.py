@@ -263,10 +263,21 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         expect_text(display, 'Copy Location')
         def shortcut_hit():
             for y, row in enumerate(display.rows):
-                for x, fg, _, chunks in row or []:
-                    text=''.join(chunk if isinstance(chunk,str) else chunk[0] for chunk in chunks)
-                    if fg == 0xaa0000 and '⌥⇧⌘U' in text:
-                        return x+2, y
+                start, end, shortcut = None, None, ''
+                for x, fg, _, _, chunks in row or []:
+                    if fg != 0xaa0000:
+                        start, end, shortcut = None, None, ''
+                        continue
+                    if x != end:
+                        start, shortcut = x, ''
+                    # Wide glyphs can occupy separate spans. Use their cell
+                    # widths to identify one contiguous painted shortcut.
+                    for chunk in chunks:
+                        shortcut += chunk if isinstance(chunk, str) else chunk[0]
+                    end = x + sum(len(chunk) if isinstance(chunk, str) else chunk[1]
+                                  for chunk in chunks)
+                    if shortcut == '⌥⇧⌘U':
+                        return start + 2, y
         if not shortcut_hit():
             display.until('frame', lambda _: shortcut_hit() is not None)
         x, y = shortcut_hit()

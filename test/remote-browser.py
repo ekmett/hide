@@ -139,7 +139,7 @@ with tempfile.TemporaryDirectory(prefix='thc-remote-browser-') as directory:
             assert set(exported)=={'type','purpose','name','row','view'},exported
             assert exported['type']=='download' and exported['purpose']=='file-export' and exported['name']==saved.name,exported
             assert len(exported['row'])==4 and exported['row'][2]>0 and exported['row'][3]==1,exported
-            assert len(exported['view'])==13 and all(isinstance(value,int) for value in exported['view']),exported
+            assert len(exported['view'])==20 and all(isinstance(value,int) for value in exported['view']),exported
             kind,blob=ws.read();assert kind==2 and blob==saved_bytes
             assert saved.read_bytes()==saved_bytes and source.read_text()=='remote λ\n'
             assert not display.meta['dirty'],display.meta
