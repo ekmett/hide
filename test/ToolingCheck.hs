@@ -950,7 +950,14 @@ commandChecks = bracket temporary removePathForcibly $ \root -> do
         -- Completion must return promptly and retain queued replies meanwhile.
         threadDelay 30000
         writeUtf8 (root </> "pipeline-drain-release") ""
-      check "pipelined command response follows all edit adoptions" (activeText pipelined==expected && field "succeeded" pipelineResult==Just success && field "commandSucceeded" pipelineResult==Just commandSucceeded && field "appliedBatches" pipelineResult==Just (batches::Int) && field "partial" pipelineResult==Just (not success))
+      check ("pipelined command response follows all edit adoptions ("++T.unpack title++")\n"++
+             "  text matches="++show (activeText pipelined==expected)++
+             ", active length="++show (T.length (activeText pipelined))++", expected length="++show (T.length expected)++"\n"++
+             "  succeeded: actual="++show (field "succeeded" pipelineResult::Maybe Bool)++", expected="++show success++"\n"++
+             "  commandSucceeded: actual="++show (field "commandSucceeded" pipelineResult::Maybe Bool)++", expected="++show commandSucceeded++"\n"++
+             "  appliedBatches: actual="++show (field "appliedBatches" pipelineResult::Maybe Int)++", expected="++show batches++"\n"++
+             "  partial: actual="++show (field "partial" pipelineResult::Maybe Bool)++", expected="++show (not success))
+        (activeText pipelined==expected && field "succeeded" pipelineResult==Just success && field "commandSucceeded" pipelineResult==Just commandSucceeded && field "appliedBatches" pipelineResult==Just (batches::Int) && field "partial" pipelineResult==Just (not success))
       do
         _<-marker tooling pipelined (T.unpack title<>"-acks.json")
         observed<-eitherDecodeStrict' <$> BS.readFile (root </> T.unpack title<>"-acks.json") >>= either error pure
