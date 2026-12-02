@@ -65,6 +65,12 @@ checks=bracket temporary removePathForcibly $ \root -> do
       emit (ProviderUsage used size)=modifyIORef' events (++[("usage",object ["used" .= used,"size" .= size])])
       emit (ProviderCapabilities caps)=modifyIORef' events (++[("capabilities",String (T.pack (show caps)))])
       emit ProviderClosed=pure ()
+  let missing=ProviderLaunch (root </> "missing-provider") ["private-argument"] [("TOKEN","private-value")]
+  unavailable<-startChild missing [] "" denyPermission request emit
+  case unavailable of
+    Left reason->check "missing provider gives actionable guidance without launch details"
+      (reason=="ACP provider executable could not be found or started. Check Executable in Options > Agents on the host running Hide.")
+    Right unexpected->driverStop unexpected >> error "missing provider started"
   let launcher = startChild launch [] "" denyPermission
   (currentChoices, releasesCapacity) <- bracket (newAgentHub (HubLimits 1 0) launcher) closeAgentHub $ \hub -> do
     ident <- spawnAgent hub Human spec {spawnModel=Just "model-b",spawnEffort=Just "high"} >>= right "configured child"

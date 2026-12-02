@@ -23,7 +23,7 @@ import Control.Concurrent.Async (Async, async, cancel)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.DeepSeq (force)
-import Control.Exception (evaluate, Exception, SomeException, SomeAsyncException, fromException, throwIO, try, mask, mask_, onException, finally)
+import Control.Exception (evaluate, Exception, SomeException, SomeAsyncException, fromException, throwIO, try, catch, mask, mask_, onException, finally)
 import Control.Monad (forM, forM_, unless, void, when)
 import Data.Aeson
 import qualified Data.Aeson.Key as K
@@ -39,6 +39,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Vector as V
 import System.Directory (canonicalizePath)
+import System.IO.Error (isDoesNotExistError)
 import System.Timeout (timeout)
 import qualified Hide.ACP as A
 import Hide.Plugin.Agent
@@ -80,7 +81,10 @@ startACPProvider :: StartAgentProvider
 startACPProvider kind _identity launch endpoints context host request emit=safely $ mask $ \restore -> do
   unless (T.length context<=65536) (raise "Initial agent context exceeds 65536 characters.")
   root<-canonicalizePath (spawnDirectory (startSpec request))
-  client<-A.startClient launch root
+  client<-A.startClient launch root `catch` \err ->
+    if isDoesNotExistError err
+      then raise "ACP provider executable could not be found or started. Check Executable in Options > Agents on the host running Hide."
+      else throwIO err
   runtime<-Runtime client <$> newMVar M.empty <*> newTVarIO True <*> newTVarIO False <*> newIORef False
     <*> newIORef Nothing <*> pure (startResume request <|> (sourceSessionKey <$> startSource request)) <*> pure bearerKeys <*> pure emit <*> pure host
     <*> newMVar [] <*> newTVarIO 0 <*> newEmptyMVar <*> newIORef Null <*> newMVar () <*> newIORef (startResume request==Nothing) <*> newIORef ("",False) <*> newIORef M.empty <*> newIORef Null <*> pure kind <*> newIORef Nothing <*> pure root <*> newMVar False

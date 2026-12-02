@@ -37,6 +37,22 @@ Settings remain in the user's legacy `thc-edit` configuration directory. In a re
 session, configure the provider on the remote host, where it runs beside the
 project.
 
+### Use another ACP agent
+
+Install and authenticate that agent's ACP stdio executable or adapter on the
+host running Hide. In **Options > Agents**, set **Executable** to its absolute
+path or a command on Hide's PATH. Put any adapter or stdio flags in
+**Arguments** as separate JSON strings, and any required overrides in
+**Environment**. The provider starts in the conversation's project directory.
+
+Open **Tools > Conversation** and send a short query. Hide negotiates ACP
+protocol version 1, opens a session and streams replies into the conversation.
+If the provider cannot be found, check the executable and PATH on the host
+running Hide. Fork, resume, model controls and steering depend on the
+capabilities that the adapter advertises. See the
+[provider integration contract](design/haskell-plugins.md#provider-acquisition-and-delivery)
+to integrate a different transport into the editor.
+
 ## Send a query
 
 Open **Tools > Conversation** (**Ctrl+Shift+C**, or **⇧⌘C** on macOS)

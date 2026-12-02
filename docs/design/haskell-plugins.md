@@ -847,6 +847,23 @@ child conversations. `Hide.AgentUI.plugin` supplies the ACP implementation.
 existing Conversation and AgentRuntime owners. Missing contributions refuse
 startup; restored transcripts and drafts remain readable.
 
+To use another ACP stdio agent, set its executable, arguments and environment
+in [Options > Agents](../conversations.md#use-another-acp-agent). The existing
+`Hide.AgentACP.startACPProvider` uses that launch for session negotiation and
+prompt delivery. This path needs only the agent or its ACP adapter on the host.
+
+For another transport, implement `StartAgentProvider` from
+`Hide.Plugin.Agent` in a linked Cabal package against `hide-agent-api`. Return
+an `AgentDriver` that owns the connection and implements delivery, configuration,
+cancellation and shutdown. In the stock composition, link that package from
+`plugins/hide-agents/hide-agents.cabal` and select the factory in
+`Hide.AgentUI.plugin`'s `pluginAgentProvider` field. The same plugin declaration,
+exposed through `hide-plugin-api`, carries the sidebar, transcript and input
+contributions. Its separate `pluginCompletionProvider` field selects the
+private completion integration. `test/AgentACPCheck.hs` shows the driver
+contract exercised with a subprocess fixture, and `test/AgentRuntimeCheck.hs`
+exercises host ownership and child startup.
+
 Acquisition receives a `ProviderKind`, host-minted `ProviderIdentity`, executable/
 argv/environment `ProviderLaunch`, private stdio `ProviderEndpoint`s, initial
 context, `ProviderHost` services and the existing `StartRequest`. The host retains
