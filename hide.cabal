@@ -107,12 +107,7 @@ flag accesskit
   manual: True
 
 flag web
-  description: Build the optional local browser/WebGL frontend
-  default: True
-  manual: True
-
-flag remote
-  description: Compatibility flag; persistent local and SSH sessions are always built
+  description: Build the optional browser/WebGL frontend
   default: True
   manual: True
 
@@ -302,7 +297,6 @@ library
       , wai-websockets
       , websockets >=0.13
       , http-types
-  cpp-options: -DWITH_REMOTE
   exposed-modules:
       Hide.Links
     , Hide.Environment
@@ -414,7 +408,7 @@ test-suite editor-tests
     build-depends:
         zlib
       , websockets
-  cpp-options: -DWITH_REMOTE -DWITH_PROTOCOL -DWITH_FONT
+  cpp-options: -DWITH_PROTOCOL -DWITH_FONT
   other-modules:
       RequestedPasteCheck
     , LinksCheck

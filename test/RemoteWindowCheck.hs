@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
-{-# LANGUAGE CPP, OverloadedStrings #-}
+{-# LANGUAGE OverloadedStrings #-}
 -- |
 -- Module      : RemoteWindowCheck
 -- Copyright   : (c) 2026 Edward Kmett
 -- License     : BSD-2-Clause OR Apache-2.0
 -- Maintainer  : Edward Kmett <ekmett@gmail.com>
 -- Stability   : experimental
--- Portability : CPP, OverloadedStrings
+-- Portability : OverloadedStrings
 
 module RemoteWindowCheck (checks) where
 import Control.Monad (unless)
@@ -24,12 +24,10 @@ import Hide.FrameTiming
 import Hide.Window (nativeMenuEvent,nativeCommands)
 import Hide.Buffer (newBuffer,Selection(..))
 import qualified Hide.Model as Model
-#ifdef WITH_REMOTE
 import qualified Data.Map.Strict
 import Data.Aeson.Types (parseEither)
 import qualified Hide.Protocol as P
 import Hide.Model (initialDesktop, addDocument, Desktop(..))
-#endif
 
 checks :: IO ()
 checks = do
@@ -144,12 +142,10 @@ checks = do
   check "remote Dock refuses closed stale and disabled targets" (all ((==Nothing) . remoteDockWindowInput dockFrame 8) [[16,0,8],[16,71,7],[16,93,8]] && remoteDockWindowInput dockFrame {remoteWindows=[(71,"Main.hs",True,False)]} 8 [16,71,8]==Nothing)
   let duplicateWindows=object ["size" .= ([80,25]::[Int]),"bindings" .= ([]::[(T.Text,T.Text)]),"editorWindows" .= [object ["id" .= (71::Int),"title" .= ("Main.hs"::T.Text),"selected" .= True,"enabled" .= True],object ["id" .= (71::Int),"title" .= ("Other.hs"::T.Text),"selected" .= False,"enabled" .= True]]]
   check "remote rejects duplicate editor window identities" (either (const True) (const False) (parseRemoteFrame duplicateWindows rows))
-#ifdef WITH_REMOTE
   let named=Model.addDocument Nothing (newBuffer "payload") (Model.initialDesktop (80,25))
       oddLabel=named {Model.buffers=Data.Map.Strict.map (\doc->doc {Model.documentLabel=Just "Odd\nlabel\t"}) (Model.buffers named)}
   check "sanitized host labels round trip through actual remote metadata"
     (case parseRemoteFrame (object (P.frameMetadata "." oddLabel)) (P.frameRows oddLabel) of Right decoded->remoteWindows decoded==[(1,"Odd·label·",True,True)]; _->False)
-#endif
   check "drag and wheel updates wait for the new frame instead of repainting stale content"
     (not (nativeRepaint [3,10,4,0,0,1]) && not (nativeRepaint [9,10,4,-1,0]))
   check "press and release repaint the local pointer visibility"
@@ -175,7 +171,6 @@ checks = do
       [[-1,4,58,1],[3,-1,58,1],[3,4,0,1],[3,4,58,2],[511,4,2,1],[3,256,58,1]])
   check "ordinary downloads retain their independent save route"
     (parseRemoteDownload (object ["name" .= ("plain.bin"::T.Text)])==Right ("plain.bin",Nothing))
-#ifdef WITH_REMOTE
   let source=named {pendingFileExport=(9,Nothing)}
       receipt=Model.fileExportView source
       selected=maybe (error "missing source fixture") id (Model.activeWindow source)
@@ -200,7 +195,6 @@ checks = do
   mapM_ (\(name,changed)->check (name<>" invalidates the native export gesture") (not (matching changed))) changes
   check "detaching invalidates prepared exports without touching buffers"
     (fst (pendingFileExport detached)==10 && snd (pendingFileExport detached)==Nothing && not (matching detached))
-#endif
 
   let sidebar=object ["readOnly" .= True,"revision" .= (1::Int),"nodes" .= ([]::[Value])]
       sidebarFrame=object ["size" .= ([80,25]::[Int]),"bindings" .= ([]::[(T.Text,T.Text)]),"semanticSidebar" .= sidebar]
@@ -263,7 +257,6 @@ checks = do
   check "actual host modal projection passes the production native receiver"
     (case dialogFrame projected of Right value->remoteDialog value==Just (BL.toStrict (encode (wrapper projected))); _->False)
 
-#ifdef WITH_REMOTE
   let hapticFrame=Model.prompt "Haptic button" Model.Widgets [] actualModal {Model.hapticFeedback=True}
   check "native modal carries the configured haptic preference"
     (case parseRemoteFrame (object (P.frameMetadata "." hapticFrame)) (P.frameRows hapticFrame) of
@@ -272,7 +265,6 @@ checks = do
         _->False
       _->False)
 
-#endif
   check "native receiver rejects a malformed haptic preference"
     (either (const True) (const False) (parseRemoteFrame (object ["size" .= ([80,25]::[Int]),"bindings" .= ([]::[(T.Text,T.Text)]),"hapticFeedback" .= ("yes"::T.Text)]) rows))
   let editNode updates=case modalInput of Object fields->Object (KM.union (KM.fromList updates) fields); _->error "modal fixture"
@@ -326,7 +318,6 @@ checks = do
   check "download names stay single safe components" (sanitizeDownloadName "../../secret" == "secret" && sanitizeDownloadName "..\\..\\secret" == "secret" && sanitizeDownloadName ".." == "download" && not (T.any (<' ') (sanitizeDownloadName "bad\0name")))
 
   check "download filenames respect UTF8 filesystem limits" (BS.length (TE.encodeUtf8 (sanitizeDownloadName (T.replicate 180 "界")))<=180)
-#ifdef WITH_REMOTE
   check "native button identity and unknown release survive the wire" (and
     [ (nativeEventInput event >>= either (const Nothing) Just . parseEither P.parseInput)==Just expected
     | (event,expected)<- [([3,10,4,1,0,2],P.Mouse "down" 10 4 1 1 []),([4,10,4,0,0,3],P.Mouse "up" 10 4 2 1 []),([4,10,4],P.Mouse "up" 10 4 (-1) 1 [])]])
@@ -340,4 +331,3 @@ checks = do
   check "validated native menu route uses shared protocol" (case remoteMenu enabledMenu newToken of Just value -> parseEither P.parseInput value==Right (P.MenuCommand Model.New); _ -> False)
   check "native events use shared protocol" (all (maybe False (either (const False) (const True) . parseEither P.parseInput) . nativeEventInput)
     [[1,-9,1],[3,10,4,2,2,1],[3,11,4,0,1,1],[4,11,4],[5,80,25],[6],[7],[9,10,4,-1,4],[12,-1,-1],[13,15]])
-#endif

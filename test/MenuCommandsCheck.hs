@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
-{-# LANGUAGE CPP, OverloadedStrings #-}
+{-# LANGUAGE OverloadedStrings #-}
 -- |
 -- Module      : MenuCommandsCheck
 -- Copyright   : (c) 2026 Edward Kmett
 -- License     : BSD-2-Clause OR Apache-2.0
 -- Maintainer  : Edward Kmett <ekmett@gmail.com>
 -- Stability   : experimental
--- Portability : CPP, OverloadedStrings
+-- Portability : OverloadedStrings
 
 module MenuCommandsCheck (checks) where
 import Control.Concurrent (threadDelay)
@@ -35,7 +35,6 @@ import Hide.Plugin.Command (withRegistry,registerCommand,CommandDef(..),Codec(..
 import qualified Hide.Plugin.Menu as Plugin
 import Hide.Links (prepareMarkdown)
 import MenuExtension
-#if defined(WITH_WEB) || defined(WITH_REMOTE)
 import Data.Aeson.Types (parseEither)
 import Hide.GuestAccess (beginGuestInput)
 import Hide.Protocol
@@ -43,7 +42,6 @@ import Hide.Frontend (decodeKey)
 import Hide.RemoteTerminal (terminalEventInput)
 import Hide.RemoteWindow
 import Hide.Window (nativeCommands, nativeCommandsFor, nativeMenuEventFor, nativeMenuShortcut)
-#endif
 
 checks :: IO ()
 checks=bracket (lookupEnv "hide_datadir") (maybe (unsetEnv "hide_datadir") (setEnv "hide_datadir")) $ \_->do
@@ -89,11 +87,9 @@ runChecks=withDocsCommands $ \docs->withRegistry $ \registry->withMenuCommands d
         (maybe False (T.isInfixOf "Independent extension" . contents . documentBuffer) (activeDocument opened))
       let modal=prompt "Edit" Information [Input "Text" "draft" 5] loaded
       check "contributed remap cannot escape modal editing" (null (snd (handleEvent key modal)))
-#if defined(WITH_WEB) || defined(WITH_REMOTE)
       guestKey<-either error pure (parseEither parseInput (object ["type" .= ("key"::T.Text),"key" .= ("j"::T.Text),"mods" .= (["ctrl","shift"]::[T.Text])]))
       guestRemap<-applyGuestInput guestKey (beginGuestInput loaded)
       check "contributed remap cannot grant guest authority" (case guestRemap of Left _->True; _->False)
-#endif
       TIO.writeFile (directory </> "thc.toml") "[editor.keybindings.terminal.source]\n\"example.not-published\" = [\"Ctrl+Shift+J\"]\n"
       let (invalid,invalidRequests)=runCommand ReloadBindings loaded
       (_,invalidPending)<-keybindingEffects bindings (\desktop _->pure (False,desktop)) invalid invalidRequests
@@ -116,7 +112,6 @@ runChecks=withDocsCommands $ \docs->withRegistry $ \registry->withMenuCommands d
       (chosen,popupEffects)=handleEvent (V.EvKey V.KEnter []) popup
   check "Help popup invokes same exact contribution as F1" (popupEffects==effects)
   _<-run chosen popupEffects
-#if defined(WITH_WEB) || defined(WITH_REMOTE)
   packet<-either error pure (parseEither parseInput (object ["type" .= ("menu"::T.Text),"command" .= Plugin.menuName extension,"registry" .= Plugin.menuEpoch extension,"generation" .= Plugin.menuGeneration extension]))
   let transport=object (frameMetadata "/tmp" initial++["menuCommands" .= map fst protocolMenuCommands])
   frame<-either error pure (parseRemoteFrame transport (replicate 25 (toJSON ([]::[Value]))))
@@ -157,7 +152,6 @@ runChecks=withDocsCommands $ \docs->withRegistry $ \registry->withMenuCommands d
   let oversized=object ["type" .= ("menu"::T.Text),"command" .= Plugin.menuName extension,"registry" .= Plugin.menuEpoch extension,"generation" .= (9007199254740992::Integer)]
   check "contributed wire generations are bounded" (case parseEither parseInput oversized of Left _->True; _->False)
   check "stale transported generation cannot invoke extension" (null (snd (applyInput stalePacket initial)))
-#endif
   -- Retire through the host owner while an admitted result is outstanding.
   (_,pending)<-menuEffects host (\_ _->error "missing host") initial [InvokeMenu extension Plugin.HumanMenu Nothing]
   requestMenuRetirement host extension
@@ -213,7 +207,6 @@ runtimeLifecycleChecks docs=bracket temporary removePathForcibly $ \directory->w
       bounded bindings expected current=timeout 5000000 (wait bindings expected current) >>= maybe (error "runtime catalogue refresh did not settle") pure
   check "catalogue capture cannot inspect document payloads"
     (contributedBindingCommands base {buffers=error "catalogue forced buffers"}==contributedBindingCommands base)
-#if defined(WITH_WEB) || defined(WITH_REMOTE)
   let frameFor d=either error id (parseRemoteFrame (object (frameMetadata directory d)) (replicate 25 (toJSON ([]::[Value]))))
       packet reference=object ["type" .= ("menu"::T.Text),"command" .= Plugin.menuName reference,"registry" .= Plugin.menuEpoch reference,"generation" .= Plugin.menuGeneration reference]
       oldFrame=frameFor bound
@@ -238,7 +231,6 @@ runtimeLifecycleChecks docs=bracket temporary removePathForcibly $ \directory->w
   check "non-menu builtin chord keeps its raw transport route"
     (lookup "Ctrl+Shift+U" (remoteBindings oldFrame)==Just "hide.focus.source" && remoteBindingInput oldFrame builtinKey (terminalEventInput builtinKey)==terminalEventInput builtinKey)
   oldInput<-either error pure (parseEither parseInput (packet original))
-#endif
   withKeybindings config (contributedBindingCommands base) $ \bindings->do
     retired<-retireMenuFromHost host original bound
     check "retired chord refuses before worker refresh" (null (snd (handleEvent key retired)))
@@ -250,23 +242,19 @@ runtimeLifecycleChecks docs=bracket temporary removePathForcibly $ \directory->w
       publication<-publishMenuFromHost host replacement
       check "replacement publishes through existing host" (publication==Right ())
       published<-tickMenus host (\current _->pure (False,current)) retired
-#if defined(WITH_WEB) || defined(WITH_REMOTE)
       let pendingFrame=frameFor published
           pendingKey=remoteBindingInput pendingFrame key (terminalEventInput key)
       check "actual pending publication frame consumes inert contributed chord" (pendingKey==Nothing)
       check "pending frame projects explicit inert ownership" (lookup "Ctrl+Shift+J" (remoteBindings pendingFrame)==Just "")
       check "actual retired old-ref frame consumes missing contribution chord" (remoteBindingInput (frameFor retired) key (terminalEventInput key)==Nothing)
       check "actual retired inert-map frame consumes missing contribution chord" (remoteBindingInput (frameFor inert) key (terminalEventInput key)==Nothing)
-#endif
       replaced<-bounded bindings (RegisteredMenu replacement False) published
       let (chosen,actions)=handleEvent key replaced
       check "replacement refresh routes current exact registration" (actions==[InvokeMenu replacement Plugin.HumanMenu Nothing] && replacement/=original)
-#if defined(WITH_WEB) || defined(WITH_REMOTE)
       check "queued old-frame shortcut cannot redirect to replacement" (null (snd (applyInput oldInput replaced)))
       let disabledOldFrame=oldFrame {remoteMenus=replicate (length (remoteMenus oldFrame)) False}
       check "disabled old-frame shortcut retains its stamp rather than raw-key fallback" (remoteBindingInput disabledOldFrame key Nothing==Just (packet original))
       check "replacement frame shortcut stamps new registration" (remoteBindingInput (frameFor replaced) key Nothing==Just (packet replacement))
-#endif
       (_,queued)<-menuEffects host (\_ _->error "bound replacement missed host") chosen actions
       let document current=do
             next<-tickMenus host (\desktop _->pure (False,desktop)) current

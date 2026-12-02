@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
-{-# LANGUAGE CPP, OverloadedStrings, ScopedTypeVariables #-}
+{-# LANGUAGE OverloadedStrings, ScopedTypeVariables #-}
 -- |
 -- Module      : Hide.RemoteTerminal
 -- Copyright   : (c) 2026 Edward Kmett
 -- License     : BSD-2-Clause OR Apache-2.0
 -- Maintainer  : Edward Kmett <ekmett@gmail.com>
 -- Stability   : experimental
--- Portability : CPP, OverloadedStrings, ScopedTypeVariables
+-- Portability : OverloadedStrings, ScopedTypeVariables
 --
 -- Vty frontend for validated remote cell frames.
 --
@@ -16,9 +16,7 @@
 -- not read the terminal host clipboard.
 module Hide.RemoteTerminal
   (runRemoteTerminal, terminalEventInput, TerminalClicks, noTerminalClicks, terminalEventAt, remoteTerminalDisplay, terminalClipboard
-#ifdef WITH_REMOTE
   , Incoming(..), receiveTerminalFrames
-#endif
   ) where
 
 import Data.Aeson
@@ -38,7 +36,6 @@ import Hide.Remote (RemotePeer)
 import Hide.TextStyle
 import Hide.RemoteWindow (RemoteFrame(..), RemoteCell(..), remoteBindingInput)
 import Hide.Unicode (CellSpan(..),cellDisplayOps,displayItems,itemDisplayText,itemWidth)
-#ifdef WITH_REMOTE
 import Control.Concurrent.Async (withAsync, poll)
 import Data.IORef (newIORef,readIORef,writeIORef)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -57,7 +54,6 @@ import Hide.FileExport (FileExports,withFileExports,startHelperFileExport)
 import Hide.Remote (peerReceive, peerSend, peerAttachment)
 import Hide.RemoteWindow (parseRemoteFrame, sanitizeDownloadName)
 import Hide.Unicode (updateDisplayOps)
-#endif
 
 -- | Translate supported Vty events with bounded coordinates, dimensions and paste sizes.
 terminalEventInput :: V.Event -> Maybe Value
@@ -184,7 +180,6 @@ terminalClipboard text="\ESC]52;c;"<>BS.pack (base64 (BS.unpack (TE.encodeUtf8 t
     base64 [a]=[at (a `shiftR` 2),at ((a .&. 3)*16),61,61]
     base64 []=[]
 
-#ifdef WITH_REMOTE
 data Incoming = Frame RemoteFrame | Control Value
 
 -- | Scope terminal setup, remote display/input handling and cursor restoration.
@@ -348,7 +343,3 @@ receiveTerminalFrames exports peer queue = go [] (object []) Nothing
           frame <- either (ioError . userError) pure (parseRemoteFrame merged newRows)
           emit (Frame frame)
           go newRows merged Nothing
-#else
-runRemoteTerminal :: RemotePeer -> IO ()
-runRemoteTerminal _ = ioError (userError "Remote support is not built; rebuild with -fremote.")
-#endif

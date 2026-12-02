@@ -139,16 +139,17 @@ cabal run hide -- --web .
 cabal install exe:hide --installdir="$HOME/.local/bin"
 ```
 
-`--window` selects Metal on macOS and Vulkan elsewhere. Build flags are opt-out:
-`-f-window`, `-f-web` and `-f-terminal` omit individual components. A minimal
+`--window` selects Metal on macOS and Vulkan elsewhere. Use
+`-f-window` to omit the graphical frontend, `-f-web` to omit the browser
+frontend, or `-f-terminal` to omit the embedded terminal. A minimal
 terminal-display or remote-server build is:
 
 ```sh
 cabal install exe:hide -f-window -f-web -f-terminal
 ```
 
-It needs utf8proc but neither SDL nor Ghostty. Sessions and SSH editing remain
-available in every build.
+This build needs utf8proc and omits the SDL and Ghostty dependencies. Every
+build includes the terminal display, local sessions and SSH editing.
 
 ## Development
 

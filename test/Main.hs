@@ -21,7 +21,6 @@ import qualified FontCheck
 import qualified RequestedPasteCheck
 import qualified ProtocolCheck
 #endif
-#ifdef WITH_REMOTE
 import qualified RecoveryCheck
 import qualified RemoteCheck
 import qualified RemoteWindowCheck
@@ -58,7 +57,6 @@ import qualified ScreenCaptureCheck
 import qualified WorkspaceMCPCheck
 import qualified WorkspaceFilesMCPCheck
 import qualified TestsMCPCheck
-#endif
 import qualified SystemOneBrowserCheck
 import qualified SystemOneMenuCheck
 import qualified SystemOneCheck
@@ -197,7 +195,6 @@ tests = askOption $ \profile->withResource
   , testCase "AgentACP" AgentACPCheck.checks
   , testCase "AgentMCP" AgentMCPCheck.checks
   , testCase "AgentWorkspace" AgentWorkspaceCheck.checks
-#ifdef WITH_REMOTE
   , testCase "Remote" RemoteCheck.checks
   , testCase "Remote.parent-open" RemoteCheck.parentOpenChecks
   , testCase "Remote.idle-collection" RemoteCheck.idleCollectionChecks
@@ -235,7 +232,6 @@ tests = askOption $ \profile->withResource
   , testCase "WorkspaceMCP" WorkspaceMCPCheck.checks
   , testCase "WorkspaceFilesMCP" WorkspaceFilesMCPCheck.checks
   , testCase "TestsMCP" TestsMCPCheck.checks
-#endif
 #ifdef WITH_PROTOCOL
   , testCase "RequestedPaste" RequestedPasteCheck.checks
   , testCase "Protocol" (ProtocolCheck.checks profile)
@@ -271,9 +267,7 @@ tests = askOption $ \profile->withResource
   , testCase "Consoles" (ConsolesCheck.checks profile)
   , testCase "Main.model" modelChecks
   , testCase "Unicode" (UnicodeCheck.checks profile)
-#ifdef WITH_REMOTE
   , testCase "Recovery" RecoveryCheck.checks
-#endif
   , testCase "BufferView" BufferViewCheck.checks
   , testCase "BufferTree" (BufferTreeCheck.checks profile)
   , testCase "LSP" (LSPCheck.checks profile)

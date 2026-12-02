@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
-{-# LANGUAGE CPP, OverloadedStrings, ScopedTypeVariables #-}
+{-# LANGUAGE OverloadedStrings, ScopedTypeVariables #-}
 -- |
 -- Module      : Hide.Remote
 -- Copyright   : (c) 2026 Edward Kmett
 -- License     : BSD-2-Clause OR Apache-2.0
 -- Maintainer  : Edward Kmett <ekmett@gmail.com>
 -- Stability   : experimental
--- Portability : CPP, OverloadedStrings, ScopedTypeVariables
+-- Portability : OverloadedStrings, ScopedTypeVariables
 --
 -- Persistent editor sessions with local and SSH frontend attachments.
 --
@@ -18,16 +18,6 @@
 module Hide.Remote
   ( RemotePeer(..), withLocalPeer, withSSHPeer, withSSHSession, runRemoteRelay, runRemoteDaemon, runRemoteDaemonWithStartup ) where
 
-#ifndef WITH_REMOTE
-import Control.Concurrent.STM (STM,retry)
-import Hide.Model (Desktop, Effect)
-import Hide.Protocol (WirePacket(..))
-import Hide.SystemOneBrowser (SystemOneBrowser)
-import qualified Data.Text as T
-import Data.Aeson (Value)
-#endif
-
-#ifdef WITH_REMOTE
 import Control.Concurrent (threadDelay, forkIO, myThreadId, killThread)
 import Control.Concurrent.Async (race_, withAsync, wait, waitEither)
 import Control.Concurrent.MVar
@@ -69,8 +59,6 @@ import Hide.Recovery (writeCheckpoint, readCheckpoint, checkpointKey)
 import Hide.Render (renderKey)
 import Hide.SystemOneBrowser
 
-#endif
-
 -- | Callback-scoped peer transport. Sending queues input; receive events carry
 -- frames, controls and acknowledgements of processing.
 data RemotePeer = RemotePeer
@@ -86,7 +74,6 @@ data RemotePeer = RemotePeer
   , peerSession :: IO String -- Current session, including successful handoffs.
   }
 
-#ifdef WITH_REMOTE
 failure :: String -> IO a
 failure = ioError . userError
 
@@ -1164,19 +1151,6 @@ withSessionPeer host session resume remoteArgs action = do
           ("Detached with "++show (length remaining)++" unacknowledged input events; their application could not be confirmed.")
   mask $ \restore -> withAsync (restore worker) $ \_ ->
     restore (action peer) `finally` (drain `finally` shutdown)
-
-#else
-withLocalPeer :: String -> Bool -> [String] -> (RemotePeer -> IO ()) -> IO ()
-withLocalPeer _ _ _ _ = ioError (userError "Persistent sessions are not built")
-withSSHSession :: String -> String -> Bool -> [String] -> (RemotePeer -> IO ()) -> IO ()
-withSSHSession _ _ _ _ _ = ioError (userError "Persistent sessions are not built")
-withSSHPeer :: String -> [String] -> (RemotePeer -> IO ()) -> IO ()
-withSSHPeer _ _ _ = ioError (userError "Remote support is not built. Rebuild with cabal build -fremote")
-runRemoteRelay :: [String] -> IO ()
-runRemoteRelay _ = ioError (userError "Remote support is not built. Rebuild with cabal build -fremote")
-runRemoteDaemonWithStartup :: Maybe SystemOneBrowser -> IO () -> STM () -> String -> Double -> (Desktop -> [Effect] -> IO (Bool,Desktop)) -> (Desktop -> IO Desktop) -> (Desktop -> Maybe T.Text -> Value -> IO (Bool, Desktop, IO (Maybe Value))) -> Desktop -> IO ()
-runRemoteDaemonWithStartup _ _ _ _ _ _ _ _ _ = ioError (userError "Remote support is not built. Rebuild with cabal build -fremote")
-#endif
 
 runRemoteDaemon :: String -> Double -> (Desktop -> [Effect] -> IO (Bool,Desktop)) -> (Desktop -> IO Desktop) -> (Desktop -> Maybe T.Text -> Value -> IO (Bool, Desktop, IO (Maybe Value))) -> Desktop -> IO ()
 runRemoteDaemon=runRemoteDaemonWithStartup Nothing (pure ()) retry

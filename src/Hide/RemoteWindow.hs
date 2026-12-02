@@ -48,7 +48,7 @@ import Hide.Window (nativeCommands, nativeMenuToken, nativeChordShortcut, native
 import Hide.Remote (RemotePeer)
 import Hide.Unicode (Script(..), scalarWidth, clusterWidth, graphemes)
 import qualified Data.Vector as Vec
-#if defined(WITH_WINDOW) && defined(WITH_REMOTE)
+#ifdef WITH_WINDOW
 import Data.Maybe (fromMaybe)
 import Control.Concurrent.Async (withAsync, poll)
 import Control.Concurrent.STM hiding (check)
@@ -551,7 +551,7 @@ remoteDockWindowInput frame generation event=do
   ident<-nativeDockWindow (remoteWindows frame) generation event
   pure (object ["type" .= ("focus-window"::T.Text),"id" .= ident])
 
-#if defined(WITH_WINDOW) && defined(WITH_REMOTE)
+#ifdef WITH_WINDOW
 contributionCatalogue :: RemoteFrame -> [(T.Text,T.Text,Integer,T.Text,T.Text,Int,T.Text,T.Text)]
 contributionCatalogue frame=[(contributionId item,contributionRegistry item,contributionGeneration item,contributionSlot item,contributionGroup item,contributionOrder item,contributionTitle item,contributionKey item) | item<-remoteContributions frame]
 
@@ -591,7 +591,7 @@ sanitizeDownloadName input = case limit (T.map clean (last (T.splitOn "/" (T.rep
         clean c | c<' ' || c=='\DEL' || c==':' = '_'
                 | otherwise = c
 
-#if defined(WITH_WINDOW) && defined(WITH_REMOTE)
+#ifdef WITH_WINDOW
 data Incoming = Frame Int Word64 RemoteFrame | Assets (M.Map Char Glyph) | Control Value | Canvas CanvasControl | CanvasBytes CanvasControl BS.ByteString | ExportCopy FilePath (Int,Int,Int,Int) [Integer]
 -- Compression and file transfers stay off the SDL thread.
 receiveFrames :: FileExports -> RemotePeer -> TBQueue Incoming -> IO ()
@@ -1070,5 +1070,5 @@ runRemoteWindow backend scale (cols,rows) mode host peer = withFileExports $ \ex
       case item of Nothing -> pure []; Just value@CanvasBytes{} -> pure [value]; Just value -> (value:) <$> drain queue
 #else
 runRemoteWindow :: Backend -> Double -> (Int,Int) -> Int -> String -> RemotePeer -> IO ()
-runRemoteWindow _ _ _ _ _ _ = ioError (userError "Graphical support is not built; rebuild with -fwindow -fremote.")
+runRemoteWindow _ _ _ _ _ _ = ioError (userError "Graphical support is not built. Rebuild with -fwindow.")
 #endif

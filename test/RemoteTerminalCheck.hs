@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
-{-# LANGUAGE CPP, OverloadedStrings #-}
+{-# LANGUAGE OverloadedStrings #-}
 -- |
 -- Module      : RemoteTerminalCheck
 -- Copyright   : (c) 2026 Edward Kmett
 -- License     : BSD-2-Clause OR Apache-2.0
 -- Maintainer  : Edward Kmett <ekmett@gmail.com>
 -- Stability   : experimental
--- Portability : CPP, OverloadedStrings
+-- Portability : OverloadedStrings
 
 module RemoteTerminalCheck (checks,packetChecks) where
 import AllocationProfile (AllocationProfile, withinBudget)
@@ -37,7 +37,6 @@ import System.FilePath ((</>))
 import Hide.RemoteTerminal
 import Hide.RemoteWindow (parseRemoteFrame, RemoteFrame(..), RemoteCell(..))
 import qualified Hide.Protocol as P
-#ifdef WITH_REMOTE
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM (atomically,newTBQueueIO,flushTBQueue)
 import Control.Exception (bracket)
@@ -51,7 +50,6 @@ import System.Info (os)
 import System.IO (hClose,openTempFile)
 import System.Timeout (timeout)
 import qualified Data.ByteString.Lazy as BL
-#endif
 
 checks :: AllocationProfile -> IO ()
 checks profile = do
@@ -182,7 +180,6 @@ doubleClickChecks=do
 -- | Exercise the production terminal receiver with actual binary payload pairs,
 -- local staging and a live helper. No terminal or editor UI is needed.
 packetChecks :: IO ()
-#ifdef WITH_REMOTE
 packetChecks=unless (os=="mingw32") $ bracket temporary removePathForcibly $ \root->
   bracket (mapM (\name->do value<-lookupEnv name; pure (name,value)) names) (mapM_ restore) $ \_->do
     let check label ok=unless ok (error label)
@@ -256,6 +253,3 @@ packetChecks=unless (os=="mingw32") $ bracket temporary removePathForcibly $ \ro
       removeFile path
       createDirectory path
       canonicalizePath path
-#else
-packetChecks=pure ()
-#endif

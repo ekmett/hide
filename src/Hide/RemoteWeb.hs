@@ -19,7 +19,7 @@
 -- identity is retained. Browser generations are gateway-owned, never page input.
 module Hide.RemoteWeb (runRemoteWeb) where
 import Hide.Remote (RemotePeer(..))
-#if defined(WITH_REMOTE) && defined(WITH_WEB)
+#ifdef WITH_WEB
 import Control.Concurrent.Async (race_)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
@@ -409,5 +409,5 @@ browserOutput :: T.Text -> Bool
 browserOutput kind=kind `elem` ["system-one-request","system-one-cancel","system-one-retire"]
 #else
 runRemoteWeb :: Double -> String -> RemotePeer -> IO ()
-runRemoteWeb _ _ _ = ioError (userError "Remote browser support is not built. Rebuild with cabal build -fremote -fweb")
+runRemoteWeb _ _ _ = ioError (userError "Browser support is not built. Rebuild with -fweb.")
 #endif

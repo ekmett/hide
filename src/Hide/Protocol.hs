@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
-{-# LANGUAGE CPP, OverloadedStrings #-}
+{-# LANGUAGE OverloadedStrings #-}
 -- |
 -- Module      : Hide.Protocol
 -- Copyright   : (c) 2026 Edward Kmett
 -- License     : BSD-2-Clause OR Apache-2.0
 -- Maintainer  : Edward Kmett <ekmett@gmail.com>
 -- Stability   : experimental
--- Portability : CPP, OverloadedStrings
+-- Portability : OverloadedStrings
 --
 -- Shared input schema, cell-frame compression and transport packet framing.
 --
@@ -18,7 +18,6 @@ module Hide.Protocol where
 
 import Data.Aeson (Value(..))
 import qualified Data.ByteString as BS
-#if defined(WITH_WEB) || defined(WITH_REMOTE)
 import qualified Codec.Compression.Zlib.Raw as Z
 import Control.Exception (evaluate)
 import Control.Monad (unless, when)
@@ -441,7 +440,5 @@ decodeFrame old packet = do
   unless (not (M.null rows) && M.keys rows==[0..M.size rows-1]) (bad "Incomplete display frame")
   pure (value,M.elems rows)
   where bad=ioError . userError
-
-#endif
 
 data WirePacket = JsonPacket Value | BinaryPacket BS.ByteString deriving (Eq,Show)
