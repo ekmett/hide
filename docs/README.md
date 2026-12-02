@@ -11,6 +11,10 @@ window or a browser, locally or over SSH.
 
 ## Getting started
 
+Start with [Installation](install.md), then follow
+[your first session](editing.md#your-first-session) from launch through saving
+and exiting. No language server or agent setup is needed to edit files.
+
 | Task | Guide |
 | --- | --- |
 | Build and launch the editor | [Installation](install.md) |

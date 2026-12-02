@@ -50,6 +50,9 @@ Add that directory to `PATH` if it is not already there. All examples using
 `hide` also work from a checkout as `cabal run hide -- ...`, with the
 appropriate build flags before `hide`.
 
+Continue with [your first session](editing.md#your-first-session) to open, edit,
+save and exit. Optional language tools and agents can be set up afterward.
+
 ## NixOS and Nix on Linux
 
 On x86-64 Linux, the flake builds the editor with terminal, Vulkan, browser and

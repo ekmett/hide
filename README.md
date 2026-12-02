@@ -49,6 +49,20 @@ window or `--web` for a browser.
 `make install` installs `hide`, the short command `th`, and a `thc-edit` launcher
 beside it. With THC installed, `thc edit .` opens the same editor.
 
+New here? [Install hide](docs/install.md), then follow
+[your first session](docs/editing.md#your-first-session) to open, edit, save and
+exit. Editing files does not require HLS, THC or an agent provider.
+
+| Everyday action | Menu or key |
+| --- | --- |
+| Help / menus | F1 / F10 |
+| Open / save | F3 / F2 |
+| Undo / find | Edit > Undo / Search > Find |
+| Close a source window / finish the session | File > Close / File > Exit |
+
+Click menu names or use F10, arrows and Enter; Escape cancels. Function keys may
+need Fn/Globe. The [editing guide](docs/editing.md) lists platform shortcuts.
+
 ## Editing
 
 Browse files and Cabal targets in the sidebar. Tile, cascade or split windows;

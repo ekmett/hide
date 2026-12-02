@@ -34,6 +34,9 @@ Opening a directory shows its files in the Files pane and opens its Cabal packag
 file when one is present. Add `--window` for a native window or `--web` for the
 browser. The default display is the terminal.
 
+New here? Follow [your first session](../editing.md#your-first-session) to open,
+edit, save and exit without configuring language tools or agents first.
+
 Use **F3** to open a file, **F2** to save, **F10** for the menus and **F1** for help.
 The [editing guide](../editing.md) covers navigation, search, selection, window
 arrangement and shared split views. [Display and frontends](../display.md)

@@ -17,6 +17,39 @@ package also opens its `.cabal` file; with several package files, the editor
 prefers the directory namesake, then the first alphabetically. Explicit source
 files stay selected.
 
+## Your first session
+
+[Install hide](install.md) first, then change to a directory containing files
+that you want to edit and run `hide .`. From the hide source checkout, use
+`cabal run hide -- .` instead. Add `--window` or `--web` before the directory
+to choose a native window or browser. The default display is your terminal.
+You can edit and save without HLS, a project compiler or an agent provider.
+
+1. **Open a file.** The Files pane shows the directory you opened. A Cabal
+   package file may already be open. Choose **File > Open** (F3), select a file
+   and choose **Open**. The picker starts with the `*.hs` filter. For another
+   file type, replace the filter in **Name** with the filename and press Enter.
+   To start with a blank buffer, choose **File > New**.
+2. **Make an edit.** Click in the source window and type. A star in its title
+   marks unsaved edits. **Edit > Undo** reverses the edit. To find text, choose
+   **Search > Find**, enter the text and press Enter.
+3. **Save.** Choose **File > Save** (F2). For a new buffer, enter a filename
+   in **Save file as** and press Enter. The title star clears after a
+   successful save. Use **File > Save as** to write to a new filename.
+4. **Finish.** Choose **File > Close** to close a source window, or
+   **File > Exit** to end the session. If prompted about unsaved edits, choose
+   **Save**, **Discard** or **Cancel**. See [sessions](sessions.md) for how to
+   detach and return later.
+
+Click menu names, or press F10 and use the arrows and Enter. Escape cancels a
+menu or dialog. F1 opens Help; click a source window to return to editing.
+On some keyboards, function keys need Fn/Globe. Menu actions remain available
+when the operating system or browser reserves a shortcut.
+
+Once you can open, edit and save, continue with [Haskell language tools](haskell.md)
+for types and diagnostics, [running and debugging](running.md) for your first
+build, or [conversations](conversations.md) to configure an agent.
+
 ## Files and directories
 
 **File > Open** (Ctrl+O or F3; ⌘O on Mac) opens the file dialog. Enter a
