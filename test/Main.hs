@@ -261,6 +261,7 @@ tests = askOption $ \profile->withResource
   , testCase "Run" RunCheck.checks
   , testCase "Conversation.drafts" ConversationCheck.draftReceiptChecks
   , testCase "Conversation.completion" ConversationCheck.completionOrderChecks
+  , testCase "Conversation.model-choices" ConversationCheck.modelChoiceChecks
   , testCase "Conversation" (ConversationCheck.checks profile)
   , testCase "AgentFiles" AgentFilesCheck.checks
   , testCase "Terminal" TerminalCheck.checks

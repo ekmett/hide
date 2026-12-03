@@ -8,7 +8,7 @@
 -- Stability   : experimental
 -- Portability : CPP, OverloadedStrings
 
-module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, questionInsertionChecks, withConversationMenusFixture, humanMenuAction) where
+module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, withConversationMenusFixture, humanMenuAction) where
 import AgentHubCheck (completedTurn)
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Provider as Provider
@@ -29,6 +29,7 @@ import qualified Hide.SystemOne as SystemOneOwner
 import qualified Hide.Plugin.Menu as HideMenu
 import qualified Hide.Plugin.Editor as Editor
 import Hide.AgentSidebarTypes (DirectoryRequest(..))
+import qualified Hide.Plugin.AgentDirectory as AgentDirectory
 import MCPPermissionsCheck (settleDialog)
 import qualified Hide.Plugin.Tool as Tool
 import qualified Hide.QuestionTools as QuestionTools
@@ -207,6 +208,39 @@ withChoiceMenus runtime original use=SidebarHost.withSidebarCommands $ \forms->w
           act (desktop,requests)=snd <$> effects desktop requests
       metadata<-HideMenu.menuSnapshot (MenuHost.menuContributions menuOwner)
       use tick act original {contributedMenus=metadata,menusActive=True,agentMenuRefs=MenuHost.menuAgentReferences menuOwner}
+
+modelChoiceChecks :: IO ()
+modelChoiceChecks=withEditorFixture "" (initialDesktop (100,35)) $ \fixture->
+  SidebarHost.withSidebarCommands $ \forms->withDocsCommands $ \docs->
+  MenuHost.withMenuCommands docs $ \menuOwner->
+  ConversationChoices.withConversationChoices (SidebarHost.sidebarCapabilities forms)
+    (MenuHost.menuSidebarCapabilities menuOwner forms) directory SidebarHost.sidebarSelectedAgent SidebarHost.SidebarAgent $ do
+      metadata<-HideMenu.menuSnapshot (MenuHost.menuContributions menuOwner)
+      let mounted=fixture {contributedMenus=metadata,menusActive=True,
+            agentSettings=[AgentSetting "model" "Model" "model" "first" [("first","First"),("second","Second")]]}
+          clickTitle d=let rect=agentTitleRect d (fromMaybe (error "conversation window") (activeWindow d))
+            in handleEvent (V.EvMouseDown (left rect) (top rect) V.BLeft []) d
+          toolsAction=case [command | (index,("Tools",_,_))<-zip [0..] menus,
+                            MenuItem "Conversation model…" _ command<-menuItemsFor mounted index] of
+            [command]->command
+            _->error "Conversation model menu contribution"
+      check "idle settings are available in Tools and open from the title"
+        (commandEnabled mounted AgentChoose && commandEnabled mounted toolsAction &&
+          case (toolsAction,snd (clickTitle mounted)) of
+            (RegisteredMenu ref _,[InvokeMenu selected HideMenu.HumanMenu Nothing])->ref==selected
+            _->False)
+      forM_ [mounted {agentReplying=True},mounted {agentQueued=1}] $ \blocked->do
+        let (clicked,effects)=clickTitle blocked
+        check "active replies and queued queries disable conversation settings in Tools"
+          (not (commandEnabled blocked AgentChoose) && not (commandEnabled blocked toolsAction))
+        check "clicking the model during work explains when changes are available"
+          (null effects && drag clicked==Nothing && "Wait for the agent's replies" `T.isPrefixOf` status clicked)
+      let noChoices=mounted {agentSettings=[]}
+      check "providers without choices keep a plain title and disable the Tools action"
+        (conversationTitle noChoices=="Conversation" && not (commandEnabled noChoices toolsAction))
+  where
+    directory=AgentDirectory.AgentDirectory (pure []) (const (pure (Left "No agent"))) (const (pure (Left "No agent")))
+      (pure Nothing) (\_ _->pure (Left "No completion provider"))
 
 sameDraftRoot :: Desktop -> Desktop -> IO Bool
 sameDraftRoot before after=captureVersion (composerBuffer before) >>= \version->versionCurrent version (composerBuffer after)
@@ -1842,24 +1876,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
           (\d->pure (not (agentReplying d) && agentQueued d==0)) mountedInitial
         let conversationWindow=fromMaybe (error "conversation window") (activeWindow mounted)
             titleRect=agentTitleRect mounted conversationWindow
-            clickTitle=handleEvent (V.EvMouseDown (left titleRect) (top titleRect) V.BLeft [])
-            toolsAction=case [command | (index,("Tools",_,_))<-zip [0..] menus,
-                              (AgentChoose,MenuItem _ _ command)<-menuEntriesFor mounted index] of
-              [command]->command
-              _->error "Conversation model menu contribution"
-        check "conversation settings are available once the provider is idle"
-          (commandEnabled mounted AgentChoose && commandEnabled mounted toolsAction)
-        forM_ [mounted {agentReplying=True},mounted {agentQueued=1}] $ \blocked->do
-          check "active replies and queued queries disable conversation settings in Tools"
-            (not (commandEnabled blocked AgentChoose) && not (commandEnabled blocked toolsAction))
-          let (clicked,effects)=clickTitle blocked
-          check "clicking the model during work explains when changes are available"
-            (null effects && drag clicked==Nothing && "Wait for the agent's replies" `T.isPrefixOf` status clicked)
-        let noChoices=mounted {agentSettings=[]}
-        check "providers without choices keep a plain title and disable the Tools action"
-          (conversationTitle noChoices=="Conversation" && not (commandEnabled noChoices AgentChoose) &&
-            not (commandEnabled noChoices toolsAction))
-        titleMenu<-act (clickTitle mounted) >>= opened "opening model categories"
+        titleMenu<-act (handleEvent (V.EvMouseDown (left titleRect) (top titleRect) V.BLeft []) mounted) >>= opened "opening model categories"
         check "title click opens the two-level popup without a modal or moving the window"
           (dialog titleMenu==Nothing && drag titleMenu==Nothing && length (contextItemsFor titleMenu)==2)
         modelMenu<-select 0 titleMenu >>= submenu titleMenu
