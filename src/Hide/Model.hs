@@ -779,7 +779,7 @@ commandEnabled d Help | menusActive d = any ((=="hide.help.contents") . Plugin.m
 commandEnabled d (TreeCommand trace _) = dialog d==Nothing && maybe False (hitCurrent trace) (sideTree d)
 commandEnabled d (RegisteredMenu reference _) = dialog d==Nothing && case find ((==reference) . Plugin.menuReference) (contributedMenus d) of
   Nothing -> False
-  Just item | Plugin.menuName (Plugin.menuReference item)=="hide.agents.model" -> activeConversation d && not (null (conversationSettings d))
+  Just item | Plugin.menuName (Plugin.menuReference item)=="hide.agents.model" -> conversationChoicesAvailable d
   Just item | Plugin.menuSlot item=="context.source" -> case sourceInvocationTarget d of
     Just target@SourceTarget{} -> contextTargetCurrent d {contextTarget=Just target} && maybe False (textBuffer . documentBuffer) (activeDocument d)
     _ -> False
@@ -811,7 +811,7 @@ commandEnabled d (RevertChange bid version counts _) = case activeDocument d of
 commandEnabled d ToggleTerminalPin = maybe False (terminalWindow d) (activeWindow d)
 commandEnabled d cmd | cmd `elem` [Zoom,SplitVertical,SplitHorizontal], maybe False (windowPinned d) (activeWindow d) = False
 commandEnabled d CopyLocation = maybe False (\doc -> documentFile doc/=Nothing && not (byteMode (documentBuffer doc))) (activeDocument d)
-commandEnabled d AgentChoose = dialog d==Nothing && activeConversation d && not (null (conversationSettings d)) && any ((=="hide.agents.model") . Plugin.menuName . Plugin.menuReference) (contributedMenus d)
+commandEnabled d AgentChoose = dialog d==Nothing && conversationChoicesAvailable d && any ((=="hide.agents.model") . Plugin.menuName . Plugin.menuReference) (contributedMenus d)
 commandEnabled d (FormChoice reference version _) = dialog d==Nothing && contextMenu d/=Nothing && contextTargetCurrent d && case contextKind d of
   FormChoicesContext owned revision _->owned==reference && revision==version
   _->False
@@ -1597,7 +1597,10 @@ runCommandCore cmd source = Bifunctor.first (clampHexScroll source) $ go cmd (so
     go AgentCancel d = contributedSession "hide.agents.cancel" d
     go AgentResume d = contributedSession "hide.agents.resume" d
     go AgentNew d = contributedSession "hide.agents.new" d
-    go AgentChoose d = contributedSession "hide.agents.model" d
+    go AgentChoose d
+      | activeConversation d, agentReplying d || agentQueued d>0 =
+          (d {status="Wait for the agent's replies and queued messages before changing settings."},[])
+      | otherwise = contributedSession "hide.agents.model" d
     go FormChoice{} d = (d,[])
     go AgentCopyRaw d = contributedSession "hide.agents.copy" d
     go SaveAs d = case activeWindow d of
@@ -3027,6 +3030,9 @@ rowInvocationTarget d
 
 conversationSettings :: Desktop -> [AgentSetting]
 conversationSettings d=if T.null (conversationTarget d) then agentSettings d else childAgentSettings d
+
+conversationChoicesAvailable :: Desktop -> Bool
+conversationChoicesAvailable d=activeConversation d && not (agentReplying d) && agentQueued d==0 && not (null (conversationSettings d))
 conversationSteering :: Desktop -> Bool
 conversationSteering d=if T.null (conversationTarget d) then agentSteering d else childAgentSteering d
 conversationContextUsage :: Desktop -> Maybe (Integer,Integer)

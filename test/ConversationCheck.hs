@@ -1816,7 +1816,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
       check "unfolding restores individual detail state"
         (conversationText reopenedGroup==conversationText detailGroup)
       check "provider settings appear in the title" (conversationTitle streamed=="fixture-model (high) ▼")
-      effortChanged<-withChoiceMenus runtime reopenedGroup $ \tickChoices act mounted->do
+      effortChanged<-withChoiceMenus runtime reopenedGroup $ \tickChoices act mountedInitial->do
         let popupReference d=case contextKind d of FormChoicesContext reference _ _->Just reference; _->Nothing
             awaitChoice label predicate initial=timeout 5000000 (loop initial) >>= maybe (error ("Choice popup did not complete: "++label)) pure
               where loop d=do
@@ -1838,9 +1838,28 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
                 Right (_,choices)->any (\choice->AH.configId choice==option && AH.configCurrent choice==value) choices
                 _->False)
             select index d=act (handleEvent (V.EvKey V.KEnter []) d {contextMenu=fmap (\(rect,_)->(rect,index)) (contextMenu d)})
-            conversationWindow=fromMaybe (error "conversation window") (activeWindow mounted)
+        mounted<-awaitChoice "waiting for the agent to become idle"
+          (\d->pure (not (agentReplying d) && agentQueued d==0)) mountedInitial
+        let conversationWindow=fromMaybe (error "conversation window") (activeWindow mounted)
             titleRect=agentTitleRect mounted conversationWindow
-        titleMenu<-act (handleEvent (V.EvMouseDown (left titleRect) (top titleRect) V.BLeft []) mounted) >>= opened "opening model categories"
+            clickTitle=handleEvent (V.EvMouseDown (left titleRect) (top titleRect) V.BLeft [])
+            toolsAction=case [command | (index,("Tools",_,_))<-zip [0..] menus,
+                              (AgentChoose,MenuItem _ _ command)<-menuEntriesFor mounted index] of
+              [command]->command
+              _->error "Conversation model menu contribution"
+        check "conversation settings are available once the provider is idle"
+          (commandEnabled mounted AgentChoose && commandEnabled mounted toolsAction)
+        forM_ [mounted {agentReplying=True},mounted {agentQueued=1}] $ \blocked->do
+          check "active replies and queued queries disable conversation settings in Tools"
+            (not (commandEnabled blocked AgentChoose) && not (commandEnabled blocked toolsAction))
+          let (clicked,effects)=clickTitle blocked
+          check "clicking the model during work explains when changes are available"
+            (null effects && drag clicked==Nothing && "Wait for the agent's replies" `T.isPrefixOf` status clicked)
+        let noChoices=mounted {agentSettings=[]}
+        check "providers without choices keep a plain title and disable the Tools action"
+          (conversationTitle noChoices=="Conversation" && not (commandEnabled noChoices AgentChoose) &&
+            not (commandEnabled noChoices toolsAction))
+        titleMenu<-act (clickTitle mounted) >>= opened "opening model categories"
         check "title click opens the two-level popup without a modal or moving the window"
           (dialog titleMenu==Nothing && drag titleMenu==Nothing && length (contextItemsFor titleMenu)==2)
         modelMenu<-select 0 titleMenu >>= submenu titleMenu
