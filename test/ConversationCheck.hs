@@ -62,7 +62,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Graphics.Vty as V
 import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
-import System.FilePath ((</>))
+import System.FilePath ((</>),takeDirectory)
 import System.IO (hClose,openTempFile)
 #ifndef mingw32_HOST_OS
 import Control.Concurrent.Async (Async)
@@ -1204,7 +1204,30 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
       check "late close of an older acquisition preserves the new bearer" . (==Just primary) =<< resolveAgentAccess access freshToken
       check "replacement preserves independent access to the stable agent" . (==Just primary) =<< resolveAgentAccess access independent
 
-      let profileDraft=edit "keep my draft after disconnect" replaced
+      let catalogueFile=config </> "agents.json"
+          reload d=do
+            captured<-captureConversationOperation runtime d >>= either (error . T.unpack) pure
+            pending<-action runtime [ConversationSessionAction (Session.ConfigureConversation
+              (Session.operationReceipt captured) Session.ReloadProviderLaunches)] d
+            await runtime "live launch catalogue reload completes"
+              (pure . (=="Agent launch settings reloaded.") . status) pending
+      savedCatalogue<-BS.readFile catalogueFile
+      BL.writeFile catalogueFile (encode (object ["selected" .= ("Alternate"::T.Text),
+        "launches" .= object ["Default" .= launchValue "default-fixture",
+          "Alternate" .= launchValue "changed-elsewhere"]]))
+      refreshed<-reload replaced
+      changedLaunch<-captureConversationOperation runtime refreshed >>= either (error . T.unpack) pure
+      check "reload keeps the live launch without treating it as the externally edited saved launch"
+        (Provider.executable (Session.operationProvider changedLaunch)=="alternate-fixture" &&
+          Session.operationCurrentProviderName changedLaunch==Nothing)
+      BS.writeFile catalogueFile savedCatalogue
+      restored<-reload refreshed
+      matchingLaunch<-captureConversationOperation runtime restored >>= either (error . T.unpack) pure
+      check "reload rediscovers an equal saved launch for the live provider"
+        (Session.operationCurrentProviderName matchingLaunch==Just "Alternate")
+      check "catalogue-only reload preserves the live acquisition" . (==Just primary) =<< resolveAgentAccess access freshToken
+
+      let profileDraft=edit "keep my draft after disconnect" restored
           savedLaunch=Provider.ProviderLaunch "saved-after-disconnect" ["--fixture"] []
           waitForDisk=do
             catalogue<-decodeStrict' <$> BS.readFile (config </> "agents.json")
@@ -1380,6 +1403,36 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
           absent<-target runtime initial
           check "an absent launch catalogue retains the built-in default"
             (Session.operationProviderProblem absent==Nothing && Session.operationProviderNames absent==["Default"])
+        resumePath<-(++".agent.json") <$> checkpointPath (sessionId record)
+        createDirectoryIfMissing True (takeDirectory resumePath)
+        let resumeRecord ident=encode (object
+              ["provider" .= object ["executable" .= ("remembered-fixture"::T.Text)]
+              ,"cwd" .= root,"sessionId" .= ident])
+            readResume=withRuntime $ \runtime->do
+              configured<-target runtime initial
+              resume<-Conversation.captureConversationSession runtime initial >>= either (error . T.unpack) pure
+              pure (configured,resume)
+            defaultWithId ident (configured,resume)=
+              Session.operationProviderProblem configured==Nothing &&
+              Session.operationProviderNames configured==["Default"] &&
+              Session.conversationResumeId resume==ident
+#ifndef mingw32_HOST_OS
+        createNamedPipe resumePath 0o600
+        blockedResume<-timeout 2000000 readResume
+        check "a resume sidecar pipe is ignored promptly without blocking the default launch"
+          (maybe False (defaultWithId "") blockedResume)
+        removeFile resumePath
+#endif
+        let oversizedResume=resumeRecord ("remembered-fixture"::T.Text)<>BL.replicate (1280*1024) 32
+        BL.writeFile resumePath oversizedResume
+        check "an oversized resume sidecar does not seed Resume or block the default launch" . defaultWithId "" =<< readResume
+        check "startup leaves the oversized resume sidecar intact" . (==oversizedResume) =<< BL.readFile resumePath
+        BL.writeFile resumePath (resumeRecord (T.replicate 4097 "x"))
+        check "an oversized provider session ID does not seed Resume" . defaultWithId "" =<< readResume
+        BL.writeFile resumePath (resumeRecord ("remembered-fixture"::T.Text))
+        check "a valid resume record still seeds its private ID with the default launch intact" .
+          defaultWithId "remembered-fixture" =<< readResume
+        removeFile resumePath
         createDirectory path
         withRuntime $ \runtime->do
           unreadable<-target runtime initial
@@ -1393,7 +1446,38 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
           check "a dangling configured link is unavailable"
             (isJust (Session.operationProviderProblem dangling) && null (Session.operationProviderNames dangling))
         removeFile path
+        createNamedPipe path 0o600
+        fifo<-timeout 2000000 $ withRuntime $ \runtime->target runtime initial
+        check "a catalogue pipe is rejected promptly without a writer or fallback"
+          (case fifo of
+            Just blocked->maybe False (T.isInfixOf "regular file") (Session.operationProviderProblem blocked) &&
+              null (Session.operationProviderNames blocked)
+            Nothing->False)
+        removeFile path
 #endif
+        let limit=1024*1024
+            exactLimit=saved<>BL.replicate (limit-BL.length saved) 32
+        BL.writeFile path (BL.snoc exactLimit 32)
+        withRuntime $ \runtime->do
+          oversized<-target runtime initial
+          check "an oversized valid catalogue is unavailable without falling back"
+            (maybe False (T.isInfixOf "1 MiB") (Session.operationProviderProblem oversized) &&
+              null (Session.operationProviderNames oversized))
+        BL.writeFile path exactLimit
+        withRuntime $ \runtime->do
+          atLimit<-target runtime initial
+          check "the catalogue byte limit is inclusive"
+            (Session.operationProviderProblem atLimit==Nothing && Session.operationProvider atLimit==launch)
+          -- This launch is comfortably below the scalar budget but its JSON
+          -- representation expands each control character to a six-byte escape.
+          let expands=Provider.ProviderLaunch "fixture" [replicate (180*1024) '\x01'] []
+          pending<-configure runtime (Session.SaveProvider "Oversized" expands) initial
+          rejected<-wait runtime "oversized catalogue save is rejected" (T.isInfixOf "1 MiB" . status) pending
+          after<-target runtime rejected
+          check "oversized encoded save keeps the current launch and the submitted retry"
+            (Session.operationCurrentProviderName after==Just "Repaired" &&
+              Session.operationProviderRetry after && Session.operationProvider after==expands)
+          check "oversized encoded save leaves the previous catalogue bytes intact" . (==exactLimit) =<< BL.readFile path
         BS.writeFile path malformed
         withRuntime $ \runtime->do
           shown<-apply runtime [AgentAction "show" []] initial

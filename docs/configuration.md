@@ -401,6 +401,12 @@ in the private `thc-edit/agents.json` file under the user configuration
 directory (`$XDG_CONFIG_HOME` or `~/.config` on macOS and Linux).
 In an SSH session, that file is on the remote host. Newly started editors
 use the saved default. Other running editors keep their current launch.
+The catalogue must be a readable regular file and may contain up to 1 MiB of
+JSON, including whitespace. A save that would exceed this limit leaves the
+previous file intact.
+Saved provider session IDs are read from a separate record with a 1.25 MiB
+limit. An unreadable or invalid record leaves **Resume session…** without a
+prefilled ID. The saved launch remains available.
 
 If `agents.json` is missing, the editor offers the built-in launch. An
 unreadable or invalid file blocks launches that depend on those settings.
