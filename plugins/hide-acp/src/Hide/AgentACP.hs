@@ -89,7 +89,7 @@ startACPProvider kind _identity launch endpoints context host request emit=safel
       else throwIO err
   runtime<-Runtime client <$> newMVar M.empty <*> newTVarIO True <*> newTVarIO False <*> newIORef False
     <*> newIORef Nothing <*> pure (startResume request <|> (sourceSessionKey <$> startSource request)) <*> pure bearerKeys <*> pure emit <*> pure host
-    <*> newMVar [] <*> newTVarIO 0 <*> newEmptyMVar <*> newIORef Null <*> newMVar () <*> newIORef (startResume request==Nothing) <*> newIORef ("",False) <*> newIORef M.empty <*> newIORef Null <*> pure kind <*> newIORef Nothing <*> pure root <*> newMVar False
+    <*> newMVar [] <*> newTVarIO 0 <*> newEmptyMVar <*> newIORef Null <*> newMVar () <*> newIORef (startResume request==Nothing) <*> newIORef emptyTurnOutput <*> newIORef M.empty <*> newIORef Null <*> pure kind <*> newIORef Nothing <*> pure root <*> newMVar False
   worker<-async (pump runtime `finally` (publishClosed runtime `finally` failPending runtime "ACP connection closed."))
   putMVar (pumpWorker runtime) worker
   restore (setup runtime root) `onException` close runtime
@@ -141,14 +141,23 @@ startACPProvider kind _identity launch endpoints context host request emit=safel
 -- Each provider has one prompt owner and one bounded approval worker. The pump
 -- remains free to correlate replies while the human considers a permission.
 data Runtime = Runtime
-  { client :: A.Client, pending :: MVar (M.Map Int (Text, TMVar (Either Text Value)))
+  { client :: A.Client, pending :: MVar (M.Map Int PendingRequest)
   , live :: TVar Bool, cancelled :: TVar Bool, closed :: IORef Bool
   , sessionKey :: IORef (Maybe Text), parentKey :: Maybe Text, mcpKeys :: [Text]
   , publish :: DriverEvent -> IO (), hostServices :: ProviderHost
   , nativeReplies :: MVar [NativeReply], nativeEpoch :: TVar Int, pumpWorker :: MVar (Async ())
   , configuration :: IORef Value, serial :: MVar (), firstPrompt :: IORef Bool
-  , output :: IORef (Text,Bool), streamTails :: IORef (M.Map Text Text), initializeInfo :: IORef Value
+  , output :: IORef TurnOutput, streamTails :: IORef (M.Map Text Text), initializeInfo :: IORef Value
   , providerKind :: !ProviderKind, activeTurn :: IORef (Maybe (ProviderTurnId,Int)), providerDirectory :: !FilePath, closePublished :: MVar Bool }
+
+data PendingRequest
+  = PendingRPC !Text !(TMVar (Either Text Value))
+  | PendingPrompt !(TMVar (Either Text ProviderTurnResult))
+
+data TurnOutput = TurnOutput !Int ![Text] !Bool
+
+emptyTurnOutput :: TurnOutput
+emptyTurnOutput=TurnOutput 0 [] False
 
 -- Existing pump correlation owns pending host results, including lightweight
 -- exit waiters. No per-result worker or second host ingress is created.
@@ -186,7 +195,7 @@ withRequest runtime method args await=mask $ \restore -> do
     if not alive then pure (requests,Nothing) else do
       reply<-newEmptyTMVarIO
       ident<-A.request (client runtime) method args
-      pure (M.insert ident (method,reply) requests,Just (ident,reply))
+      pure (M.insert ident (PendingRPC method reply) requests,Just (ident,reply))
   case registered of
     Nothing->pure (Left "ACP provider is closed.")
     Just (ident,reply)->restore (await reply) `finally` modifyMVar_ (pending runtime) (pure . M.delete ident)
@@ -195,7 +204,9 @@ failPending :: Runtime -> Text -> IO ()
 failPending runtime reason=modifyMVar_ (pending runtime) $ \requests -> do
   atomically $ do
     writeTVar (live runtime) False
-    mapM_ (\(_,reply)->void (tryPutTMVar reply (Left reason))) (M.elems requests)
+    forM_ (M.elems requests) $ \request->case request of
+      PendingRPC _ reply->void (tryPutTMVar reply (Left reason))
+      PendingPrompt reply->void (tryPutTMVar reply (Left reason))
   pure M.empty
 
 -- A successful close publication belongs to the connection, not the pump's
@@ -271,7 +282,7 @@ deliver runtime sid context ident turn message extra submission=do
 
 -- Children retain the existing cancellation timeout. Primary's owner polls the
 -- real terminal response and preserves its cancellation barrier until that reply.
-awaitTurnCell :: Runtime -> TMVar (Either Text Value) -> IO (Either Text Value)
+awaitTurnCell :: Runtime -> TMVar (Either Text ProviderTurnResult) -> IO (Either Text ProviderTurnResult)
 awaitTurnCell runtime reply
   | providerKind runtime==PrimaryProvider=atomically (readTMVar reply)
   | otherwise=do
@@ -303,9 +314,9 @@ beginTurn runtime sid turn blocks submission=safely $ mask $ \restore->do
       Right (Just ident)->do
         writeIORef (firstPrompt runtime) False
         atomically (writeTVar (cancelled runtime) False)
-        writeIORef (output runtime) ("",False)
+        writeIORef (output runtime) emptyTurnOutput
         writeIORef (activeTurn runtime) (Just (turn,ident))
-        pure (M.insert ident ("session/prompt",reply) requests,Just ident)
+        pure (M.insert ident (PendingPrompt reply) requests,Just ident)
   ident<-maybe (raise "Provider submission retired before send.") pure admitted
   let cancelExact=withMVar (pending runtime) $ \_->do
         current<-readIORef (activeTurn runtime)
@@ -341,7 +352,7 @@ withRequestPrepared runtime turn submission method args=mask $ \restore->do
       if alive && not stopped then claimProviderSubmission submission else pure False
     case sent of
       Left err->raise err
-      Right value->pure (maybe requests (\ident->M.insert ident (method,reply) requests) value,value)
+      Right value->pure (maybe requests (\ident->M.insert ident (PendingRPC method reply) requests) value,value)
   case registered of
     Nothing->raise "Provider submission retired before send."
     Just ident->restore (do
@@ -359,51 +370,27 @@ pump runtime=do
   where
     handle (A.Response ident result) = mask $ \restore->do
       correlated<-withMVar (pending runtime) (pure . M.lookup ident)
-      forM_ correlated $ \(method,reply)->do
-        let openingSession=method `elem` ["session/new","session/fork","session/load","session/resume"]
-        -- Correlation remains installed while the pump prepares completion. The
-        -- active turn prevents a new prompt; cancellation takes only metadata.
-        completed<-restore $ do
-          when (method=="session/prompt") $ do
-            tails<-atomicModifyIORef' (streamTails runtime) (\values->(M.empty,values))
-            forM_ (M.toList tails) (\(kind,text)->emitChunk runtime kind text False)
-          -- Establish the session before waking setup, so adjacent updates use
-          -- the same opening response. Framing/publication runs outside pending.
-          when openingSession $ case result of
-            Right value->case field "sessionId" value <|> (if method `elem` ["session/load","session/resume"] then parentKey runtime else Nothing) of
-              Just sid | not (T.null sid),T.length sid<=4096,not (T.any (<' ') sid),
-                method/="session/fork" || Just sid/=parentKey runtime,
-                method `notElem` ["session/load","session/resume"] || Just sid==parentKey runtime->do
-                  writeIORef (sessionKey runtime) (Just sid)
-                  writeIORef (configuration runtime) value
-              _->pure ()
-            _->pure ()
-          when (method=="session/set_config_option") $ case result of
-            Right value | field "configOptions" value/=(Nothing::Maybe [Value])->do
-              writeIORef (configuration runtime) value
-              publishCapabilities runtime
-            _->pure ()
-          value<-if method=="session/prompt" then do
-            (text,truncated)<-readIORef (output runtime)
-            keys<-privateKeys runtime
-            let redact original=foldr (\key->T.replace key "[private]") original keys
-            pure (either (const (Left "ACP request failed.")) (\replyValue->Right (object ["text" .= text,"truncated" .= truncated,
-              "stopReason" .= fmap redact (field "stopReason" replyValue::Maybe Text)])) result)
-            else pure $ case result of
-              Left rpcFailure
-                | openingSession && field "code" rpcFailure==Just (-32000::Int)->
-                    Left "ACP provider requires authentication. Sign in using the agent's own tools on the host running Hide, then retry."
-                | otherwise->Left "ACP request failed."
-              Right response->Right response
-          evaluate (force value)
-        modifyMVar_ (pending runtime) $ \requests->case M.lookup ident requests of
-          Just (_,owner) | owner==reply->do
-            when (method=="session/prompt") $ modifyIORef' (activeTurn runtime) $ \active->case active of
-              Just (_,request) | request==ident->Nothing
-              _->active
-            atomically (void (tryPutTMVar reply completed))
-            pure (M.delete ident requests)
-          _->pure requests
+      -- Keep correlation installed during preparation. The active turn still
+      -- blocks a successor, while cancellation only needs the metadata lock.
+      case correlated of
+        Just (PendingPrompt reply)->do
+          completed<-restore (completePrompt result)
+          modifyMVar_ (pending runtime) $ \requests->case M.lookup ident requests of
+            Just (PendingPrompt owner) | owner==reply->do
+              modifyIORef' (activeTurn runtime) $ \active->case active of
+                Just (_,request) | request==ident->Nothing
+                _->active
+              atomically (void (tryPutTMVar reply completed))
+              pure (M.delete ident requests)
+            _->pure requests
+        Just (PendingRPC method reply)->do
+          completed<-restore (completeRPC method result)
+          modifyMVar_ (pending runtime) $ \requests->case M.lookup ident requests of
+            Just (PendingRPC _ owner) | owner==reply->do
+              atomically (void (tryPutTMVar reply completed))
+              pure (M.delete ident requests)
+            _->pure requests
+        Nothing->pure ()
     handle (A.Disconnected _)=publishClosed runtime `finally` failPending runtime "ACP provider disconnected."
     handle (A.Notification "session/update" params)=do
       expected<-readIORef (sessionKey runtime)
@@ -428,6 +415,40 @@ pump runtime=do
       if expected/=Nothing && field "sessionId" params==expected
         then nativeRequest runtime ident method params
         else A.respond (client runtime) ident (Left (failure "Unknown session."))
+    completePrompt result=do
+      tails<-atomicModifyIORef' (streamTails runtime) (\values->(M.empty,values))
+      forM_ (M.toList tails) (\(kind,text)->emitChunk runtime kind text False)
+      TurnOutput _ chunks truncated<-atomicModifyIORef' (output runtime) (\retained->(emptyTurnOutput,retained))
+      case result of
+        Left _->pure (Left "ACP request failed.")
+        Right response->do
+          keys<-privateKeys runtime
+          let redact original=foldr (\key->T.replace key "[private]") original keys
+          reason<-evaluate (force (fmap redact (field "stopReason" response)))
+          Right <$> evaluate (ProviderTurnResult (T.concat (reverse chunks)) truncated reason)
+    completeRPC method result=do
+      let openingSession=method `elem` ["session/new","session/fork","session/load","session/resume"]
+      -- Install session state before waking setup, so adjacent updates bind to it.
+      when openingSession $ case result of
+        Right value->case field "sessionId" value <|> (if method `elem` ["session/load","session/resume"] then parentKey runtime else Nothing) of
+          Just sid | not (T.null sid),T.length sid<=4096,not (T.any (<' ') sid),
+            method/="session/fork" || Just sid/=parentKey runtime,
+            method `notElem` ["session/load","session/resume"] || Just sid==parentKey runtime->do
+              writeIORef (sessionKey runtime) (Just sid)
+              writeIORef (configuration runtime) value
+          _->pure ()
+        _->pure ()
+      when (method=="session/set_config_option") $ case result of
+        Right value | field "configOptions" value/=(Nothing::Maybe [Value])->do
+          writeIORef (configuration runtime) value
+          publishCapabilities runtime
+        _->pure ()
+      evaluate $ force $ case result of
+        Left rpcFailure
+          | openingSession && field "code" rpcFailure==Just (-32000::Int)->
+              Left "ACP provider requires authentication. Sign in using the agent's own tools on the host running Hide, then retry."
+          | otherwise->Left "ACP request failed."
+        Right response->Right response
     chunk kind update=case field "content" update of
       Just content | field "type" content==Just ("text"::Text),Just text<-field "text" content->do
         keys<-privateKeys runtime
@@ -476,9 +497,16 @@ publishUpdate runtime kind value = publish runtime (ProviderUpdate kind value)
 
 emitChunk :: Runtime -> Text -> Text -> Bool -> IO ()
 emitChunk runtime kind text truncated=unless (T.null text && not truncated) $ do
-  when (kind=="output") $ modifyIORef' (output runtime) $ \(old,wasTruncated)->
-    let combined=old<>text in if providerKind runtime==PrimaryProvider then (combined,wasTruncated || truncated)
-      else (T.take 131072 combined,wasTruncated || truncated || T.length combined>131072)
+  when (kind=="output") $ modifyIORef' (output runtime) $ \(TurnOutput retained chunks wasTruncated)->
+    -- Primary has a separate full transcript. A prefix beyond the Hub's
+    -- encoded result limit already produces its existing oversized sentinel.
+    let limit=if providerKind runtime==PrimaryProvider then 1024*1024 else 131072
+        size=T.length text
+        remaining=limit-retained
+        kept=min remaining size
+        copied=T.copy (T.take kept text)
+        captured=if kept==0 then chunks else copied `seq` copied:chunks
+    in TurnOutput (retained+kept) captured (wasTruncated || truncated || size>remaining)
   publishUpdate runtime kind (object ["text" .= T.take 8192 text,"truncated" .= (truncated || T.length text>8192)])
   when (providerKind runtime==PrimaryProvider && kind `elem` ["output","user"])
     (emitContent runtime (ProviderMessage (if kind=="output" then "Agent" else "You") text))

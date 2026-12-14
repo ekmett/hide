@@ -506,7 +506,7 @@ wardenChecks=bracket temporary removePathForcibly $ \directory->do
       (const (pure (Right (Agent.Capabilities False False False []))))
       (\turn _ _ submission->do
         admitted<-STM.atomically (Provider.claimProviderSubmission submission)
-        pure (if admitted then Right (Provider.ProviderTurn turn (finished (Right Null)) (pure ())) else Left "Submission retired"))
+        pure (if admitted then Right (Provider.ProviderTurn turn (finished (Right (Provider.ProviderTurnResult "" False Nothing))) (pure ())) else Left "Submission retired"))
       (pure ()) (pure ()) (\_ _ _ _->pure (Left "Steering unavailable"))))
     deliver driver text=do
       turn<-Provider.newProviderTurnId

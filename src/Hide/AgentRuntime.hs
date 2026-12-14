@@ -88,7 +88,7 @@ data ProviderCall a where
 data PrimaryDelivery = PrimaryDelivery
   { deliveryDirectory :: !FilePath, deliveryProvider :: !(Maybe ProviderIdentity), deliverySession :: !Text
   , deliveryMessage :: !HubMessage, deliveryTurn :: !ProviderTurnId, deliverySubmission :: !ProviderSubmission
-  , deliveryAdmission :: MVar (Either Text ()), deliveryResult :: MVar (Either Text Value) }
+  , deliveryAdmission :: MVar (Either Text ()), deliveryResult :: MVar (Either Text ProviderTurnResult) }
 instance Eq PrimaryDelivery where a==b=deliveryResult a==deliveryResult b
 
 
@@ -403,7 +403,7 @@ rejectPrimaryDelivery runtime delivery reason=withMVar (runtimeState runtime) $ 
 -- pending until that real provider outcome.
 -- Returns whether this call settled an admitted delivery. Calls without one may
 -- still update the matching external human turn's existing busy advertisement.
-completePrimaryDelivery :: AgentRuntime -> Maybe ProviderIdentity -> Maybe Text -> Bool -> Either Text Value -> IO Bool
+completePrimaryDelivery :: AgentRuntime -> Maybe ProviderIdentity -> Maybe Text -> Bool -> Either Text ProviderTurnResult -> IO Bool
 completePrimaryDelivery runtime client session busy result=case (client,session) of
   (Just current,Just key)->do
     let owner=current
@@ -436,7 +436,7 @@ driverBinding state directory owner key=case primaryState state of
 
 deliveryWaiting :: PrimaryDelivery -> IO Bool
 deliveryWaiting delivery=isEmptyMVar (deliveryResult delivery)
-settleDelivery :: Either Text Value -> PrimaryDelivery -> IO Bool
+settleDelivery :: Either Text ProviderTurnResult -> PrimaryDelivery -> IO Bool
 settleDelivery result delivery=do
   retireProviderSubmission (deliverySubmission delivery)
   void (tryPutMVar (deliveryAdmission delivery) (either Left (const (Right ())) result))

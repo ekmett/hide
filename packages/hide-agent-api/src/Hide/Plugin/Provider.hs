@@ -11,11 +11,10 @@ module Hide.Plugin.Provider
   ( ProviderLaunch(..), ProviderIdentity, newProviderIdentity
   , ProviderTurnId, newProviderTurnId
   , ProviderSubmission, newProviderSubmission, retireProviderSubmission, retireProviderSubmissionSTM, claimProviderSubmission
-  , ProviderReply(..), ProviderTurn(..)
+  , ProviderReply(..), ProviderTurnResult(..), ProviderTurn(..)
   ) where
 
 import Control.Concurrent.STM
-import Data.Aeson (Value)
 import Data.Text (Text)
 import Data.Unique (Unique,newUnique,hashUnique)
 
@@ -66,11 +65,19 @@ data ProviderReply a = ProviderReply
   , retireProviderReply :: IO ()
   }
 
+-- | Redacted terminal output. A provider retains a bounded text prefix and
+-- marks omitted output, independently of its live transcript callbacks.
+data ProviderTurnResult = ProviderTurnResult
+  { turnText :: !Text
+  , turnTruncated :: !Bool
+  , turnStopReason :: !(Maybe Text)
+  } deriving (Eq,Show)
+
 -- | Successful send admission and the later terminal outcome are separate.
 -- Cancel belongs to this exact turn; it never cancels whichever turn is newer.
 data ProviderTurn = ProviderTurn
   { providerTurnId :: !ProviderTurnId
-  , providerTurnReply :: !(ProviderReply Value)
+  , providerTurnReply :: !(ProviderReply ProviderTurnResult)
   , cancelProviderTurn :: IO ()
   }
 

@@ -25,6 +25,7 @@ import Hide.AgentHub
 import qualified Hide.AgentUI
 import Hide.AgentServicesHost (agentServices)
 import Hide.Plugin.AgentServices (AgentServices(..))
+import Hide.Plugin.Provider (ProviderTurnResult(..))
 import qualified Hide.Plugin.Session as Plugin
 import qualified Hide.Plugin.Tool as Tool
 
@@ -42,7 +43,7 @@ checks=Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTool
         (\turn message _ _->completedTurn turn $ do
           atomically (modifyTVar' delivered (++[message]))
           atomically (readTVar gate >>= check)
-          pure (Right (String (messageText message))))
+          pure (Right (ProviderTurnResult (messageText message) False (Just "finished"))))
         (atomically (writeTVar gate True)) (atomically (writeTVar gate True)) (\_ _ _ _->pure (Left "unsupported"))
       launcher request _=modifyIORef' launched (++[request]) >> pure (Right (driver (startAgent request)))
       right=either (error . T.unpack) pure
@@ -65,7 +66,7 @@ checks=Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTool
       "model" .= ("large"::T.Text),"effort" .= ("high"::T.Text),"workspace" .= object ["mode" .= ("worktree"::T.Text),"ref" .= ("HEAD"::T.Text),"branch" .= ("feature/child"::T.Text),"name" .= ("child feature"::T.Text)]]) >>= right
     let child=identOf spawned
     completed<-call (Agent owner) "agent_wait" (object ["agentId" .= agentIdText child,"ticket" .= ticketOf spawned,"timeoutMs" .= (1000::Int)]) >>= right
-    ensure "spawn queues initial task and returns a waitable ticket" (field "status" completed==Just ("completed"::T.Text) && field "result" completed==Just ("Initial work"::T.Text))
+    ensure "spawn queues initial task and returns a waitable ticket" (field "status" completed==Just ("completed"::T.Text) && field "result" completed==Just (object ["text" .= ("Initial work"::T.Text),"truncated" .= False,"stopReason" .= ("finished"::T.Text)]))
     requests<-readIORef launched
     ensure "host actor and cwd alone determine ownership and workspace root" (case requests of
       [request]->startOwner request==Agent owner && spawnDirectory (startSpec request)==directory &&

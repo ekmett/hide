@@ -13,7 +13,7 @@ import qualified Control.Concurrent.STM as STM
 import Control.Concurrent.MVar (newEmptyMVar,putMVar,readMVar,takeMVar,tryPutMVar,tryReadMVar,tryTakeMVar)
 import Control.Exception (finally)
 import Control.Monad (unless,void,forM_,when)
-import Data.Aeson (Value(Null),object,(.=))
+import Data.Aeson (object,(.=))
 import Data.IORef
 import Data.Either (isLeft)
 import qualified Data.Text as T
@@ -400,7 +400,7 @@ fakeProvider :: StartAgentProvider
 fakeProvider _ _ _ _ _ _ request _=pure (Right (AgentDriver
   (spawnDirectory (startSpec request)) "private-session-reference" (Capabilities False False True [])
   (const (pure (Right (Capabilities False False True []))))
-  (\turn _ _ _->pure (Right (ProviderTurn turn (finished (Right Null)) (pure ()))))
+  (\turn _ _ _->pure (Right (ProviderTurn turn (finished (Right (ProviderTurnResult "" False Nothing))) (pure ()))))
   (pure ()) (pure ()) (\_ _ _ _->pure (Right ()))))
 
 finished :: Either T.Text a -> ProviderReply a

@@ -123,7 +123,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
     unsent<-driverDeliver running unsentTurn (prompt "retired first prompt") [] retired
     check "retired first prompt never acquires the provider turn" (case unsent of Left _->True; _->False)
     completed<-deliver running (prompt "ordinary")
-    check "provider completion reaches driver caller" (case completed of Right value->field "stopReason" value==Just ("end_turn"::T.Text); _->False)
+    check "provider completion reaches driver caller" (case completed of Right value->turnStopReason value==Just "end_turn"; _->False)
     observed<-readIORef events
     check "public updates include bounded text and tools without provider keys" (any ((=="output").fst) observed && any ((=="tool").fst) observed && not ("private-child-key" `T.isInfixOf` T.pack (show observed)))
     check "provider context usage reaches child updates" (any (\(kind,value)->kind=="usage" && field "used" value==Just (120::Integer) && field "size" value==Just (1000::Integer)) observed)
@@ -137,7 +137,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
     split<-deliver running (prompt "split") >>= right "split output"
     splitEvents<-readIORef events
     let joined=T.concat [text | ("output",value)<-splitEvents,Just text<-[field "text" value]]
-    check "streamed session reference stays private across chunk boundaries" (not ("private-child-key" `T.isInfixOf` joined) && field "text" split==Just ("Output [private] suffix"::T.Text))
+    check "streamed session reference stays private across chunk boundaries" (not ("private-child-key" `T.isInfixOf` joined) && turnText split=="Output [private] suffix")
     forM_ ["whole","split"] $ \mode->do
       writeIORef events []
       credentialResult<-deliver running (prompt ("credentials "<>mode)) >>= right "credential echo"
@@ -157,7 +157,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
     unsupportedSteer<-steer running unsupportedTurn (prompt "not sent")
     check "unadvertised steering is rejected before RPC" (case unsupportedSteer of Left _->True; _->False)
     large<-deliver running (prompt "large") >>= right "large output"
-    check "large provider output is bounded" (maybe False ((<=131072).T.length) (field "text" large) && field "truncated" large==Just True)
+    check "large provider output is bounded" (T.length (turnText large)==131072 && turnTruncated large)
     entries<-logs
     let initial=[p | entry<-entries,field "method" entry==Just ("initialize"::T.Text),Just p<-[field "params" entry::Maybe Value]]
         prompts=[p | entry<-entries,field "method" entry==Just ("session/prompt"::T.Text),Just p<-[field "params" entry::Maybe Value]]
@@ -209,6 +209,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
   -- cancelling an old completed turn must not touch the next active prompt.
   finalContentGate<-newIORef Nothing
   publicationFailure<-newIORef False
+  primaryOutputChars<-newIORef 0
   let primaryEmit ProviderClosed=readIORef publicationFailure >>= \failed->when failed (ioError (userError "closed publication failed"))
       primaryEmit event=emit event
       content _ (ProviderMessage _ "private-")=do
@@ -216,6 +217,8 @@ checks=bracket temporary removePathForcibly $ \root -> do
         when failed (ioError (userError "content publication failed"))
         gate<-readIORef finalContentGate
         forM_ gate $ \(entered,released)->putMVar entered () >> readMVar released
+      content _ (ProviderMessage "Agent" chunk) | "xxx" `T.isPrefixOf` chunk=
+        modifyIORef' primaryOutputChars (+T.length chunk)
       content _ _=pure ()
   identity<-newProviderIdentity
   primary<-startACPProvider PrimaryProvider identity
@@ -226,7 +229,11 @@ checks=bracket temporary removePathForcibly $ \root -> do
       turn<-newProviderTurnId
       driverDeliver running turn (HubMessage 2 Human (T.replicate 70000 "x") True) [] submission >>= right "large primary prompt admission"
     firstResult<-awaitProviderReply (providerTurnReply earlier) >>= right "large primary prompt completion"
-    check "primary input exceeds the child message bound" (field "stopReason" firstResult==Just ("end_turn"::T.Text))
+    check "primary input exceeds the child message bound" (turnStopReason firstResult==Just "end_turn")
+    largePrimary<-deliver running (prompt "large-primary") >>= right "large primary output"
+    streamedChars<-readIORef primaryOutputChars
+    check "primary terminal output is bounded independently of the full stream"
+      (T.length (turnText largePrimary)==1024*1024 && turnTruncated largePrimary && streamedChars==122*9000)
     active<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
       turn<-newProviderTurnId
       admitted<-timeout 2000000 (driverDeliver running turn (HubMessage 3 Human "stall" True) [] submission)
@@ -241,7 +248,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
     check "retired steering is refused before send" (case refusedSteer of Left _->True; _->False)
     _<-steer running (providerTurnId active) (HubMessage 5 Human "accepted" True) >>= right "next-turn steering after retired submission"
     finished<-timeout 2000000 (awaitProviderReply (providerTurnReply active)) >>= maybe (error "active turn lost after old cancellation") (right "active turn completion")
-    check "old-turn cancellation and uncommitted steering leave the active prompt intact" (field "stopReason" finished==Just ("end_turn"::T.Text))
+    check "old-turn cancellation and uncommitted steering leave the active prompt intact" (turnStopReason finished==Just "end_turn")
     entered<-newEmptyMVar
     released<-newEmptyMVar
     writeIORef finalContentGate (Just (entered,released))
@@ -254,7 +261,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
       cancelled<-timeout 2000000 (cancelProviderTurn finalizing) `finally` void (tryPutMVar released ())
       check "exact-turn cancellation does not wait for terminal content adoption" (cancelled==Just ())
       ended<-timeout 2000000 (awaitProviderReply (providerTurnReply finalizing)) >>= maybe (error "terminal reply never completed") (right "terminal reply completion")
-      check "terminal reply survives cancellation while content is being adopted" (field "stopReason" ended==Just ("end_turn"::T.Text))
+      check "terminal reply survives cancellation while content is being adopted" (turnStopReason ended==Just "end_turn")
     writeIORef finalContentGate Nothing
     writeIORef publicationFailure True
     broken<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
@@ -410,12 +417,12 @@ denyPermission _=pure (ProviderReply (pure (Just (Right Nothing))) (pure (Right 
 
 -- Existing cases assert terminal outcomes; keep their submission lifetime until
 -- that result. Tests below the driver also check prepared admission separately.
-deliver :: AgentDriver -> HubMessage -> IO (Either T.Text Value)
+deliver :: AgentDriver -> HubMessage -> IO (Either T.Text ProviderTurnResult)
 deliver driver message=do
   turn<-newProviderTurnId
   deliverAt driver turn message
 
-deliverAt :: AgentDriver -> ProviderTurnId -> HubMessage -> IO (Either T.Text Value)
+deliverAt :: AgentDriver -> ProviderTurnId -> HubMessage -> IO (Either T.Text ProviderTurnResult)
 deliverAt driver turn message=bracket newProviderSubmission retireProviderSubmission $ \submission->do
   admitted<-driverDeliver driver turn message [] submission
   either (pure . Left) (awaitProviderReply . providerTurnReply) admitted
@@ -467,7 +474,7 @@ fixture=unlines
   , "  elif 'final-tail' in text:"
   , "   update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'private-'}}); reply(i,{'stopReason':'end_turn'})"
   , "  elif 'large' in text:"
-  , "   for n in range(24): update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'x'*9000}})"
+  , "   for n in range(122 if 'large-primary' in text else 24): update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'x'*9000}})"
   , "   reply(i,{'stopReason':'end_turn'})"
   , "  else:"
   , "   update({'sessionUpdate':'usage_update','used':120,'size':1000}); update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Output '+sid}}); update({'sessionUpdate':'tool_call','toolCallId':'inspect-1','title':'Inspect source','status':'pending','rawInput':{'sessionId':sid}}); update({'sessionUpdate':'tool_call_update','toolCallId':'inspect-1','status':'completed'}); update({'sessionUpdate':'plan','entries':[{'content':'Plan '+sid,'priority':'high','status':'in_progress','raw':'raw-plan-detail'}]}); reply(i,{'stopReason':'end_turn'})"

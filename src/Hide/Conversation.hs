@@ -1022,19 +1022,19 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
 -- Sample before draining the mailbox. A ready receipt implies the provider has
 -- published all preceding content. The drain can retire this acquisition, so
 -- only adopt a completion that still owns the current turn afterwards.
-pollProviderTurn :: State -> IO (Maybe (ProviderTurnId,Either Text Value))
+pollProviderTurn :: State -> IO (Maybe (ProviderTurnId,Either Text ProviderTurnResult))
 pollProviderTurn s=case activeTurn s of
   Nothing->pure Nothing
   Just turn->fmap (fmap (\result->(providerTurnId turn,result))) (pollProviderReply (providerTurnReply turn))
 
-adoptProviderTurn :: ConversationState -> Maybe (ProviderTurnId,Either Text Value) -> Desktop -> IO Desktop
+adoptProviderTurn :: ConversationState -> Maybe (ProviderTurnId,Either Text ProviderTurnResult) -> Desktop -> IO Desktop
 adoptProviderTurn runtime@(ConversationState _ ref _ _) ready d=case ready of
   Just (ident,result)->do
     latest<-readIORef ref
     if currentTurn latest/=Just ident then pure d else do
       modifyIORef' ref (\state->state {pending=M.empty,activeTurn=Nothing,currentTurn=Nothing})
       completeConversationDelivery runtime result
-      pure d {status=either id (\value->"Agent: "<>fromMaybe "finished" (field "stopReason" value)) result}
+      pure d {status=either id (\value->"Agent: "<>fromMaybe "finished" (turnStopReason value)) result}
   Nothing->pure d
 
 -- Supply guidance once per connection and again when its saved value changes.
@@ -2304,7 +2304,7 @@ recentChildHistory hub ident next=go (max 0 (next-101)) [] False
 
 -- Publish the next human turn before releasing the Hub ticket. Otherwise its
 -- worker can dequeue another peer in the gap before the editor's next tick.
-completeConversationDelivery :: ConversationState -> Either Text Value -> IO ()
+completeConversationDelivery :: ConversationState -> Either Text ProviderTurnResult -> IO ()
 completeConversationDelivery (ConversationState _ ref _ agents) result=do
   s<-readIORef ref
   void (AR.completePrimaryDelivery agents (connectionIdentity s) (session s) (busy s || queryCount "" (queuedQueries s)>0) result)

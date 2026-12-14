@@ -490,7 +490,7 @@ captureContent cell identity (Just turn) content=atomically $ do
 -- Child completion runs on its Hub worker and obtains text only from the exact
 -- captured turn's receipt.
 captureReply :: TVar State -> ProviderKind -> ProviderIdentity -> Unique -> ProviderTurnId
-  -> ProviderReply Value -> ProviderReply Value
+  -> ProviderReply ProviderTurnResult -> ProviderReply ProviderTurnResult
 captureReply cell kind identity revision turn original=original
   { pollProviderReply=do
       ready<-pollProviderReply original
@@ -515,9 +515,8 @@ captureReply cell kind identity revision turn original=original
                     (PrimaryProvider,Right _)->case entryReply entry of
                       ReplyPending actual chunks _ _ | actual==turn->ReplyCompleteChunks chunks
                       _->ReplyUnavailable
-                    (ChildProvider,Right (Object fields))
-                      | Just (String text)<-KM.lookup "text" fields,Just (Bool False)<-KM.lookup "truncated" fields->
-                          maybe ReplyUnavailable (ReplyComplete turn) (boundedReply entry text)
+                    (ChildProvider,Right result) | not (turnTruncated result)->
+                      maybe ReplyUnavailable (ReplyComplete turn) (boundedReply entry (turnText result))
                     _->ReplyUnavailable
                   next=advanceEvidence entry {entryReply=evidence}
               next `seq` writeTVar cell s {providers=M.insert identity next (providers s)}

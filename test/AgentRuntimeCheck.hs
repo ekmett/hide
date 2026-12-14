@@ -237,10 +237,10 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
   _<-drainAgentRequests runtime
   (first,owned)<-request "redacted result"
   _<-admitPrimaryDelivery runtime owned client key >>= maybe (error "Expected result admission") pure
-  let redacted=Right (object ["text" .= ("[private session]"::T.Text)])
+  let redacted=Right (ProviderTurnResult "[private session]" False Nothing)
   assert "current owner completes first result" =<< complete client True redacted
   finished<-waitAgent hub Human primary first 2000 >>= right
-  assert "runtime publishes the owner's already-redacted terminal value" (field "result" finished==Just (object ["text" .= ("[private session]"::T.Text)]))
+  assert "runtime publishes the owner's already-redacted terminal value" (field "result" finished==Just (object ["text" .= ("[private session]"::T.Text),"truncated" .= False,"stopReason" .= Null]))
   queued<-sendAgent hub Human primary "next turn" >>= right
   held<-statusAgent hub Human primary >>= right
   assert "external human busy state precedes reply release" (field "queued" held==Just (1::Int) && (field "currentTicket" held::Maybe (Maybe Int))==Just Nothing)
@@ -253,7 +253,7 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
   failPendingPrimary runtime "Provider disconnected."
   disconnected<-waitAgent hub Human primary queued 2000 >>= right
   assert "disconnect resolves runtime-owned primary delivery" (field "status" disconnected==Just ("failed"::T.Text))
-  rejected<-complete client False (Right Null)
+  rejected<-complete client False (Right (ProviderTurnResult "" False Nothing))
   assert "terminal delivery cannot complete a second time" (not rejected)
   idle
   (oldTicket,oldDelivery)<-request "old provider"
@@ -267,11 +267,11 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
     idle
     (newTicket,newDelivery)<-request "new provider"
     _<-admitPrimaryDelivery runtime newDelivery replacement key >>= maybe (error "Expected replacement admission") pure
-    oldCompletion<-complete client True (Right Null)
+    oldCompletion<-complete client True (Right (ProviderTurnResult "" False Nothing))
     assert "old provider cannot complete or advertise busy for replacement" (not oldCompletion)
     live<-waitAgent hub Human primary newTicket 0 >>= right
     assert "replacement receipt stays pending after old completion" (field "status" live==Just ("running"::T.Text))
-    assert "replacement owns completion" =<< complete replacement False (Right Null)
+    assert "replacement owns completion" =<< complete replacement False (Right (ProviderTurnResult "" False Nothing))
     _<-waitAgent hub Human primary newTicket 2000 >>= right
     idle
     (_,beforeCancel)<-request "cancel before replacement"
@@ -304,7 +304,7 @@ primaryShutdownCheck root=do
       assert "runtime teardown releases admitted delivery ownership" (not active)
       late<-admitPrimaryDelivery stopped receipt client key
       assert "closed runtime cannot re-admit retained receipt" (maybe True (const False) late)
-      completed<-completePrimaryDelivery stopped (Just client) (Just key) False (Right Null)
+      completed<-completePrimaryDelivery stopped (Just client) (Just key) False (Right (ProviderTurnResult "" False Nothing))
       assert "closed runtime cannot publish a late completion" (not completed)
       value<-waitAgent (agentHub stopped) Human (primaryAgent stopped) ticket 0 >>= right
       assert "teardown resolves the Hub ticket" (field "status" value/=Just ("running"::T.Text))

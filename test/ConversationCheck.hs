@@ -9,7 +9,7 @@
 -- Portability : CPP, OverloadedStrings
 
 module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, withConversationMenusFixture, humanMenuAction) where
-import AgentHubCheck (completedTurn)
+import AgentHubCheck (completedTurn,emptyTurnResult)
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Provider as Provider
 import qualified Hide.Plugin.Agent as ProviderAgent
@@ -696,7 +696,7 @@ completionOrderChecks=withTextPresentation $ \presentation->
               let publish ident text=case ProviderAgent.providerContent host of
                     Just content->content (Just ident) (ProviderAgent.ProviderMessage "Agent" text)
                     Nothing->error "Primary content callback is missing"
-                  finish=STM.atomically (void (STM.tryPutTMVar cell (Right (object ["stopReason" .= AH.messageText query]))))
+                  finish=STM.atomically (void (STM.tryPutTMVar cell (Right (Provider.ProviderTurnResult "" False (Just (AH.messageText query))))))
                   pollReply=do
                     (result,newlySucceeded)<-STM.atomically $ do
                       result<-STM.tryReadTMVar cell
@@ -782,7 +782,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
                   completedTurn turn $ do
                     content<-maybe (error "Resume fixture is missing its content callback") pure (ProviderAgent.providerContent host)
                     content (Just turn) (ProviderAgent.ProviderMessage "Agent" "Original transcript text")
-                    pure (Right Null)) (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))
+                    pure (Right emptyTurnResult)) (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))
           case startId of
             Nothing->pure (Right driver)
             Just sid->do
@@ -2440,7 +2440,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
       let hub=AR.agentHub (conversationAgents runtime)
           caps=AH.Capabilities False False False []
           driver=AH.AgentDriver root "layout-fixture" caps (const (pure (Right caps)))
-            (\turn _ _ _->completedTurn turn (pure (Right Null))) (pure ()) (pure ()) (\_ _ _ _->pure (Right ()))
+            (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult))) (pure ()) (pure ()) (\_ _ _ _->pure (Right ()))
       child<-AH.registerAgent hub "Layout child" root driver >>= either (error . T.unpack) pure
       ticket<-AH.sendAgent hub AH.Human child (T.unwords (replicate 90 "child-user")) >>= either (error . T.unpack) pure
       _<-AH.waitAgent hub AH.Human child ticket 2000 >>= either (error . T.unpack) pure

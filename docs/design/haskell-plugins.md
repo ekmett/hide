@@ -855,9 +855,9 @@ prompt delivery. This path needs only the agent or its ACP adapter on the host.
 For another transport, implement `StartAgentProvider` from
 `Hide.Plugin.Agent` in a linked Cabal package against `hide-agent-api`. Return
 an `AgentDriver` that owns the connection and implements delivery, configuration,
-cancellation and shutdown. In the stock composition, link that package from
-`plugins/hide-agents/hide-agents.cabal` and select the factory in
-`Hide.AgentUI.plugin`'s `pluginAgentProvider` field. The same plugin declaration,
+cancellation and shutdown. The [in-process provider example](example-agent-provider.md)
+shows the public driver contract and how to replace the stock factory in
+`app/Main.hs`. The same plugin declaration,
 exposed through `hide-plugin-api`, carries the sidebar, transcript and input
 contributions. Its separate `pluginCompletionProvider` field selects the
 private completion integration. `test/AgentACPCheck.hs` shows the driver
@@ -875,6 +875,9 @@ session key never identifies a new acquisition as the old one.
 `HubMessage`, additional text blocks and a one-shot `ProviderSubmission`. It
 returns `ProviderTurn` after the prepared prompt enters the transport queue.
 That receipt separately retains the terminal result and exact-turn cancellation.
+The result contains retained redacted text, a truncation flag and an optional
+stop reason. The Hub projects those fields into its existing ticket and history
+records.
 Finish that turn's synchronous transcript and event callbacks before settling
 its result. Reply preparation and transcript callbacks run outside the
 correlation lock used by cancellation. Canceling an old turn cannot affect a

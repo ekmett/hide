@@ -365,7 +365,7 @@ worker hub@(AgentHub _ _ ref) ident = do
             | providerTurnId receipt==turn->awaitProviderReply (providerTurnReply receipt)
             | otherwise->pure (Left "Provider returned a receipt for the wrong turn.")) `finally` retireProviderSubmission submission
       atomically $ modifyTVar' ref $ \state -> state
-        {hubEntries = M.adjust (finish message result) ident (hubEntries state)}
+        {hubEntries = M.adjust (finish message (fmap turnResultValue result)) ident (hubEntries state)}
       worker hub ident
   where
     finish message result entry
@@ -374,6 +374,9 @@ worker hub@(AgentHub _ _ ref) ident = do
                       results=M.insert (messageTicket message) (either (Left . boundedError) Right completed) (entryResults entry)
                   in appendEvent "message_finished" (Agent ident) (ticketValue (messageTicket message) completed)
                     entry {entryPhase=if entryCancelPending entry then Cancelling else restingPhase entry,entryCurrent=Nothing,entrySteerTurn=Nothing,entryResults=trimResults results}
+
+turnResultValue :: ProviderTurnResult -> Value
+turnResultValue result=object ["text" .= turnText result,"truncated" .= turnTruncated result,"stopReason" .= turnStopReason result]
 
 -- These operations are host-only: agent tools cannot change their controlling
 -- user's settings or manufacture a human steering message.

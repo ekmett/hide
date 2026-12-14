@@ -8,7 +8,7 @@
 -- Stability   : experimental
 -- Portability : OverloadedStrings
 
-module AgentHubCheck (checks, completedTurn, collectionChecks) where
+module AgentHubCheck (checks, completedTurn, emptyTurnResult, collectionChecks) where
 import Control.Concurrent
 import Control.Concurrent.Async (withAsync, cancel, wait, waitCatch)
 import Control.Concurrent.STM
@@ -75,7 +75,7 @@ checks=do
   let caps=Capabilities True True False [ConfigChoice "model-id" "model" "small" [("small","Small"),("large","Large")],ConfigChoice "effort-id" "thought_level" "low" [("low","Low"),("high","High")],ConfigChoice "format-id" "output_format" "text" [("text","Text")]]
       driver ident=AgentDriver directory ("private-provider-key-"<>agentIdText ident) caps
         (\_->pure (Right caps))
-        (\turn message _ _->completedTurn turn $ do atomically (modifyTVar' deliveries (++[(ident,message)])); atomically (readTVar gate >>= check); pure (Right (String (messageText message))))
+        (\turn message _ _->completedTurn turn $ do atomically (modifyTVar' deliveries (++[(ident,message)])); atomically (readTVar gate >>= check); pure (Right (ProviderTurnResult (messageText message) False Nothing)))
         (atomically (writeTVar gate True))
         (atomically (modifyTVar' stops (+1) >> writeTVar gate True))
         (\_ _ _ _ ->pure (Left "Unsupported steering"))
@@ -249,7 +249,7 @@ checks=do
     ensure "host can explicitly reconnect recovered primary with stable ID" (field "status" revived==Just ("idle"::T.Text) && field "name" revived==Just ("Unconnected"::T.Text))
     closeAgentHub restoredPlaceholder
     (capturedTarget,_)<-agentConfiguration hub owner >>= right
-    let actual=(driver owner) {driverDeliver= \turn message _ _->completedTurn turn (pure (Right (object ["newDriver" .= True,"body" .= messageText message])))}
+    let actual=(driver owner) {driverDeliver= \turn message _ _->completedTurn turn (pure (Right (ProviderTurnResult (messageText message) False (Just "new-driver"))))}
     oldEvents<-updateExternalAgent hub owner actual >>= right
     oldEvents (ProviderUsage 10 100)
     newEvents<-updateExternalAgent hub owner actual >>= right
@@ -266,7 +266,7 @@ checks=do
     ensure "captured editor submission cannot cross provider replacement" (isLeft staleSend)
     ticket<-sendAgent hub Human owner "After reconnect" >>= right
     done<-waitAgent hub Human owner ticket 1000 >>= right
-    ensure "external reconnect retains ID and switches delivery callback" (case field "result" done >>= field "newDriver" of Just True->True; _->False)
+    ensure "external reconnect retains ID and switches delivery callback" ((field "result" done >>= field "stopReason")==Just ("new-driver"::T.Text))
     setExternalAgentBusy hub owner True Nothing
     queuedWhileBusy<-sendAgent hub Human owner "Wait for the human conversation" >>= right
     busyResult<-waitAgent hub Human owner queuedWhileBusy 30 >>= right
@@ -278,7 +278,7 @@ checks=do
       (field "status" releasedResult==Just ("completed"::T.Text))
     let wrongTurn=actual {driverDeliver= \_ _ _ _->do
           foreignTurn<-newProviderTurnId
-          completedTurn foreignTurn (pure (Right Null))}
+          completedTurn foreignTurn (pure (Right emptyTurnResult))}
     _<-updateExternalAgent hub owner wrongTurn >>= right
     wrongTicket<-sendAgent hub Human owner "Wrong receipt" >>= right
     wrongResult<-waitAgent hub Human owner wrongTicket 1000 >>= right
@@ -306,7 +306,7 @@ checks=do
              atomically (modifyTVar' delivered (+1))
              void (tryPutMVar deliveryStarted ())
              readMVar releaseDelivery
-             pure (Right Null)
+             pure (Right emptyTurnResult)
           ,driverCancel=void (tryPutMVar releaseDelivery ())}
     bracket (newAgentHub (HubLimits 1 0) launch) closeAgentHub $ \hub->do
       ident<-registerAgent hub "Human prompt race" directory externalDriver >>= right
@@ -385,7 +385,7 @@ controlChecks directory=do
       driver=AgentDriver directory "private-control-key" initial
         (\settings->if null settings then pure (Right initial) else do
           putMVar configuring (); atomically (readTVar configGate >>= check . not); pure (Right updated))
-        (\turn _ _ _->completedTurn turn $ do putMVar prompting (); atomically (readTVar promptGate >>= check . not); pure (Right Null))
+        (\turn _ _ _->completedTurn turn $ do putMVar prompting (); atomically (readTVar promptGate >>= check . not); pure (Right emptyTurnResult))
         (atomically (writeTVar promptGate False)) (atomically (writeTVar promptGate False))
         (\_ message _ submission->do
           when (messageText message=="held correction") (putMVar steerEntered () >> readMVar releaseSteer)
@@ -502,7 +502,10 @@ controlChecks directory=do
 
 -- | Small fake drivers that complete synchronously retain one immutable result.
 -- Actual send admission and asynchronous reply ownership are checked with ACP.
-completedTurn :: ProviderTurnId -> IO (Either T.Text Value) -> IO (Either T.Text ProviderTurn)
+emptyTurnResult :: ProviderTurnResult
+emptyTurnResult=ProviderTurnResult "" False Nothing
+
+completedTurn :: ProviderTurnId -> IO (Either T.Text ProviderTurnResult) -> IO (Either T.Text ProviderTurn)
 completedTurn turn action=do
   result<-action
   pure $ case result of
