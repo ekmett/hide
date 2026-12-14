@@ -132,6 +132,7 @@ checks=do
           (if receipt==23 then Nothing else Just "Default")
           (if receipt==20 then ["Default","Other"] else ["Default"])
           (if receipt==20 then ["Other"] else [])
+          (if receipt==24 then Just "Invalid agents.json" else Nothing)
           (receipt==22 || receipt==23) (receipt/=10))
         check label condition=unless condition (error label)
     ConversationMenus.withConversationMenus forms publisher captured operation SessionRequest cancelConversationAction $ do
@@ -174,6 +175,17 @@ checks=do
                 _->False
             _->False)
         _->error "Declared provider menu did not prepare its form"
+      invalid<-invokeMenu menus (reference "hide.agents.provider") (HumanMenu,24)
+      case invalid of
+        Right (SessionForm reload)->do
+          check "invalid catalogue offers a private reload without fallback profiles"
+            (Form.formDisclosure (Form.formReference reload)==Form.PrivateForm && case Form.formSpec reload of
+              Form.ChoiceFormSpec "Agents" "Invalid agents.json" [("reload","Reload launch settings")] "reload" "Reload"->True
+              _->False)
+          result<-Form.invokeFormAction reload (HumanMenu,25) (Form.TextValue "reload")
+          check "reload carries the original host receipt"
+            (case result of Right (SessionRequest (ConfigureConversation 24 ReloadProviderLaunches))->True; _->False)
+        _->error "Invalid catalogue did not offer reload"
       chooser<-invokeMenu menus (reference "hide.agents.provider") (HumanMenu,20)
       case chooser of
         Right (SessionForm prepared)->do

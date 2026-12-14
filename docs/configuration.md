@@ -402,6 +402,12 @@ directory (`$XDG_CONFIG_HOME` or `~/.config` on macOS and Linux).
 In an SSH session, that file is on the remote host. Newly started editors
 use the saved default. Other running editors keep their current launch.
 
+If `agents.json` is missing, the editor offers the built-in launch. An
+unreadable or invalid file blocks launches that depend on those settings.
+Repair or move the file on the editor host, then choose **Reload launch
+settings** in **Options > Agents…**. Reload reads the catalogue and leaves the
+file untouched.
+
 Each launch stores its own executable, argument list, and environment
 overrides. The editor runs the executable directly and applies the overrides
 to the provider process. For launch setup and switching, see

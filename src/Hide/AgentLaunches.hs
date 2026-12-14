@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
 {-# LANGUAGE OverloadedStrings #-}
 module Hide.AgentLaunches
-  ( AgentLaunches(..), defaultAgentLaunches, selectedLaunch
+  ( AgentLaunches(..), LaunchUpdateFailure(..), selectedLaunch
   , readAgentLaunches, updateAgentLaunches, validateLaunch, launchValue, parseLaunch
   ) where
 
@@ -20,7 +20,7 @@ import Hide.Plugin.ConversationSession (ProviderSelection(..),agentLaunchName)
 import Hide.Plugin.Provider
 import Hide.RemoteEndpoint (withSessionLock)
 import Hide.SessionServices (persist)
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing,pathIsSymbolicLink)
 import System.FilePath ((</>))
 import System.IO.Error (isDoesNotExistError)
 import System.IO.Unsafe (unsafePerformIO)
@@ -67,36 +67,53 @@ parseCatalogue value=withObject "agent launches" (\fields->
 
 readAgentLaunches :: FilePath -> IO (Either Text AgentLaunches)
 readAgentLaunches directory=do
-  loaded<-try (BS.readFile (directory </> "agents.json"))
-  pure $ case loaded of
-    Left err | isDoesNotExistError err->Right defaultAgentLaunches
-             | otherwise->Left "Could not read agent launch settings."
-    Right bytes->case eitherDecodeStrict' bytes >>= parseEither parseCatalogue of
-      Left _->Left "Agent launch settings are invalid."
+  let file=directory </> "agents.json"
+      unreadable=Left "Could not read agents.json. Repair or move it, then reload in Options > Agents."
+  loaded<-try (BS.readFile file)
+  case loaded of
+    Left err | isDoesNotExistError err->do
+      -- An existing link with no target is configured but unavailable.
+      link<-try (pathIsSymbolicLink file)
+      pure $ case link of
+        Right True->unreadable
+        Right False->Right defaultAgentLaunches
+        Left failure | isDoesNotExistError failure->Right defaultAgentLaunches
+                     | otherwise->unreadable
+    Left _->pure unreadable
+    Right bytes->pure $ case eitherDecodeStrict' bytes >>= parseEither parseCatalogue of
+      Left _->Left "Invalid agents.json. Repair or move it, then reload in Options > Agents."
       Right catalogue->Right catalogue
+
+data LaunchUpdateFailure
+  = LaunchCatalogueUnreadable !Text
+  | LaunchUpdateRejected !Text !AgentLaunches
+  | LaunchUpdateUnavailable !Text
 
 -- | Re-read the private catalogue under the host lock, then compare only the
 -- profile the user selected or edited. Preserve unrelated daemon updates.
 updateAgentLaunches :: FilePath -> Maybe Text -> Maybe Text -> M.Map Text ProviderLaunch -> ProviderSelection
-  -> IO (Either (Text,Maybe AgentLaunches) AgentLaunches)
+  -> IO (Either LaunchUpdateFailure AgentLaunches)
+updateAgentLaunches directory _ _ _ ReloadProviderLaunches=
+  either (Left . LaunchCatalogueUnreadable) Right <$> readAgentLaunches directory
 updateAgentLaunches directory active editing expected selection=do
   outcome<-try $ withMVar catalogueWriteLock $ \_->do
     createDirectoryIfMissing True directory
     withSessionLock (directory </> "agents.json.lock") $ do
       loaded<-readAgentLaunches directory
       case loaded of
-        Left err->pure (Left (err,Nothing))
+        Left err->pure (Left (LaunchCatalogueUnreadable err))
         Right current->case applySelection current of
-          Left err->pure (Left (err,Just current))
+          Left err->pure (Left (LaunchUpdateRejected err current))
           Right updated->do
             saved<-persist (directory </> "agents.json") (object ["selected" .= selectedLaunchName updated,
               "launches" .= M.map launchValue (namedLaunches updated)])
-            pure (either (const (Left ("Could not save agent launch settings.",Just current))) (const (Right updated)) saved)
+            pure (either (const (Left (LaunchUpdateRejected "Could not save agent launch settings." current))) (const (Right updated)) saved)
   pure $ case outcome of
-    Left (_::IOException)->Left ("Agent launch settings are busy or unavailable. Try again.",Nothing)
+    Left (_::IOException)->Left (LaunchUpdateUnavailable "Agent launch settings are busy or unavailable. Try again.")
     Right result->result
   where
     applySelection current=case selection of
+      ReloadProviderLaunches->Left "Reload does not modify saved launch settings."
       SelectProvider name->do
         unchanged current name
         pure current {selectedLaunchName=name}

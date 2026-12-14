@@ -1220,6 +1220,7 @@ forceFormReply reply@(SidebarConversation request)=do
     Conversation.ConfigureConversation _ selection->case selection of
       Conversation.SelectProvider name->evaluate (T.length name) >> pure ()
       Conversation.RemoveProvider name->evaluate (T.length name) >> pure ()
+      Conversation.ReloadProviderLaunches->pure ()
       Conversation.SaveProvider name launch->evaluate (T.length name) >>
         evaluate (force (Provider.executable launch,Provider.arguments launch,Provider.environment launch)) >> pure ()
     Conversation.OpenConversationContext _ scope->evaluate scope >> pure ()

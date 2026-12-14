@@ -98,6 +98,8 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
     _->pure (Left (InvalidArguments "That launch is unavailable for removal.")))
   chooseProvider<-command "hide.agents.select" "Select agent launch" (\ctx (captured,choice)->case human ctx of
     Left err->pure (Left (CommandRejected err))
+    Right () | choice=="reload",isJust (operationProviderProblem captured)->
+      pure (Right (inject (ConfigureConversation (operationReceipt captured) ReloadProviderLaunches)))
     Right () | choice=="edit"->editProvider captured
     Right () | choice=="remove", names@(first:_)<-operationRemovableProviderNames captured->do
       prepared<-Form.prepareForm Form.PrivateForm
@@ -110,6 +112,11 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
   provider<-command "hide.agents.provider" "Agents…" (\ctx ()->case operation ctx of
     Left err->pure (Left (CommandRejected err))
     Right captured | not (operationConfigurable captured)->pure (Left (CommandRejected "Cancel the current reply before changing providers."))
+    Right captured | Just problem<-operationProviderProblem captured->do
+      prepared<-Form.prepareForm Form.PrivateForm
+        (Form.ChoiceFormSpec "Agents" problem [("reload","Reload launch settings")] "reload" "Reload")
+        (Form.formAction registry chooseProvider (\choice->(captured,choice)) (\_ reply->pure reply))
+      pure (Sidebar.formReply forms <$> prepared)
     Right captured | length (operationProviderNames captured)<=1,
       not (operationProviderRetry captured),isJust (operationCurrentProviderName captured)->editProvider captured
     Right captured->do

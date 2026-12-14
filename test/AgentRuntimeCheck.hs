@@ -58,7 +58,7 @@ checks = Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTo
   writeFile logPath ""
   writeFile policy "[broken\n"
   withEnvironment [("XDG_CONFIG_HOME",config),("XDG_DATA_HOME",root </> "data"),("THC_EDIT_SESSION",session)] $
-    withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) startEditor (const (error "Unexpected editor reconnect")) project launch $ \runtime -> do
+    withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) startEditor (const (error "Unexpected editor reconnect")) project (fmap (\configured -> (configured,Nothing)) launch) $ \runtime -> do
       let hub = agentHub runtime
           primary = primaryAgent runtime
           spec = SpawnSpec "child" "Inspect code" project Shared Fresh Nothing Nothing
@@ -203,7 +203,7 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
     Just message->messageTicket message==ticket && messageAuthor message==Human && messageIsUserSeat message && messageText message=="inspect"
     _->False
   assert "runtime owns admitted delivery" =<< primaryDeliveryActive runtime
-  withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Unexpected editor startup")) (const (error "Unexpected editor reconnect")) project (pure launch) $ \other->do
+  withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Unexpected editor startup")) (const (error "Unexpected editor reconnect")) project (pure (launch,Nothing)) $ \other->do
     _<-syncPrimary other project (Just client) key caps False Nothing >>= right
     foreignAdmission<-admitPrimaryDelivery other delivery client key
     assert "foreign runtime cannot admit an owned receipt" (maybe True (const False) foreignAdmission)
@@ -291,7 +291,7 @@ primaryShutdownCheck root=do
       key="private-shutdown"
   withEnvironment [("XDG_CONFIG_HOME",root </> "config"),("XDG_DATA_HOME",root </> "data"),("THC_EDIT_SESSION",replicate 48 'b')] $
     newProviderIdentity >>= \client->do
-      (stopped,receipt,ticket)<-withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Unexpected editor startup")) (const (error "Unexpected editor reconnect")) project (pure launch) $ \runtime->do
+      (stopped,receipt,ticket)<-withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Unexpected editor startup")) (const (error "Unexpected editor reconnect")) project (pure (launch,Nothing)) $ \runtime->do
         _<-syncPrimary runtime project (Just client) key (Capabilities False False False []) False Nothing >>= right
         number<-sendAgent (agentHub runtime) Human (primaryAgent runtime) "scope exit" >>= right
         entries<-waitRequests runtime
@@ -324,7 +324,7 @@ creationChecks root=do
   started<-newEmptyMVar
   release<-newEmptyMVar
   withEnvironment (environment 'c') $ do
-    closedRuntime<-withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) noEditor noEditor project (putMVar started () >> readMVar release >> pure launch) $ \runtime->do
+    closedRuntime<-withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) noEditor noEditor project (putMVar started () >> readMVar release >> pure (launch,Nothing)) $ \runtime->do
       _<-requestAgentCreation runtime spec >>= right
       await "host launch starts on its owned worker" (not <$> isEmptyMVar started)
       overlapping<-requestAgentCreation runtime spec {spawnName="Overlapping"}
@@ -357,7 +357,7 @@ creationChecks root=do
     rememberSession saved
     path<-(++".agents.json") <$> checkpointPath (sessionId saved)
     runtime<-withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) noEditor noEditor project
-      ((putMVar acquiring () >> readMVar gate >> pure launch) `finally` writeIORef joined True) $ \owner->do
+      ((putMVar acquiring () >> readMVar gate >> pure (launch,Nothing)) `finally` writeIORef joined True) $ \owner->do
         activateAgentCheckpoint owner
         _<-requestAgentCreation owner spec >>= right
         await "shutdown fixture reaches provider acquisition" (not <$> isEmptyMVar acquiring)
@@ -388,7 +388,7 @@ persistenceChecks root = do
     let record = fresh {sessionId=sid,sessionDirectory=project}
     rememberSession record
     path <- (++".agents.json") <$> checkpointPath sid
-    (primary,child,workspace,oldToken,oldChildToken,oldAccess) <- withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) startEditor (const (error "Unexpected editor reconnect")) project launch $ \runtime -> do
+    (primary,child,workspace,oldToken,oldChildToken,oldAccess) <- withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) startEditor (const (error "Unexpected editor reconnect")) project (fmap (\configured -> (configured,Nothing)) launch) $ \runtime -> do
       activateAgentCheckpoint runtime
       let hub = agentHub runtime
       token <- acquirePrimaryToken runtime
@@ -408,7 +408,7 @@ persistenceChecks root = do
             Just params <- [field "params" entry :: Maybe Value], Just xs <- [field "mcpServers" params :: Maybe [Value]]]
       childToken <- serverToken servers
       assert "checkpoint omits child bearer" (not (T.unpack childToken `isIn` BS.unpack bytes))
-      withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Competing startup must not launch editors")) (const (error "Competing startup must not resume editors")) project launch $ \competing -> do
+      withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Competing startup must not launch editors")) (const (error "Competing startup must not resume editors")) project (fmap (\configured -> (configured,Nothing)) launch) $ \competing -> do
         recordAgentEvent (agentHub competing) (primaryAgent competing) "losing-startup" Null
         _ <- checkpointAgents competing >>= right
         pure ()
@@ -423,7 +423,7 @@ persistenceChecks root = do
           modifyIORef' resumedEditors (++[savedEditor])
           available <- readIORef editorAvailable
           unless available (ioError (userError "Saved editor is unavailable"))
-    withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Recovery must not start a new editor")) resumeEditor project launch $ \runtime -> do
+    withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Recovery must not start a new editor")) resumeEditor project (fmap (\configured -> (configured,Nothing)) launch) $ \runtime -> do
       activateAgentCheckpoint runtime
       assert "restored primary identity is stable" (primaryAgent runtime==primary)
       token <- acquirePrimaryToken runtime
@@ -489,7 +489,7 @@ persistenceChecks root = do
     assert "runtime teardown does not recreate sidecar after Exit" . not =<< doesFileExist path
     rememberSession record
     writeFile path "broken-checkpoint"
-    withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) startEditor (const (error "Unexpected editor reconnect")) project launch $ \runtime -> do
+    withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) startEditor (const (error "Unexpected editor reconnect")) project (fmap (\configured -> (configured,Nothing)) launch) $ \runtime -> do
       activateAgentCheckpoint runtime
       notice <- runtimeNotice runtime
       assert "invalid checkpoint is reported without preventing editor startup" (maybe False (T.isInfixOf "checkpoint") notice)

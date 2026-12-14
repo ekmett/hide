@@ -31,7 +31,7 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe,isJust)
 import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -110,7 +110,7 @@ instance Eq PrimaryControl where
 data AgentRuntime = AgentRuntime
   { agentHub :: AgentHub, agentAccess :: AgentAccess, primaryAgent :: AgentId
   , runtimeState :: MVar RuntimeState
-  , rootSession :: Maybe SessionRecord, configuredLaunch :: IO ProviderLaunch
+  , rootSession :: Maybe SessionRecord, configuredLaunch :: IO (ProviderLaunch,Maybe Text)
   , checkpointFile :: Maybe FilePath, checkpointWritable :: Bool
   , checkpointLock :: MVar (), reconnectWorkers :: MVar (M.Map AgentId (Async ()))
   , creationWorker :: MVar (Maybe (Async (Either Text (AgentId,Int)))) }
@@ -131,12 +131,12 @@ data RuntimeState = RuntimeState
   , closed :: Bool, notice :: Maybe Text, checkpointActive :: Bool }
 
 -- | Scope providers, private bridge access, pending replies and checkpoint workers.
-withAgentRuntime :: Maybe StartAgentProvider -> FilePath -> IO ProviderLaunch -> (AgentRuntime -> IO a) -> IO a
+withAgentRuntime :: Maybe StartAgentProvider -> FilePath -> IO (ProviderLaunch,Maybe Text) -> (AgentRuntime -> IO a) -> IO a
 withAgentRuntime providerFactory = withAgentRuntimeUsing providerFactory startEditor resumeEditor
 
 -- Only editor acquisition is replaceable: tests use the real Hub, ACP process
 -- and worktree code without recursively launching their own test executable.
-withAgentRuntimeUsing :: Maybe StartAgentProvider -> (FilePath -> IO SessionRecord) -> (SessionRecord -> IO ()) -> FilePath -> IO ProviderLaunch -> (AgentRuntime -> IO a) -> IO a
+withAgentRuntimeUsing :: Maybe StartAgentProvider -> (FilePath -> IO SessionRecord) -> (SessionRecord -> IO ()) -> FilePath -> IO (ProviderLaunch,Maybe Text) -> (AgentRuntime -> IO a) -> IO a
 withAgentRuntimeUsing providerFactory openEditor restoreEditor directory getLaunch action = bracket acquire release $ \runtime ->
   withAsync (forever (threadDelay 2000000 >> void (checkpointAgents runtime))) (const (action runtime))
   where
@@ -364,7 +364,7 @@ syncPrimary runtime directory client key caps busy turn = do
       loaded <- try (configuredLaunch runtime)
       case loaded of
         Left (_::IOException) -> pure (Left "Could not read configured agent provider.")
-        Right launch -> do
+        Right (launch,problem) -> do
           launchIdentity<-makeStableName =<< evaluate launch
           modifyMVar_ (runtimeState runtime) $ \state->do
             -- A human query may own the original disconnected -> client ->
@@ -381,7 +381,8 @@ syncPrimary runtime directory client key caps busy turn = do
             Right emit -> do
               modifyMVar_ (runtimeState runtime) $ \s -> pure s
                 { primaryState=Just signature,primaryEvents=Just emit
-                , launches=M.insert (primaryAgent runtime) launch (launches s)
+                , launches=if T.null key && isJust problem then M.delete (primaryAgent runtime) (launches s)
+                    else M.insert (primaryAgent runtime) launch (launches s)
                 , sessions=M.adjust (\record -> record {sessionDirectory=directory}) (primaryAgent runtime) (sessions s) }
               pure (Right ())
   -- Busy state changes independently of session metadata, including while a
@@ -624,7 +625,7 @@ bindPrimaryQuery _ _ _ _=Nothing
 primaryControlCurrent :: AgentRuntime -> PrimaryControl -> Maybe ProviderIdentity -> Maybe Text -> IO Bool
 primaryControlCurrent runtime control client session=case control of
   QueryPrimary{}->do
-    launch<-makeStableName =<< (configuredLaunch runtime >>= evaluate)
+    launch<-makeStableName =<< (configuredLaunch runtime >>= evaluate . fst)
     let owner=client
     modifyMVar (runtimeState runtime) $ \state->do
       waiting<-primaryControlWaiting control
@@ -716,7 +717,7 @@ cancelPermissions state ident = modifyMVar_ state $ \s -> do
   where keep (ProviderPermission other _ _) = other/=ident
         keep _ = True
 
-startChild :: Maybe StartAgentProvider -> (FilePath -> IO SessionRecord) -> (SessionRecord -> IO ()) -> IO ProviderLaunch -> Maybe SessionRecord -> AgentAccess -> MVar RuntimeState -> StartProvider
+startChild :: Maybe StartAgentProvider -> (FilePath -> IO SessionRecord) -> (SessionRecord -> IO ()) -> IO (ProviderLaunch,Maybe Text) -> Maybe SessionRecord -> AgentAccess -> MVar RuntimeState -> StartProvider
 startChild providerFactory openEditor restoreEditor getLaunch root access state request emit = mask $ \restore -> do
   let ident = startAgent request
       spec = startSpec request
@@ -769,6 +770,16 @@ startChild providerFactory openEditor restoreEditor getLaunch root access state 
                   pure (Right (record,launch,contextText context))
         _ -> pure (Left "The saved provider or editor workspace is unavailable.")
     prepare spec = do
+      provider <- case startSource request of
+        Nothing -> do
+          (launch,problem)<-getLaunch
+          pure (maybe (Right launch) Left problem)
+        Just source -> maybe (Left "The source provider is not available for forking.") Right .
+          M.lookup (sourceAgent source) . launches <$> readMVar state
+      case provider of
+        Left err->pure (Left err)
+        Right launch->prepareWorkspace spec launch
+    prepareWorkspace spec launch = do
       owner <- case startOwner request of
         Human -> pure root
         Agent ident -> M.lookup ident . sessions <$> readMVar state
@@ -785,18 +796,12 @@ startChild providerFactory openEditor restoreEditor getLaunch root access state 
               case contexts of
                 Left err -> pure (Left err)
                 Right context -> do
-                  provider <- case startSource request of
-                    Nothing -> Right <$> getLaunch
-                    Just source -> maybe (Left "The source provider is not available for forking.") Right . M.lookup (sourceAgent source) . launches <$> readMVar state
-                  case provider of
-                    Left err -> pure (Left err)
-                    Right launch -> do
-                      record <- case spawnWorkspace spec of
-                        Shared -> pure parent {sessionDirectory=Workspace.workspacePath selected}
-                        Worktree{} -> openEditor (Workspace.workspacePath selected)
-                      modifyMVar_ state $ \s -> pure s
-                        {sessions=M.insert (startAgent request) record (sessions s),launches=M.insert (startAgent request) launch (launches s)}
-                      pure (Right (record,launch,contextText context))
+                  record <- case spawnWorkspace spec of
+                    Shared -> pure parent {sessionDirectory=Workspace.workspacePath selected}
+                    Worktree{} -> openEditor (Workspace.workspacePath selected)
+                  modifyMVar_ state $ \s -> pure s
+                    {sessions=M.insert (startAgent request) record (sessions s),launches=M.insert (startAgent request) launch (launches s)}
+                  pure (Right (record,launch,contextText context))
     renameServer endpoint=endpoint {endpointName="agents"}
 
 contextText :: Value -> Text

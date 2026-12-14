@@ -264,6 +264,7 @@ tests = askOption $ \profile->withResource
   , testCase "Conversation.disconnected-queue" ConversationCheck.disconnectedQueueChecks
   , testCase "Conversation.resume-preservation" ConversationCheck.resumePreservationChecks
   , testCase "Conversation.agent-directory" ConversationCheck.agentDirectoryChecks
+  , testCase "Conversation.launch-catalogue" ConversationCheck.launchCatalogueChecks
   , testCase "Conversation.named-launches" ConversationCheck.namedLaunchChecks
   , testCase "Conversation.model-choices" ConversationCheck.modelChoiceChecks
   , testCase "Conversation" (ConversationCheck.checks profile)

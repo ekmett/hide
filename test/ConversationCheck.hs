@@ -8,7 +8,7 @@
 -- Stability   : experimental
 -- Portability : CPP, OverloadedStrings
 
-module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, namedLaunchChecks, agentDirectoryChecks, disconnectedQueueChecks, withConversationMenusFixture, humanMenuAction) where
+module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, namedLaunchChecks, launchCatalogueChecks, agentDirectoryChecks, disconnectedQueueChecks, withConversationMenusFixture, humanMenuAction) where
 import AgentHubCheck (completedTurn,emptyTurnResult)
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Provider as Provider
@@ -1252,6 +1252,121 @@ agentDirectoryChecks=bracket temporary removePathForcibly $ \root->
     check "ended child blocks Query and keeps multiline drafts editable"
       (null blockedEffects && contents (composerBuffer blocked)=="Keep this child draft" &&
        null newlineEffects && "\n" `T.isInfixOf` contents (composerBuffer newline))
+
+launchCatalogueChecks :: IO ()
+launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
+  scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
+  scoped "XDG_DATA_HOME" (Just (root </> "data")) $ do
+    record<-newSessionRecord Nothing ["--",root]
+    scoped "THC_EDIT_SESSION" (Just (sessionId record)) $
+      C.withConsoles $ \consoles->do
+        invoked<-newIORef []
+        let directory=root </> "config" </> "thc-edit"
+            path=directory </> "agents.json"
+            malformed="{\"secret\":\"fixture-private-config"
+            launch=Provider.ProviderLaunch "repaired-fixture" [] []
+            retry=Provider.ProviderLaunch "pending-fixture" [] [("TOKEN","retry-fixture")]
+            saved=encode (object ["selected" .= ("Repaired"::T.Text),"launches" .= object
+              ["Repaired" .= object ["executable" .= Provider.executable launch]]])
+            caps=AH.Capabilities False True False []
+            acquire _ _ selected _ _ _ started _=do
+              modifyIORef' invoked (++[(selected,AH.startResume started)])
+              pure (Right (AH.AgentDriver root "remembered-fixture" caps (const (pure (Right caps)))
+                (\turn _ _ submission->do
+                  admitted<-STM.atomically (Provider.claimProviderSubmission submission)
+                  unless admitted (error "Catalogue fixture submission expired")
+                  completedTurn turn (pure (Right emptyTurnResult)))
+                (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))))
+            withRuntime=withConversationAt (Just acquire) (Just AgentTranscript.presentConversation)
+              (Just ConversationInput.primaryInput) Nothing consoles root
+            apply runtime effects d=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d effects
+            target runtime d=captureConversationOperation runtime d >>= either (error . T.unpack) pure
+            configure runtime selection d=do
+              captured<-target runtime d
+              apply runtime [ConversationSessionAction (Session.ConfigureConversation
+                (Session.operationReceipt captured) selection)] d
+            wait runtime label predicate d=timeout 5000000 (loop d) >>= maybe (error label) pure
+              where loop current=do
+                      next<-Conversation.tickConversation runtime current
+                      if predicate next then pure next else threadDelay 1000 >> loop next
+            initial=initialDesktop (80,25)
+            unavailable d=not (agentReplying d) && "agents.json" `T.isInfixOf` status d
+        createDirectoryIfMissing True directory
+        withRuntime $ \runtime->do
+          absent<-target runtime initial
+          check "an absent launch catalogue retains the built-in default"
+            (Session.operationProviderProblem absent==Nothing && Session.operationProviderNames absent==["Default"])
+        createDirectory path
+        withRuntime $ \runtime->do
+          unreadable<-target runtime initial
+          check "an unreadable launch catalogue does not advertise the default"
+            (isJust (Session.operationProviderProblem unreadable) && null (Session.operationProviderNames unreadable))
+        removeDirectory path
+#ifndef mingw32_HOST_OS
+        createFileLink (directory </> "missing-launches.json") path
+        withRuntime $ \runtime->do
+          dangling<-target runtime initial
+          check "a dangling configured link is unavailable"
+            (isJust (Session.operationProviderProblem dangling) && null (Session.operationProviderNames dangling))
+        removeFile path
+#endif
+        BS.writeFile path malformed
+        withRuntime $ \runtime->do
+          shown<-apply runtime [AgentAction "show" []] initial
+          invalid<-target runtime shown
+          check "invalid settings reveal only a safe, actionable error and no fallback provider"
+            (case Session.operationProviderProblem invalid of
+              Just err->"reload" `T.isInfixOf` err && not ("fixture-private-config" `T.isInfixOf` err) &&
+                null (Session.operationProviderNames invalid)
+              Nothing->False)
+          let draft=draftAt (newBuffer "keep my query") (Selection 2 5) shown
+          requested<-submit runtime QuerySubmit draft
+          refused<-wait runtime "invalid catalogue rejects Query" unavailable requested
+          newRefused<-sessionMenuAction runtime AgentNew Nothing refused
+          untouched<-sameDraftRoot draft newRefused
+          check "Query and New preserve the draft while blocked" (untouched && unavailable newRefused)
+          let hub=AR.agentHub (conversationAgents runtime)
+          child<-AH.spawnAgent hub AH.Human (AH.SpawnSpec "Blocked" "Fixture task" root AH.Shared AH.Fresh Nothing Nothing)
+          check "fresh child fails before provider startup with invalid settings"
+            (either (T.isInfixOf "agents.json") (const False) child)
+          check "invalid settings never acquire a fallback provider" . null =<< readIORef invoked
+
+          attempted<-configure runtime (Session.SaveProvider "Unsaved" retry) newRefused
+          rejected<-wait runtime "failed save settles" unavailable attempted
+          rejectedTarget<-target runtime rejected
+          check "a failed save preserves entered launch settings"
+            (Session.operationProviderRetry rejectedTarget && Session.operationProvider rejectedTarget==retry)
+          retryReload<-configure runtime Session.ReloadProviderLaunches rejected
+          remained<-wait runtime "invalid file reload settles" unavailable retryReload
+          remainedTarget<-target runtime remained
+          check "failed reload preserves the retry and file bytes"
+            (Session.operationProviderRetry remainedTarget && Session.operationProvider remainedTarget==retry)
+          check "invalid file is never overwritten" . (==malformed) =<< BS.readFile path
+
+          BL.writeFile path saved
+          loading<-configure runtime Session.ReloadProviderLaunches remained
+          loaded<-wait runtime "repaired launch catalogue reloads" ((=="Agent launch settings reloaded.").status) loading
+          loadedTarget<-target runtime loaded
+          check "reload selects the repaired profile and retains the unsaved retry"
+            (Session.operationProviderProblem loadedTarget==Nothing && Session.operationCurrentProviderName loadedTarget==Just "Repaired" &&
+              Session.operationProviderRetry loadedTarget && Session.operationProvider loadedTarget==retry)
+          check "reloading neither writes nor starts a provider" . null =<< readIORef invoked
+          check "reload leaves the repaired file bytes intact" . (==saved) =<< BL.readFile path
+          sent<-submit runtime QuerySubmit loaded
+          _<-wait runtime "repaired launch connects and submits the existing draft"
+            (\d->not (agentReplying d) && T.null (contents (composerBuffer d))) sent
+          check "only the repaired launch receives the query" . (==[(launch,Nothing)]) =<< readIORef invoked
+
+        BS.writeFile path malformed
+        withRuntime $ \runtime->do
+          shown<-apply runtime [AgentAction "show" []] initial
+          resumed<-sessionMenuAction runtime AgentResume (Just "remembered-fixture") shown
+          _<-wait runtime "remembered concrete Resume succeeds" ((=="Conversation ready.").status) resumed
+          check "saved Resume still uses its recorded concrete launch" .
+            (==[(launch,Nothing),(launch,Just "remembered-fixture")]) =<< readIORef invoked
+  where
+    scoped name value=bracket (lookupEnv name <* set name value) (set name) . const
+    set name=maybe (unsetEnv name) (setEnv name)
 
 namedLaunchChecks :: IO ()
 namedLaunchChecks=bracket temporary removePathForcibly $ \root->
