@@ -9,22 +9,28 @@ const source=fs.readFileSync('assets/web/editor.js','utf8');
 const handlers=new Map(),packets=[],commands=[];
 const inputHandlers=new Map();
 let focused;
+const canvasHandlers=new Map(),timers=[];
 class Button {
  constructor(hidden=false){this.hidden=hidden;}
  focus(){focused=this;}
 }
 const context=vm.createContext({
  window:{addEventListener:(name,handler)=>handlers.set(name,handler)},
- input:{addEventListener:(name,handler)=>inputHandlers.set(name,handler),value:'',setSelectionRange:()=>{}},
+ input:{addEventListener:(name,handler)=>inputHandlers.set(name,handler),value:'',setSelectionRange:()=>{},focus:()=>{}},
  navigator:{platform:'MacIntel'},HTMLButtonElement:Button,performance:{now:()=>0},
- sessionFrontend:false,composing:false,cursorEpoch:0,frame:{bindingsActive:true,bindings:[]},
- scale:2,initialScale:2,tiles:new Map(),resize:()=>{},
+ sessionFrontend:false,ready:true,attachmentEpoch:1,peerAttachment:1,cursorEpoch:0,
+ frame:{bindingsActive:true,bindings:[],editorWindows:[{id:1,selected:true},{id:2,selected:false}]},
+ canvas:{addEventListener:(name,handler)=>canvasHandlers.set(name,handler),getBoundingClientRect:()=>({left:0,top:0,width:80,height:25}),setPointerCapture:()=>{}},
+ document:{addEventListener(){}},ResizeObserver:class{observe(){}},screen:{},resize:()=>{},
+ cols:80,lines:25,leftDown:false,dirty:false,mouse:[-1,-1],setTimeout:callback=>timers.push(callback),
+ scale:2,initialScale:2,tiles:new Map(),
  fullscreen:new Button(),clipboardAction:new Button(true),resourceAction:new Button(true),
  downloadAction:{focus(){focused=this;}},
  sidebarAccess:{contains:target=>target===context.sidebarAccess},dialogAccess:{contains:target=>target===context.dialogAccess||target===context.dialogChild},menuAccess:{contains:target=>target===context.menuAccess},sourceAccess:{contains:target=>target===context.sourceAccess},imageAccess:{contains:target=>target===context.imageAccess},dialogChild:{},clipboard:'selected',nativeCopies:[],send:packet=>packets.push(packet),command:name=>commands.push(name),
 });
 vm.runInContext(source.slice(source.indexOf('function mods(e)'),source.indexOf('function mods(e)')+source.slice(source.indexOf('function mods(e)')).indexOf('\n')),context);
 vm.runInContext(source.slice(source.indexOf('function semanticReadingTarget('),source.indexOf("window.addEventListener('dragover'")),context);
+vm.runInContext(source.slice(source.indexOf('function point(e)'),source.indexOf('function semanticReadingTarget(')),context);
 function key(key,flags={}){
  packets.length=0;commands.length=0;
  const event={key,code:'',target:{},ctrlKey:false,metaKey:false,altKey:false,shiftKey:false,getModifierState:()=>false,preventDefault(){this.prevented=true;},...flags};
@@ -66,6 +72,61 @@ assert.equal(beforeInput('deleteContentBackward').prevented,undefined);
 assert.ok(packets.every(packet=>packet.type==='modifiers'));
 inputHandlers.get('compositionend')({data:'日'});
 assert.deepEqual(packets.filter(packet=>packet.type!=='modifiers').map(packet=>[packet.type,packet.text]),[['text-input','日']]);
+const emitInput=(data,inputType='insertText',isComposing=false)=>{
+ context.input.value='\u200b'+data;
+ inputHandlers.get('input')({data,inputType,isComposing});
+};
+const inputTexts=()=>packets.filter(packet=>packet.type==='text-input').map(packet=>packet.text);
+const startComposition=()=>{packets.length=0;inputHandlers.get('compositionstart')();};
+const finishComposition=data=>inputHandlers.get('compositionend')({data});
+
+// Some engines emit the final input before compositionend, others after it.
+startComposition();
+emitInput('に','insertCompositionText',true);
+emitInput('日本','insertFromComposition');
+assert.deepEqual(inputTexts(),[]);
+finishComposition('日本');
+emitInput('日本','insertFromComposition');
+assert.deepEqual(inputTexts(),['日本']);
+startComposition();
+finishComposition('語');
+emitInput('語'); // A post-composition insertText can lack composition flags.
+assert.deepEqual(inputTexts(),['語']);
+emitInput('語');
+assert.deepEqual(inputTexts(),['語','語']);
+
+startComposition();
+emitInput('旧','insertCompositionText',true);
+context.attachmentEpoch++;context.peerAttachment++;
+finishComposition('旧');
+emitInput('旧');
+assert.deepEqual(inputTexts(),[]);
+emitInput('新');
+assert.deepEqual(inputTexts(),['新']);
+
+startComposition();
+context.frame.editorWindows=[{id:1,selected:false},{id:2,selected:true}];
+finishComposition('別');
+emitInput('別','insertCompositionText');
+assert.deepEqual(inputTexts(),[]);
+startComposition();
+canvasHandlers.get('pointerdown')({preventDefault(){},clientX:40,clientY:10,button:0,pointerId:1});
+finishComposition('前'); // The host can apply the click before a new frame arrives.
+emitInput('前');
+assert.equal(packets.at(-1).type,'mouse');
+assert.deepEqual(inputTexts(),[]);
+
+startComposition();
+inputHandlers.get('blur')();
+finishComposition('遅');
+emitInput('遅','insertFromComposition');
+assert.deepEqual(inputTexts(),[]);
+startComposition();
+finishComposition('é');
+for(const timer of timers.splice(0))timer();
+editorKey('Dead');
+emitInput('é');
+assert.deepEqual(inputTexts(),['é']); // A new dead-key gesture still commits.
 assert.equal(editorKey('Escape').prevented,true);assert.equal(packets.at(-1).key,'Escape');
 assert.equal(editorKey('Tab').prevented,true);assert.equal(focused,context.fullscreen);
 assert.ok(packets.every(packet=>packet.type==='modifiers'));

@@ -57,7 +57,7 @@ initializeGPU();
 let cellGrid=new Uint32Array(),gridCols=0,gridRows=0;
 const atlasStats={tiles:0,tileBytes:0,gridBytes:0,draws:0};
 let glyphs=new Map(), tiles=new Map(), rows=[], frame=null, scale=2, initialScale=2, cols=80, lines=25, mode=3;
-let socket, peerAttachment=0, attachmentEpoch=0, ready=false, closed=false, mouse=[-1,-1], leftDown=false, cursorEpoch=performance.now(), blinkPhase=-1, dirty=true, composing=false, clipboard='', lastSize='';
+let socket, peerAttachment=0, attachmentEpoch=0, ready=false, closed=false, mouse=[-1,-1], leftDown=false, cursorEpoch=performance.now(), blinkPhase=-1, dirty=true, clipboard='', lastSize='';
 let remoteHost="", sessionFrontend=false, detaching=false, detached=false;
 const drawTimes=[];
 let titleTick=0, timingText='', rasterTime=0;
@@ -688,6 +688,7 @@ function connect(){
      const oldCursor=JSON.stringify(frame?.cursor);
      const changedMode=Object.hasOwn(message,'mode')&&mode!==message.mode;
      frame={...frame,...message};updateTitle();unsaved=frame.dirty;guardLeave();[cols,lines]=frame.size;mode=frame.mode||3;clipboard=frame.selection;
+     if(composition&&composition.focus!==compositionFocus())retireComposition();
      if(Object.hasOwn(message,'semanticDialog'))receiveDialog(message.semanticDialog);
      else if(message.reset)clearDialog();
      if(Object.hasOwn(message,'semanticMenu'))receiveMenu(message.semanticMenu);
@@ -731,7 +732,13 @@ function connect(){
 connect();
 function point(e){const r=canvas.getBoundingClientRect();return [Math.floor((e.clientX-r.left)*cols/r.width),Math.floor((e.clientY-r.top)*lines/r.height)];}
 function mouseEvent(action,e,extra={}){const [px,py]=point(e),x=Math.max(-1,Math.min(511,px)),y=Math.max(-1,Math.min(255,py));send({type:'mouse',action,x,y,button:e.button===2?2:0,clicks:Math.min(3,e.detail||1),mods:mods(e),...extra});}
-canvas.addEventListener('pointerdown',e=>{e.preventDefault();if(e.button===0){leftDown=true;dirty=true;}input.focus({preventScroll:true});canvas.setPointerCapture(e.pointerId);mouseEvent('down',e);});
+canvas.addEventListener('pointerdown',e=>{
+ e.preventDefault();
+ // A click can change the host's focused editor before the next frame arrives.
+ retireComposition();
+ if(e.button===0){leftDown=true;dirty=true;}
+ input.focus({preventScroll:true});canvas.setPointerCapture(e.pointerId);mouseEvent('down',e);
+});
 canvas.addEventListener('pointerup',e=>{if(e.button===0){leftDown=false;dirty=true;}mouseEvent('up',e);if(canvas.hasPointerCapture(e.pointerId))canvas.releasePointerCapture(e.pointerId);});
 canvas.addEventListener('pointermove',e=>{const p=point(e);if(p[0]!==mouse[0]||p[1]!==mouse[1]){mouse=p;dirty=true;mouseEvent('move',e,{clicks:0});}});
 canvas.addEventListener('pointercancel',release);
@@ -739,15 +746,28 @@ canvas.addEventListener('pointerleave',()=>{mouse=[-1,-1];dirty=true;});
 canvas.addEventListener('dblclick',e=>mouseEvent('down',e,{clicks:2}));
 canvas.addEventListener('contextmenu',e=>e.preventDefault());
 canvas.addEventListener('wheel',e=>{e.preventDefault();mouseEvent(e.deltaY<0?'wheel-up':'wheel-down',e);},{passive:false});
-function release(){send({type:'blur'});leftDown=false;mouse=[-1,-1];dirty=true;}
+function release(){retireComposition();send({type:'blur'});leftDown=false;mouse=[-1,-1];dirty=true;}
 window.addEventListener('blur',release);document.addEventListener('visibilitychange',()=>{if(document.hidden)release();});
 window.addEventListener('resize',resize);new ResizeObserver(resize).observe(screen);
 function semanticReadingTarget(target){return sidebarAccess.contains(target)||dialogAccess.contains(target)||menuAccess.contains(target)||sourceAccess.contains(target)||imageAccess.contains(target);}
 function nativeControlTarget(target){return target instanceof HTMLButtonElement||target===downloadAction;}
 let focusExitArmed=false;
+let composition=null, trailingComposition=null;
+function compositionFocus(){
+ const modal=frame?.semanticDialog;
+ return JSON.stringify([
+   frame?.editorWindows?.find(window=>window.selected)?.id,
+   frame?.semanticSource?.id,
+   modal?.present,modal?.nodes?.[0]?.name,modal?.nodes?.find(node=>node.focused)?.id
+ ]);
+}
+function retireComposition(){if(composition)composition.retired=true;}
+function composingInput(e){return e.isComposing||e.inputType==='insertCompositionText'||e.inputType==='insertFromComposition';}
+function resetTextInput(){input.value='\u200b';input.setSelectionRange(1,1);}
 window.addEventListener('keydown',e=>{
  if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;
- if(e.target===input&&!composing&&!e.isComposing){
+ if(e.target===input&&!composition&&!e.isComposing){
+   trailingComposition=null;
    if(focusExitArmed&&e.key==='Tab'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
      focusExitArmed=false;
      send({type:'modifiers',mods:[]});
@@ -771,7 +791,7 @@ window.addEventListener('keydown',e=>{
    return;
  }
  send({type:'modifiers',mods:mods(e)});
- if(composing||e.isComposing||e.key==='Process'||e.key==='Dead'||e.target===input&&e.key==='Unidentified')return;
+ if(composition||e.isComposing||e.key==='Process'||e.key==='Dead'||e.target===input&&e.key==='Unidentified')return;
  if(['Control','Shift','Alt','Meta','CapsLock'].includes(e.key))return;
  if(e.getModifierState('AltGraph'))return;
  const control=e.ctrlKey||e.metaKey;
@@ -804,10 +824,34 @@ window.addEventListener('keydown',e=>{
  return;
 });
 window.addEventListener('keyup',e=>{if(!semanticReadingTarget(e.target)&&!nativeControlTarget(e.target))send({type:'modifiers',mods:mods(e)});});
-input.addEventListener('blur',()=>{focusExitArmed=false;});
-input.addEventListener('compositionstart',()=>{focusExitArmed=false;composing=true;});
-input.addEventListener('compositionend',e=>{composing=false;if(e.data)send({type:'text-input',text:e.data});input.value='';});
-input.addEventListener('input',e=>{if(!composing){const text=input.value.replace(/^\u200b/,'');if(text)send({type:'text-input',text});input.value='\u200b';input.setSelectionRange(1,1);}});
+input.addEventListener('blur',()=>{focusExitArmed=false;retireComposition();});
+input.addEventListener('compositionstart',()=>{
+ focusExitArmed=false;
+ trailingComposition=null;
+ composition={epoch:attachmentEpoch,attachment:peerAttachment,focus:compositionFocus(),retired:!ready};
+});
+input.addEventListener('compositionend',e=>{
+ const owner=composition;
+ composition=null;
+ if(owner&&!owner.retired&&ready&&owner.epoch===attachmentEpoch&&owner.attachment===peerAttachment&&owner.focus===compositionFocus()&&e.data)
+   send({type:'text-input',text:e.data});
+ // The browser can follow compositionend with an input event for the same
+ // commit. Allow the next ordinary input gesture to start from a clean sink.
+ if(e.data){
+   const trailing={text:e.data};
+   trailingComposition=trailing;
+   setTimeout(()=>{if(trailingComposition===trailing)trailingComposition=null;},0);
+ }
+ resetTextInput();
+});
+input.addEventListener('input',e=>{
+ if(composition)return;
+ const text=input.value.replace(/^\u200b/,'');
+ const repeated=trailingComposition?.text===(e.data??text);
+ trailingComposition=null;
+ if(text&&!composingInput(e)&&!repeated)send({type:'text-input',text});
+ resetTextInput();
+});
 window.addEventListener('paste',e=>{if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;e.preventDefault();send({type:'paste',text:e.clipboardData.getData('text/plain')});});
 window.addEventListener('copy',e=>{if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;e.preventDefault();e.clipboardData.setData('text/plain',clipboard);nativeCopies.push(clipboard);command('hide.edit.copy');});
 window.addEventListener('cut',e=>{if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;e.preventDefault();e.clipboardData.setData('text/plain',clipboard);nativeCopies.push(clipboard);command('hide.edit.cut');});
@@ -816,7 +860,7 @@ input.addEventListener('beforeinput',e=>{
  if(name){e.preventDefault();command(name);}
  // Hardware deletion already prevents the keydown default. Input methods
  // without a usable keydown can request a deletion directly.
- if(composing||e.isComposing)return;
+ if(composition||e.isComposing)return;
  const key={deleteContentBackward:'Backspace',deleteContentForward:'Delete'}[e.inputType];
  if(key){e.preventDefault();send({type:'key',key,mods:[]});}
 });

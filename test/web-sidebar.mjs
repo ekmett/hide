@@ -121,6 +121,7 @@ Object.assign(context,{URL,ArrayBuffer,location:{href:'http://localhost/'},navig
  systemTheme:{matches:false},performance:{now:()=>0},console:{info:noOp},setTimeout:noOp,
  clearClipboardRequest:noOp,decodeRows:rows=>rows,updateTitle:noOp,guardLeave:noOp,allocate:()=>true,
  drawRows:noOp,resize:noOp});
+vm.runInContext(source.slice(source.indexOf('function semanticReadingTarget('),source.indexOf("window.addEventListener('keydown'")),context);
 vm.runInContext(source.slice(source.indexOf('function connect(){'),source.indexOf('function point(e)')),context);
 async function message(packet){sockets.at(-1).onmessage({data:JSON.stringify(packet)});await new Promise(resolve=>setImmediate(resolve));}
 const excerpt={present:true,readOnly:true,id:['source','1','2'],revision:0,name:'Source λ <script>.hs',bounds:[2,2,60,10],firstLine:11,firstColumn:4,lineCount:2,value:'first λ <script> line\nsecond line',truncated:false};
@@ -184,11 +185,10 @@ assert.ok(packets.every(packet=>['frontend','theme'].includes(packet.type))); //
 console.log('Browser sidebar/dialog/source semantics, read-only reading, scalar and viewport bounds, focus and connection lifecycle checks passed');
 
 // Ordinary human drops retain exact file bytes and their local attachment receipt.
-const dropHandlers=new Map();let inputFocus=0;
+const dropHandlers=new Map(),inputHandlers=new Map();let inputFocus=0;
 Object.assign(context,{window:{addEventListener:(name,handler)=>dropHandlers.set(name,handler)},
- input:{focus:()=>inputFocus++,addEventListener:noOp},fullscreen:{},serial:0,pendingEdit:0,detaching:false});
+ input:{focus:()=>inputFocus++,addEventListener:(name,handler)=>inputHandlers.set(name,handler),setSelectionRange:noOp},fullscreen:{},serial:0,pendingEdit:0,detaching:false});
 vm.runInContext(source.slice(source.indexOf('function send(value)'),source.indexOf('function mods(e)')),context);
-vm.runInContext(source.slice(source.indexOf('function semanticReadingTarget('),source.indexOf("window.addEventListener('keydown'")),context);
 vm.runInContext(source.slice(source.indexOf("window.addEventListener('keydown'"),source.indexOf("window.addEventListener('dragover'")),context);
 vm.runInContext(source.slice(source.indexOf("window.addEventListener('dragover'"),source.indexOf("fullscreen.addEventListener('click'")),context);
 vm.runInContext('connect()',context);await message({type:'assets',glyphs:[[65,1,[0]]],scale:2});
@@ -251,6 +251,7 @@ assert.deepEqual(switchingSocket.sent.map(value=>JSON.parse(value)),[
  {type:'resize',width:91,height:31,attachment:1,seq:context.serial},
 ]);
 clearSent();await message({type:'connection',connected:true,attachment:1});assert.equal(switchingSocket.sent.length,0);
+inputHandlers.get('compositionstart')();
 clearSent();const switchingDrop=drop([{...uploadFile,arrayBuffer:()=>new Promise(resolve=>{finishRead=resolve;})}]);
 await message({type:'connection',connected:false,switching:true,attachment:2});
 assert.equal(sidebarAccess.hidden,false); // Failed admission can restore the retained surface.
@@ -267,6 +268,16 @@ await message({type:'frame',size:[91,31],mode:3,rows:[],reset:true,semanticSourc
 assert.equal(context.ready,true);assert.equal(sidebarAccess.hidden,true);
 assert.equal(sourceText.value,targetExcerpt.value);
 clearSent();finishRead(pngBytes);await switchingDrop;assert.equal(uploads().length,0);
+inputHandlers.get('compositionend')({data:'旧'});
+context.input.value='\u200b旧';
+inputHandlers.get('input')({data:'旧',inputType:'insertText'});
+assert.equal(switchingSocket.sent.length,0); // Delayed IME events stay with their old attachment.
+await message({type:'frame',rows:[],editorWindows:[{id:3,selected:true}]});
+inputHandlers.get('compositionstart')();
+await message({type:'frame',rows:[],editorWindows:[{id:4,selected:true}]});
+await message({type:'frame',rows:[],editorWindows:[{id:3,selected:true}]});
+inputHandlers.get('compositionend')({data:'別'});
+assert.equal(switchingSocket.sent.length,0); // Returning to the old window cannot revive the composition.
 vm.runInContext("send({type:'key',key:'y'})",context);
 assert.equal(JSON.parse(switchingSocket.sent.at(-1)).attachment,3);
 assert.equal(sockets.length,socketCount);assert.equal(sockets.at(-1),switchingSocket);
