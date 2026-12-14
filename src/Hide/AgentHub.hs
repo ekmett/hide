@@ -20,7 +20,8 @@ module Hide.AgentHub
   , AgentDriver(..), DriverEvent(..), StartProvider, StartRequest(..), PrivateSource(..), HubMessage(..)
   , Capabilities(..), ConfigChoice(..)
   , AgentConversationView(..), AgentConversationHistory(..), agentConversationView
-  , newAgentHub, newAgentHubWithLimits, closeAgentHub, spawnAgent, spawnAgentWithTask, reconnectAgent, registerAgent, updateExternalAgent, setExternalAgentBusy, cancelExternalAgentControls, renameAgent
+  , AgentDirectoryRow(..), agentDirectoryRows, agentDirectoryRow
+  , newAgentHub, newAgentHubWithLimits, closeAgentHub, spawnAgent, spawnAgentWithTask, reconnectAgent, registerAgent, updateExternalAgent, setExternalAgentBusy, cancelExternalAgentControls, renameAgent, renameAgentIfNamed
   , configureAgent, agentSteeringTurn, steerAgent, steerAgentAt, listAgents, statusAgent, sendAgent, sendAgentAt, waitAgent, cancelAgent, endAgent
   , HistoryEvent(..), HistoryPage(..), historyAgent, searchAgentHistory, recordAgentEvent, snapshotHub, restoreHub, restoreHubWithLimits
   ) where
@@ -78,6 +79,11 @@ data AgentConversationView = AgentConversationView
   , agentViewLive :: !Bool
   , agentViewHistorical :: !Bool
   }
+
+data AgentDirectoryRow = AgentDirectoryRow
+  { directoryRowId :: !AgentId, directoryRowName :: !Text
+  , directoryRowStatus :: !Text, directoryRowParent :: !(Maybe Text)
+  , directoryRowCanReconnect :: !Bool }
 
 data Phase = Starting | Idle | Running | Cancelling | Ended | Failed | Recovered deriving (Eq,Show)
 -- History/queue limits must release their old roots during publication. In
@@ -583,11 +589,19 @@ waitAgent (AgentHub _ _ ref) actor ident ticket milliseconds
                   | otherwise->pure (Left "Message result is no longer retained; inspect history.")
 
 renameAgent :: AgentHub -> Actor -> AgentId -> Text -> IO (Either Text ())
-renameAgent (AgentHub _ _ ref) actor ident raw=atomically $ do
+renameAgent hub actor ident=renameWithName hub actor ident Nothing
+
+-- | Commit a human form only while the name it displayed is still current.
+renameAgentIfNamed :: AgentHub -> AgentId -> Text -> Text -> IO (Either Text ())
+renameAgentIfNamed hub ident original=renameWithName hub Human ident (Just original)
+
+renameWithName :: AgentHub -> Actor -> AgentId -> Maybe Text -> Text -> IO (Either Text ())
+renameWithName (AgentHub _ _ ref) actor ident expected raw=atomically $ do
   state<-readTVar ref
   case do validActor actor state
           name<-validateName raw
           entry<-maybe (Left "Unknown agent.") Right (M.lookup ident (hubEntries state))
+          unless (maybe True (==spawnName (entrySpec entry)) expected) (Left "Agent name changed; reopen Rename.")
           unless (nameFree (Just ident) name state) (Left "An agent already has that name.")
           pure (entry,name) of
     Left err->pure (Left err)
@@ -699,6 +713,26 @@ entrySummary entry=AgentSummary (entryId entry) (spawnName (entrySpec entry)) (e
 entryStatus :: Entry -> Text
 entryStatus entry=maybe (T.toLower (T.pack (show (entryPhase entry)))) (\(_,kind,_)->if kind=="configuration" then "configuring" else if kind=="cancelled" then "cancelling" else "running") (entryControl entry)
 
+-- | Human-facing directory rows carry no workspace paths or provider session
+-- keys. Command admission checks the current state separately.
+agentDirectoryRows :: AgentHub -> IO [AgentDirectoryRow]
+agentDirectoryRows (AgentHub _ _ ref)=do
+  state<-readTVarIO ref
+  pure (map (directoryRow state) (M.elems (hubEntries state)))
+
+agentDirectoryRow :: AgentHub -> AgentId -> IO (Maybe AgentDirectoryRow)
+agentDirectoryRow (AgentHub _ _ ref) ident=do
+  state<-readTVarIO ref
+  pure (directoryRow state <$> M.lookup ident (hubEntries state))
+
+directoryRow :: HubState -> Entry -> AgentDirectoryRow
+directoryRow state entry=AgentDirectoryRow (entryId entry) (spawnName (entrySpec entry))
+  (entryStatus entry) (entryParentName state entry) (entryCanReconnect entry)
+
+entryCanReconnect :: Entry -> Bool
+entryCanReconnect entry=entryPhase entry==Recovered && not (entryExternal entry) &&
+  isJust (entryKey entry) && supportsResume (entryCaps entry)
+
 -- | Snapshot display data and borrow the recent public suffix only when the
 -- caller's history key has changed. Public status/page authorization is the
 -- same; the internal view does not serialize events to calculate page sizes.
@@ -745,7 +779,7 @@ entryValue state entry=object ["id" .= agentIdText (entryId entry),"name" .= spa
   "parentId" .= fmap agentIdText (entryParent entry),"parentName" .= entryParentName state entry,
   "workspace" .= workspaceValue (spawnWorkspace spec),"status" .= entryStatus entry,"cwd" .= spawnDirectory spec,"queued" .= Q.length (entryQueue entry),
   "currentTicket" .= fmap messageTicket (entryCurrent entry),"contextUsage" .= fmap (\(used,size)->object ["used" .= used,"size" .= size]) (entryUsage entry),"capabilities" .= capabilitiesValue (entryCaps entry),
-  "reconnectable" .= (entryPhase entry==Recovered && not (entryExternal entry) && entryKey entry/=Nothing && supportsResume (entryCaps entry)),"historyDropped" .= entryDropped entry,"nextEvent" .= entryNextEvent entry,"humanSeat" .= (entryParent entry==Nothing)]
+  "reconnectable" .= entryCanReconnect entry,"historyDropped" .= entryDropped entry,"nextEvent" .= entryNextEvent entry,"humanSeat" .= (entryParent entry==Nothing)]
   where spec=entrySpec entry
 
 entryParentName :: HubState -> Entry -> Maybe Text

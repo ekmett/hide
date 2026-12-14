@@ -44,7 +44,7 @@ import Hide.DownloadsWindowTypes
 import qualified Hide.Plugin.Form as Form
 import qualified Hide.Plugin.Editor as Editor
 import Hide.AgentSidebarTypes
-import Hide.AgentHub (AgentConfigRef)
+import Hide.AgentHub (AgentConfigRef,AgentId(..))
 import Hide.ConversationSessionTypes (ConversationSessionReceipt)
 import Hide.Plugin.ConversationSession (ConversationRequest)
 import Hide.SessionSidebarTypes
@@ -303,6 +303,7 @@ data Purpose = Opening FilePath Text [Entry] | ChangingDirectory FilePath [Entry
   | PluginInputForm !Form.FormRef | PluginInputsForm !Form.FormRef ![Text]
   | PluginChoiceForm !Form.FormRef !Integer
   | EnvironmentDialog Text | AutocompleteDialog Text | DiskConflict Conflict | ServiceDialog Text | AgentDialog Text | PermissionDialog Text | DebugDialog Text
+  | AgentDirectoryDialog ![AgentId]
   | DebugSourceWatchDialog !Int !Int !(Maybe FilePath) !Bool
   | DebugLocationsDialog !Text
   | DebuggerWatchDialog !Int !(Maybe FilePath) !Bool
@@ -4710,6 +4711,9 @@ submitDialog button dg original
       [if value then "true" else "false" | CheckBox _ value <- fields dg] ++
       [T.pack (show i) | Radio _ _ i <- fields dg] ++
       [T.pack (show i) | ListBox _ _ i <- fields dg])])
+    AgentDirectoryDialog agents -> case drop selected agents of
+      ident:_ | selected>=0,button<4->(d,[AgentAction "directory-select" [T.pack (show button),agentIdText ident]])
+      _->(d,[])
     AgentDialog action -> (d,[AgentAction action (T.pack (show button) : values ++
       [if value then "true" else "false" | CheckBox _ value <- fields dg] ++
       [T.pack (show i) | Radio _ _ i <- fields dg] ++

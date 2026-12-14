@@ -1179,12 +1179,12 @@ startFormSubmission (SidebarHost _ ref _ _ _ _) prepared value captured d=mask $
 -- Other typed form handlers require their own checked host result route.
 -- Fixed replies are forced at their owning worker before the UI receives them.
 forceFormReply :: SidebarReply -> IO SidebarReply
-forceFormReply (SidebarAgent (RenameAgentTo who value))
-  | T.length (Hide.AgentHub.agentIdText who)>128 || T.length value>8192=ioError (userError "Oversized single-line form result.")
+forceFormReply (SidebarAgent (RenameAgentTo who original value))
+  | T.length (Hide.AgentHub.agentIdText who)>128 || T.length original>80 || T.length value>8192=ioError (userError "Oversized single-line form result.")
   | otherwise=do
-      let copied=T.copy value
-      _<-evaluate (T.length copied)
-      evaluate (SidebarAgent (RenameAgentTo who copied))
+      let copiedOriginal=T.copy original; copiedValue=T.copy value
+      _<-evaluate (T.length copiedOriginal+T.length copiedValue)
+      evaluate (SidebarAgent (RenameAgentTo who copiedOriginal copiedValue))
 forceFormReply (SidebarAgent (CreateAgent workspace name task))
   | length workspace>32768 || T.length name>8192 || T.length task>8192=ioError (userError "Oversized named form result.")
   | otherwise=do

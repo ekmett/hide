@@ -8,7 +8,7 @@
 -- Stability   : experimental
 -- Portability : CPP, OverloadedStrings
 
-module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, namedLaunchChecks, withConversationMenusFixture, humanMenuAction) where
+module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, namedLaunchChecks, agentDirectoryChecks, withConversationMenusFixture, humanMenuAction) where
 import AgentHubCheck (completedTurn,emptyTurnResult)
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Provider as Provider
@@ -936,6 +936,79 @@ resumePreservationChecks=withTextPresentation $ \presentation->
   where
     scoped name value action=bracket (lookupEnv name <* put value) put (const action)
       where put=maybe (unsetEnv name) (setEnv name)
+
+agentDirectoryChecks :: IO ()
+agentDirectoryChecks=bracket temporary removePathForcibly $ \root->
+  bracket (lookupEnv "XDG_CONFIG_HOME" <* setEnv "XDG_CONFIG_HOME" root)
+    (maybe (unsetEnv "XDG_CONFIG_HOME") (setEnv "XDG_CONFIG_HOME")) $ \_->
+  bracket (lookupEnv "THC_EDIT_SESSION" <* unsetEnv "THC_EDIT_SESSION")
+    (maybe (unsetEnv "THC_EDIT_SESSION") (setEnv "THC_EDIT_SESSION")) $ \_->
+  C.withConsoles $ \consoles->
+  withConversationAt Nothing (Just AgentTranscript.presentConversation)
+    (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \runtime->do
+    let agents=conversationAgents runtime
+        hub=AR.agentHub agents
+        caps=AH.Capabilities False False False []
+        driver=AH.AgentDriver root "directory-fixture" caps (const (pure (Right caps)))
+          (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult))) (pure ()) (pure ())
+          (\_ _ _ _->pure (Right ()))
+        apply (desktop,effects)=snd <$> conversationEffects runtime (\d _->pure (False,d)) desktop effects
+        open=apply . runCommand AgentDirectory
+        picker d=fromMaybe (error "Missing Agents directory dialog") (dialog d)
+        selected d=case picker d of
+          Dialog _ (AgentDirectoryDialog ids) [ListBox _ _ i] _ _ _->listToMaybe (drop i ids)
+          _->error "Missing typed directory selection"
+        invoke button d=apply (submitDialog button (picker d) d)
+        awaitReconnect d=do
+          next<-Conversation.tickConversation runtime d
+          if status next=="Select a recovered child agent to reconnect."
+            then pure next
+            else threadDelay 1000 >> awaitReconnect next
+    first<-AH.registerAgent hub "First" root driver >>= either (error . T.unpack) pure
+    second<-AH.registerAgent hub "Second" root driver >>= either (error . T.unpack) pure
+    directory<-open (initialDesktop (100,35))
+    check "directory initially selects Primary" (selected directory==Just (AR.primaryAgent agents))
+    let (keyboard,_) = handleEvent (V.EvKey V.KDown []) directory
+        keyboardAction = handleEvent (V.EvKey V.KEnter []) keyboard
+    check "keyboard submits the selected agent ID"
+      (case snd keyboardAction of [AgentAction "directory-select" ["0",ident]]->ident==AH.agentIdText first; _->False)
+    conversation<-apply keyboardAction
+    check "directory opens the exact selected conversation" (conversationTarget conversation==AH.agentIdText first)
+    reopened<-open conversation
+    check "directory selects the active child when reopened" (selected reopened==Just first)
+
+    let listRect=head (fieldRects reopened (picker reopened))
+        (mouse,_) = handleEvent (V.EvMouseDown (left listRect+1) (top listRect+3) V.BLeft []) reopened
+        refreshRect=buttonRects mouse (picker mouse) !! 3
+        x=left refreshRect+1
+        y=top refreshRect
+        (pressedRefresh,_) = handleEvent (V.EvMouseDown x y V.BLeft []) mouse
+        mouseAction=handleEvent (V.EvMouseUp x y (Just V.BLeft)) pressedRefresh
+    check "mouse refresh submits the selected agent ID"
+      (case snd mouseAction of [AgentAction "directory-select" ["3",ident]]->ident==AH.agentIdText second; _->False)
+    refreshed<-apply mouseAction
+    check "refresh retains the selected agent" (selected refreshed==Just second)
+    workspace<-invoke 1 refreshed
+    check "unavailable workspace retains the picker and selection"
+      (selected workspace==Just second && "no separate editor workspace" `T.isInfixOf` status workspace)
+    reconnect<-invoke 2 workspace
+    check "ineligible reconnect retains the picker and selection"
+      (selected reconnect==Just second && "recovered child" `T.isInfixOf` status reconnect)
+    stale<-apply (conversation,[AgentAction "directory-select" ["0","agent-9999"]])
+    check "stale action leaves the active view intact and reports the missing agent"
+      (conversationTarget stale==AH.agentIdText first && selected stale==Just first &&
+        "no longer listed" `T.isInfixOf` status stale)
+
+    let openRect=head (buttonRects reconnect (picker reconnect))
+        openX=left openRect+1
+        openY=top openRect
+        (pressedOpen,_) = handleEvent (V.EvMouseDown openX openY V.BLeft []) reconnect
+    _<-AR.requestAgentReconnect agents first >>= either (error . T.unpack) pure
+    updated<-timeout 5000000 (awaitReconnect pressedOpen) >>= maybe (error "Missing async reconnect outcome") pure
+    check "reconnect refresh preserves the agent currently selected"
+      (selected updated==Just second)
+    let (_,staleRelease)=handleEvent (V.EvMouseUp openX openY (Just V.BLeft)) updated
+    check "reconnect refresh invalidates a mouse press from the previous dialog" (null staleRelease)
 
 namedLaunchChecks :: IO ()
 namedLaunchChecks=bracket temporary removePathForcibly $ \root->

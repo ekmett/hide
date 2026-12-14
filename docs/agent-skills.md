@@ -328,9 +328,11 @@ workspace's `editor` server for editor operations and `agents` for coordination.
 A shared child uses the parent's editor; a worktree child has a separate hidden
 editor session. **Tools > Agents** / **Window > Agents** lets the person open a
 live child conversation, send or queue a human message, cancel its reply, open
-its workspace, or explicitly reconnect a recovered provider. The human remains
-a peer when the child's user seat belongs to its parent. Drafts stay private to
-the person and survive switching conversations.
+its workspace, or explicitly reconnect a recovered provider. The directory marks
+rows with a separate workspace or a saved session that can reconnect. Refresh
+keeps the selected agent, including when a reconnect finishes. The human
+remains a peer when the child's user seat belongs to its parent. Drafts stay
+private to the person and survive switching conversations.
 
 ## Consult the user
 

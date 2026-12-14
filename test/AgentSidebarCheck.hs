@@ -34,7 +34,9 @@ import Hide.MCPPermissions (readAutocompleteFor)
 import qualified Hide.AgentUI
 import qualified Hide.Plugin.Session as Plugin
 import qualified Hide.AgentDirectoryHost as AgentDirectory
+import qualified Hide.AgentServicesHost as AgentServicesHost
 import qualified Hide.Plugin.AgentDirectory as Directory
+import qualified Hide.Plugin.AgentServices as AgentServices
 import Hide.AgentSidebarTypes
 import qualified Hide.AgentHub as AH
 import qualified Hide.AgentRuntime as AR
@@ -210,12 +212,21 @@ checks=withInspector $ \inspector->withSystemOne $ \systemOne->bracket temporary
         replayed<-act (submitted,snd (handleEvent (V.EvKey V.KEnter []) typed))
         replayStatus<-AH.statusAgent hub AH.Human primary >>= right
         ensure "consumed rename form cannot replay its captured submission" (field "name" replayStatus==Just ("Fresh"::T.Text))
-        _<-AH.renameAgent hub AH.Human primary "N" >>= right
+        freshVisible<-await tick (menuReady "Fresh  idle" "Rename") replayed
+        competingForm<-act (chooseMenu "Fresh  idle" freshVisible) >>= await tick (maybe False ((=="Rename agent").dialogTitle) . dialog)
+        ensure "competing rename form captures the displayed name" (inputValue competingForm==Just ("Fresh",Selection 0 5))
+        _<-AgentServices.serviceRename (AgentServicesHost.agentServices hub (AH.Agent primary) root) primary "N" >>= right
+        let competingDraft=fst (handleEvent (V.EvPaste "Stale human name") competingForm)
+        refusedRename<-act (handleEvent (V.EvKey V.KEnter []) competingDraft)
+          >>= await tick ((=="Agent name changed; reopen Rename.") . status)
+        currentName<-AH.statusAgent hub AH.Human primary >>= right
+        ensure "self-rename through agent services wins over an already open human form"
+          (field "name" currentName==Just ("N"::T.Text) && dialog refusedRename==Nothing)
         gate<-newEmptyMVar
         started<-newEmptyMVar
         (pending,reference)<-withRegistry $ \registry->do
           prepared<-FormExtension.prepareForm registry (Form.InputFormSpec "Delayed rename" "Name" "N" "Rename")
-            (\_ value->putMVar started () >> takeMVar gate >> pure (Right (SidebarAgent (RenameAgentTo primary value)))) >>= right
+            (\_ value->putMVar started () >> takeMVar gate >> pure (Right (SidebarAgent (RenameAgentTo primary "N" value)))) >>= right
           let codec=Codec Null (const (Left "Typed only")) (const Null)
           opening<-registerCommand registry (CommandDef "test.form.open" "Open form" codec codec (\_ ()->pure (Right (SidebarForm prepared)))) >>= right
           ident<-right (P.nodeId "delayed-form")
@@ -223,7 +234,7 @@ checks=withInspector $ \inspector->withSystemOne $ \systemOne->bracket temporary
             (P.NodeDef (P.NodeInfo ident "Form fixture" "" False Nothing) (Just (P.treeAction registry opening () (\_ reply->pure reply))) [])
             (\_ _->pure (Right (P.NodePage [] Nothing))) >>= right
           publishTreeFromHost host provider
-          visible<-await tick (has "Form fixture") replayed
+          visible<-await tick (has "Form fixture") refusedRename
           opened<-act (activateTree False (index "Form fixture" visible) visible) >>= await tick (maybe False ((=="Delayed rename").dialogTitle) . dialog)
           running<-act (handleEvent (V.EvKey V.KEnter []) opened)
           entered<-timeout 10000000 (takeMVar started)
@@ -382,7 +393,7 @@ checks=withInspector $ \inspector->withSystemOne $ \systemOne->bracket temporary
           select<-registerCommand registry (CommandDef "test.choice.select" "Select choice" codec codec (\ctx (who,value)->
             if sidebarOrigin ctx/=Menu.HumanMenu then pure (Left (CommandRejected "Human only")) else do
               modifyIORef' selections (++[(who,value)])
-              pure (Right (SidebarAgent (RenameAgentTo who "Child"))))) >>= right
+              pure (Right (SidebarAgent (RenameAgentTo who "Child" "Child"))))) >>= right
           opening<-registerCommand registry (CommandDef "test.choice.popup" "Public choices" codec codec (\ctx ()->do
             who<-right (sidebarSelectedAgent ctx)
             readIORef gateChoice >>= mapM_ (\(entered,release)->putMVar entered () >> takeMVar release)
@@ -416,7 +427,7 @@ checks=withInspector $ \inspector->withSystemOne $ \systemOne->bracket temporary
               chosen<-act numericSelection >>= awaitIO tick (\_->do
                 selected<-readIORef selections
                 dispatched<-drop beforePaged <$> readIORef agentRequests
-                pure (selected==[(childId,"25")] && RenameAgentTo childId "Child" `elem` dispatched))
+                pure (selected==[(childId,"25")] && RenameAgentTo childId "Child" "Child" `elem` dispatched))
               -- Delay only the declared command, then change the host receipt
               -- before its newer worker metadata is returned for adoption.
               entered<-newEmptyMVar

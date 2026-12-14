@@ -253,6 +253,7 @@ protectedPurpose p=case p of
   DebugDialog action -> privateDebuggerAction action
   ServiceDialog action -> not (serviceActionAllowed action)
   AgentDialog{} -> True
+  AgentDirectoryDialog{} -> True
   DiscardDraft -> True
   Confirm command -> not (guestCommandAllowed command)
   _ -> False

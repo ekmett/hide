@@ -17,7 +17,7 @@
 module Hide.AgentRuntime
   ( AgentRuntime, AgentRequest(..), ProviderCall(..), primaryProviderHost, publishProviderEvent, retireProviderCalls, PrimaryDelivery, deliveryMessage, admitPrimaryDelivery, rejectPrimaryDelivery, completePrimaryDelivery, primaryDeliveryActive, acknowledgePrimaryDelivery, deliveryTurn, deliverySubmission, PrimaryControl(..), requestPrimaryQuery, primaryControlCurrent, rejectPrimaryControl, failPrimaryControl, withAgentRuntime, withAgentRuntimeUsing
   , agentHub, agentAccess, primaryAgent, primaryServers, drainAgentRequests
-  , syncPrimary, recordPrimaryEvent, failPendingPrimary, agentSession, checkpointAgents, activateAgentCheckpoint, runtimeNotice, requestAgentCreation, requestAgentReconnect
+  , syncPrimary, recordPrimaryEvent, failPendingPrimary, agentSession, agentDirectoryResources, checkpointAgents, activateAgentCheckpoint, runtimeNotice, requestAgentCreation, requestAgentReconnect
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -32,6 +32,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
+import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
 import System.Directory (pathIsSymbolicLink, removeFile, renameFile)
@@ -452,6 +453,15 @@ failPendingPrimary runtime = failDeliveries (runtimeState runtime)
 
 agentSession :: AgentRuntime -> AgentId -> IO (Maybe SessionRecord)
 agentSession runtime ident = M.lookup ident . sessions <$> readMVar (runtimeState runtime)
+
+-- | Return only membership information for directory actions, without passing
+-- private workspace or launch data into the dialog.
+agentDirectoryResources :: AgentRuntime -> Maybe String -> IO (S.Set AgentId,S.Set AgentId)
+agentDirectoryResources runtime current=do
+  state<-readMVar (runtimeState runtime)
+  let workspaces=M.keysSet (M.filter (\record -> Just (sessionId record)/=current) (sessions state))
+      recoverable=M.keysSet (M.intersection (sessions state) (launches state))
+  pure (workspaces,recoverable)
 
 -- | Admit one human host launch without waiting for provider startup. The caller
 -- must first validate its human submission and captured workspace. Agent tools

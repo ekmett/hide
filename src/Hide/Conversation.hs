@@ -52,7 +52,7 @@ import Data.IORef
 import Data.Unique (Unique,newUnique)
 import Hide.ConversationSessionTypes
 import qualified Hide.Plugin.ConversationSession as Session
-import Data.List (find)
+import Data.List (elemIndex,find)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import Data.Maybe (fromMaybe, mapMaybe, isNothing)
@@ -271,7 +271,6 @@ data State = State
   , lastSession :: Maybe (ProviderLaunch,FilePath,Text)
   , waitingQuestion :: Maybe QuestionTicket, questionResults :: M.Map Int QuestionResult, questionsClosed :: Bool, lastQuestion :: Maybe Int, lastQuestionInteraction :: Maybe (StableName ChatQuestion)
   , deliveredContext :: Maybe Value
-  , directoryAgents :: [AH.AgentId]
   , agentCapabilities :: AH.Capabilities
   , lastAgentSync :: Maybe (FilePath,Maybe (ProviderIdentity),Text,AH.Capabilities,Bool,Maybe ProviderTurnId)
   , conversationPresenter :: Maybe ConversationPresenter, childRecords :: M.Map Text ChildTranscript
@@ -333,7 +332,7 @@ withGuardedConversationAt warden factory presenter primary child consoles root a
     , approvals=[],presented=Nothing,deferredApproval=False,nextApproval=1,queuedQueries=[]
     , ownedTerminals=S.empty,terminalWaiters=M.empty,terminalPoll=Nothing,lastMessageAt=Nothing
     , lastSession=remembered,waitingQuestion=Nothing,questionResults=M.empty,questionsClosed=False,lastQuestion=Nothing,lastQuestionInteraction=Nothing
-    , deliveredContext=Nothing,fileCaptures=[],retiringRequests=[],promptPreparation=Nothing,settingsCommands=(settingsRegistry,settingsRead),resumeRecordPath=resumePath,directoryAgents=[]
+    , deliveredContext=Nothing,fileCaptures=[],retiringRequests=[],promptPreparation=Nothing,settingsCommands=(settingsRegistry,settingsRead),resumeRecordPath=resumePath
     , conversationPresenter=preparedPresenter,agentCapabilities=AH.Capabilities False False False [],lastAgentSync=Nothing,childRecords=M.empty,childCancels=M.empty,agentControls=M.empty,toolExpansions=S.empty,primaryInput=registeredPrimaryInput,childInput=registeredChildInput,conversationEditors=editors,bodyScope=scope,loadingBody=loading }
   AR.withAgentRuntime factory root (provider <$> readIORef ref) $ \agents ->
     bracket (pure (ConversationState directory ref consoles agents)) closeConversation $ \runtime->do
@@ -400,8 +399,8 @@ applyAgentSidebar runtime@(ConversationState _ _ _ agents) request d=case reques
                   | otherwise->showAgentHistory runtime ident d
   ConfigureAgent receipt option value->
     startAgentControl runtime (AH.agentConfigAgent receipt) Nothing (fmap (fmap (const AgentControlAccepted)) (AH.configureAgentAt hub receipt option value)) d
-  RenameAgentTo ident name->do
-    result<-AH.renameAgent hub AH.Human ident name
+  RenameAgentTo ident original name->do
+    result<-AH.renameAgentIfNamed hub ident original name
     pure d {status=either id (const "Agent renamed.") result}
   CreateAgent workspace _ _ | workspace/=startingDirectory d->pure d {status="Agent workspace changed; reopen the form."}
   CreateAgent workspace name task->do
@@ -454,37 +453,8 @@ performPrimary runtime@(ConversationState _ ref consoles _) action values origin
   let s=if action `elem` ["send"] then stampReply now zone previous else previous
   case (action,values) of
     ("directory",_) -> showAgentDirectory runtime d
-    ("directory-select",button:index:_) | Just n<-readMaybe (T.unpack index), n>=0,
-        ident:_<-drop n (directoryAgents s) -> case button of
-      "0" | ident==AR.primaryAgent (conversationAgents runtime) -> perform runtime "show" [] d
-          | otherwise -> showAgentHistory runtime ident d
-      "1" -> do
-        workspace<-AR.agentSession (conversationAgents runtime) ident
-        currentSession<-lookupEnv "THC_EDIT_SESSION"
-        case workspace of
-          Nothing -> pure d {status="This agent uses the current editor workspace."}
-          Just record | currentSession==Just (sessionId record) -> pure d {status="This agent uses the current editor workspace."}
-          Just record -> do
-            let command="hide --resume "<>T.pack (sessionId record)
-                fallback= d {dialog=Just (Dialog "Agent workspace" (AgentDialog "workspace-command")
-                  [Input "Session command" command (T.length command)] 0 ["Close"]
-                  ["Run this command in a terminal on the editor host.","For SSH sessions, attach from your SSH client instead."])}
-#ifdef WITH_WINDOW
-            executable<-getExecutablePath
-            launched<-try (createProcess (proc executable ["--window","--resume",sessionId record]))
-            case launched of
-              Left (_::IOException) -> pure fallback {status="Could not open a workspace window."}
-              Right (_,_,_,process) -> do
-                void (forkIO (void (waitForProcess process)))
-                pure d {status="Opening workspace on the editor host; remote displays can attach through SSH."}
-#else
-            pure fallback
-#endif
-      "2" -> do
-        result<-AR.requestAgentReconnect (conversationAgents runtime) ident
-        pure d {status=either id (const "Reconnecting saved agent session...") result}
-      "3" -> showAgentDirectory runtime d
-      _ -> pure d
+    ("directory-select",[button,target]) | dialog d==Nothing->
+      applyDirectoryAction runtime button (AH.AgentId target) d
     ("toggle-activity",[ident]) -> do
       let next=toggleExpansion "" (ActivityExpansion ident) s
       writeIORef ref next
@@ -2181,29 +2151,102 @@ drainConversationAgents runtime@(ConversationState _ ref _ agents) d=do
     apply desktop (AR.NativeProviderRequest identity root operation reply)=incomingProvider runtime identity root operation reply desktop
     apply desktop (AR.AgentCreated result)=pure desktop {status=either id (const "Agent created; task queued.") result}
     apply desktop (AR.AgentReconnected ident result)=do
-      refreshed<-case dialog desktop of
-        Just dg | purpose dg==AgentDialog "directory-select" -> showAgentDirectory runtime desktop
-        _ -> pure desktop
-      pure refreshed {status=either id (const ("Reconnected "<>AH.agentIdText ident<>"; no task was replayed.")) result}
+      row<-AH.agentDirectoryRow (AR.agentHub agents) ident
+      let name=maybe (AH.agentIdText ident) AH.directoryRowName row
+          notice=either id (const ("Reconnected "<>name<>"; no task was replayed.")) result
+      case dialog desktop of
+        Just dg | AgentDirectoryDialog{}<-purpose dg->
+          presentAgentDirectory runtime (agentDirectorySelection desktop) (Just notice) desktop
+        _->pure desktop {status=notice}
     apply desktop (AR.ProviderPermission ident request reply)=do
       waiting<-isEmptyMVar reply
       when waiting (enqueueApproval runtime (ChildPermission ident request reply))
       pure desktop
 
 showAgentDirectory :: ConversationState -> Desktop -> IO Desktop
-showAgentDirectory (ConversationState _ ref _ agents) d=do
-  result<-AH.listAgents (AR.agentHub agents) AH.Human
-  case result of
-    Left err -> pure d {status=err}
-    Right value -> do
-      let entries=fromMaybe [] (field "agents" value :: Maybe [Value])
-          ids=[AH.AgentId ident | entry<-entries,Just ident<-[field "id" entry]]
-          label entry=fromMaybe "Agent" (field "name" entry)<>"  "<>fromMaybe "" (field "status" entry)<>
-            maybe "" ("  ← "<>) (field "parentName" entry)
-      modifyIORef' ref (\s->s {directoryAgents=ids})
-      pure d {dialog=Just (Dialog "Agents" (AgentDialog "directory-select")
-        [ListBox "Sessions" (map label entries) 0] 0 ["Conversation","Workspace","Reconnect","Refresh","Close"]
-        ["Conversation shows live messages and a human composer.","Reconnect explicitly loads a saved child without replaying work.","Workspace opens its files, terminals and debugger."])}
+showAgentDirectory runtime d=presentAgentDirectory runtime (agentDirectorySelection d) Nothing d
+
+agentDirectorySelection :: Desktop -> Maybe AH.AgentId
+agentDirectorySelection d=do
+  picker<-dialog d
+  case (purpose picker,fields picker) of
+    (AgentDirectoryDialog agents,[ListBox _ _ selected])->case drop selected agents of
+      ident:_ | selected>=0->Just ident
+      _->Nothing
+    _->Nothing
+
+presentAgentDirectory :: ConversationState -> Maybe AH.AgentId -> Maybe Text -> Desktop -> IO Desktop
+presentAgentDirectory (ConversationState _ ref _ agents) previous notice d=do
+  rows<-AH.agentDirectoryRows (AR.agentHub agents)
+  currentSession<-lookupEnv "THC_EDIT_SESSION"
+  (workspaces,saved)<-AR.agentDirectoryResources agents currentSession
+  canStart<-maybe False (const True) . providerFactory <$> readIORef ref
+  let ids=map AH.directoryRowId rows
+      target=conversationTarget d
+      current=if T.null target then AR.primaryAgent agents else AH.AgentId target
+      selected=fromMaybe (fromMaybe 0 (elemIndex current ids)) (previous >>= (\ident->elemIndex ident ids))
+      retainedFocus=case dialog d of
+        Just picker | AgentDirectoryDialog{}<-purpose picker->focus picker
+        _->0
+      label row=AH.directoryRowName row<>"  "<>AH.directoryRowStatus row<>
+        maybe "" ("  ← "<>) (AH.directoryRowParent row)<>
+        (if AH.directoryRowId row `S.member` workspaces then " · workspace" else "")<>
+        (if canStart && AH.directoryRowCanReconnect row && AH.directoryRowId row `S.member` saved then " · reconnect" else "")
+      hints=["Conversation opens the selected history and draft.",
+        "Rows mark separate workspaces and saved agents that can reconnect.",
+        "Reconnect loads the saved provider session without replaying work."]
+  pure d {dialog=Just (Dialog "Agents" (AgentDirectoryDialog ids)
+    [ListBox "Sessions" (map label rows) selected] retainedFocus ["Conversation","Workspace","Reconnect","Refresh","Close"]
+    (maybe hints (\message->message:take 2 hints) notice)),status=fromMaybe (status d) notice,
+    buttonPressed=Nothing,buttonHover=Nothing}
+
+applyDirectoryAction :: ConversationState -> Text -> AH.AgentId -> Desktop -> IO Desktop
+applyDirectoryAction runtime@(ConversationState _ ref _ agents) button ident d
+  | button=="3"=refresh Nothing
+  | otherwise=do
+      row<-AH.agentDirectoryRow hub ident
+      case row of
+        Nothing->refresh (Just "The selected agent is no longer listed.")
+        Just agent->case button of
+          "0" | ident==AR.primaryAgent agents->perform runtime "show" [] d
+              | otherwise->showAgentHistory runtime ident d
+          "1"->do
+            workspace<-AR.agentSession agents ident
+            currentSession<-lookupEnv "THC_EDIT_SESSION"
+            case workspace of
+              Just record | currentSession/=Just (sessionId record)->openAgentWorkspace record d
+              _->refresh (Just "This agent has no separate editor workspace.")
+          "2"->do
+            currentSession<-lookupEnv "THC_EDIT_SESSION"
+            (_,saved)<-AR.agentDirectoryResources agents currentSession
+            canStart<-maybe False (const True) . providerFactory <$> readIORef ref
+            if not (canStart && AH.directoryRowCanReconnect agent && ident `S.member` saved)
+              then refresh (Just "Reconnect is available for a recovered child with a saved launch and session.")
+              else do
+                result<-AR.requestAgentReconnect agents ident
+                refresh (Just (either id (const ("Reconnecting "<>AH.directoryRowName agent<>"…")) result))
+          _->pure d
+  where
+    hub=AR.agentHub agents
+    refresh notice=presentAgentDirectory runtime (Just ident) notice d
+
+openAgentWorkspace :: SessionRecord -> Desktop -> IO Desktop
+openAgentWorkspace record d=do
+  let command="hide --resume "<>T.pack (sessionId record)
+      fallback=d {dialog=Just (Dialog "Agent workspace" (AgentDialog "workspace-command")
+        [Input "Session command" command (T.length command)] 0 ["Close"]
+        ["Run this command in a terminal on the editor host.","For SSH sessions, attach from your SSH client instead."])}
+#ifdef WITH_WINDOW
+  executable<-getExecutablePath
+  launched<-try (createProcess (proc executable ["--window","--resume",sessionId record]))
+  case launched of
+    Left (_::IOException)->pure fallback {status="Could not open a workspace window."}
+    Right (_,_,_,process)->do
+      void (forkIO (void (waitForProcess process)))
+      pure d {status="Opening workspace on the editor host; remote displays can attach through SSH."}
+#else
+  pure fallback
+#endif
 
 showAgentHistory :: ConversationState -> AH.AgentId -> Desktop -> IO Desktop
 showAgentHistory runtime@(ConversationState _ ref _ agents) ident d=do

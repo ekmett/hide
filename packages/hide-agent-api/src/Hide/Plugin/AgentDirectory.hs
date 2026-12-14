@@ -57,7 +57,7 @@ data AgentDirectory settings completion = AgentDirectory
 -- stop an agent: provider lifetime belongs to the supplying session.
 data DirectoryRequest settings completion
   = ShowAgent !AgentId
-  | RenameAgentTo !AgentId !Text
+  | RenameAgentTo !AgentId !Text !Text -- Original displayed name, then the submitted name.
   | CreateAgent !FilePath !Text !Text
   | ConfigureAgent !settings !Text !Text
   | ShowCompletion !completion

@@ -96,10 +96,10 @@ withAgentSidebar host inject directory use=withRegistry $ \registry->do
   let command name title run=registerCommand registry (CommandDef name title hidden hidden run) >>= either (ioError . userError . show) pure
       human ctx value=if Sidebar.sidebarOrigin host ctx==Menu.HumanMenu then pure (Right (inject value)) else pure (Left (CommandRejected "Agent sidebar actions require the human."))
   open<-command "hide.sidebar.agents.open" "Conversation" (\ctx who->human ctx (ShowAgent who))
-  renameTo<-command "hide.sidebar.agents.rename-to" "Rename agent" (\ctx (who,name)->do
+  renameTo<-command "hide.sidebar.agents.rename-to" "Rename agent" (\ctx (who,original,name)->do
     let copied=T.copy name
     _<-evaluate (T.length copied)
-    human ctx (RenameAgentTo who copied))
+    human ctx (RenameAgentTo who original copied))
   rename<-command "hide.sidebar.agents.rename" "Rename" (\ctx who->
     if Sidebar.sidebarOrigin host ctx/=Menu.HumanMenu then pure (Left (CommandRejected "Agent forms require the human.")) else do
       selected<-directoryAgent directory who
@@ -108,7 +108,7 @@ withAgentSidebar host inject directory use=withRegistry $ \registry->do
         Right entry->do
           let name=A.summaryName entry
           prepared<-Form.prepareForm Form.PrivateForm (Form.InputFormSpec "Rename agent" "Name" name "Rename")
-            (Form.formAction registry renameTo (\text->(who,text)) (\_ reply->pure reply))
+            (Form.formAction registry renameTo (\text->(who,name,text)) (\_ reply->pure reply))
           pure (Sidebar.formReply host <$> prepared))
   configureAgent<-command "hide.sidebar.agents.configure" "Apply agent setting"
     (\ctx (receipt,option,value)->human ctx (ConfigureAgent receipt option value))
