@@ -35,7 +35,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import qualified Data.Set as S
 import System.FilePath ((</>))
-import Data.Maybe (fromMaybe,isNothing)
+import Data.Maybe (fromMaybe,isNothing,mapMaybe)
 import Control.Applicative ((<|>))
 import Data.List (mapAccumL,find)
 import qualified Data.List as List
@@ -391,11 +391,20 @@ prepareConversationCopy (ConversationLogicalCopy _ _ logical _)=copyTranscriptRe
 copyTranscriptRecords :: [Record] -> IO Text
 copyTranscriptRecords records=do
   let text=T.intercalate "\n\n" [value | record<-records,value<-case recordContent record of
-        Reply role reply->[role<>"\n"<>reply]
+        Reply role reply->[role<>"\n"<>fromMaybe reply (historicalReplyText role reply)]
         Activity ident _ history->[ident<>"\n"<>T.intercalate "\n" (map jsonText history)]
         Pause _->[]]
   _<-evaluate (T.length text)
   pure text
+
+-- The built-in presenter stores these private replies as an attributed,
+-- indented literal block. Copy returns the original lines without the wrapper.
+historicalReplyText :: Text -> Text -> Maybe Text
+historicalReplyText role markdown
+  | not (historicalReplyRole role)=Nothing
+  | otherwise=do
+      indented<-T.stripPrefix (role<>"\n\n") markdown >>= T.stripSuffix "\n"
+      T.intercalate "\n" <$> traverse (T.stripPrefix "    ") (T.splitOn "\n" indented)
 
 -- | Read only selected canonical blocks on the presentation worker. Furniture
 -- and soft wraps are absent; hard breaks/block separators belong to the parser.
@@ -415,16 +424,30 @@ logicalBodyCopy body (BodySelection anchor caret)=do
     selected=case (lower,upper) of
       (Just a,Just z) | a<=z->V.toList (V.slice a (z-a+1) items)
       _->[]
-    messages=[(role=="You",text) | item<-selected,Reply role _<-[recordContent (logicalItemRecord item)],
-      let ident=recordId (logicalItemRecord item),let text=part (BodyPoint ident) (logicalItemBlocks item),not (T.null text)]++question
+    messages=mapMaybe selectedMessage selected++question
+    selectedMessage item=
+      let record=logicalItemRecord item
+          point=BodyPoint (recordId record)
+          blocks=logicalItemBlocks item
+          text=part point 0 blocks
+          withoutHeading role markdown=case (historicalReplyText role markdown,blocks V.!? 0) of
+            (Just literal,Just heading) | T.stripEnd (markdownBlockText heading)==role,
+                Just final<-blocks V.!? (V.length blocks-1),V.length blocks>1->
+              if first<=point 1 0 && lastPoint>=point (V.length blocks-1) (T.length (markdownBlockText final))
+                then literal
+                else part point 1 blocks
+            _->text
+      in case recordContent record of
+        Reply role markdown | not (T.null text)->Just (role,text,withoutHeading role markdown)
+        _->Nothing
     question=case logicalQuestion body of
       Just (QuestionSchema token prompt _) | first<=QuestionPoint token maxBound maxBound,lastPoint>=QuestionPoint token 0 0->
-        let text=part (QuestionPoint token) (V.fromList (markdownBlocks (parseMarkdown prompt)))
-        in [(False,text) | not (T.null text)]
+        let text=part (QuestionPoint token) 0 (V.fromList (markdownBlocks (parseMarkdown prompt)))
+        in [("Agent",text,text) | not (T.null text)]
       _->[]
-    part point blocks
+    part point firstBlock blocks
       | V.null blocks=""
-      | otherwise=T.concat [slice block (markdownBlockText (blocks V.! block)) | block<-[startBlock..endBlock]]
+      | otherwise=T.concat [slice block (markdownBlockText (blocks V.! block)) | block<-[max firstBlock startBlock..endBlock]]
       where
         end=max 0 (V.length blocks-1)
         bound source fallback=case source of
@@ -436,7 +459,13 @@ logicalBodyCopy body (BodySelection anchor caret)=do
         slice block text=let begin=if block==startBlock then max 0 startScalar else 0
                              count=if block==endBlock then max 0 (endScalar-begin) else maxBound
                          in T.take count (T.drop begin text)
-    render (outgoing,text)=(if T.null (logicalTarget body) && length messages>1 then if outgoing then "User: " else "Bot: " else "")<>text
+    attributed=T.null (logicalTarget body) && length messages>1
+    render (role,text,contents)
+      | attributed && not (T.null contents)=copyRole role<>": "<>contents
+      | otherwise=text
+    copyRole "You"="User"
+    copyRole "Agent"="Bot"
+    copyRole role=role
 
 -- One existing UI expansion owner covers individual activities and grouped runs.
 -- Transcript updates contain data only and cannot overwrite this interaction.

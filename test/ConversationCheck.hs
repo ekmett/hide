@@ -87,9 +87,10 @@ import Hide.BufferReadServices (windowPage)
 import qualified Hide.Plugin.WindowRead as WR
 import qualified Hide.Plugin.BufferRead as BufferRead
 import qualified Hide.App as App
-import Hide.GuestAccess (guestCommandAllowed, protectedBuffer, readableAt,sanitizedPreparedContent)
+import Hide.GuestAccess (guestCommandAllowed,guestCommandAllowedIn,guestEffectsAllowed,protectedBuffer,readableAt,sanitizedPreparedContent)
 import Hide.Accessibility (SemanticAudience(..),dialogSemantics)
 import qualified Hide.AgentTranscript as AgentTranscript
+import Hide.Plugin.Transcript (BodyItemId(..))
 import qualified Hide.ConversationInput as ConversationInput
 import qualified Hide.ConversationMenus as ConversationMenus
 import qualified Hide.ConversationChoices as ConversationChoices
@@ -1007,6 +1008,37 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         priorItems<-checkpoint live
         check "first live prompt and answer follow replay without merging or duplication"
           (messages priorItems==replayMarkdown++["First live query after Resume",oldText])
+
+        let copyEffectsAt desktop effects=snd <$> textPresentationEffects presentation
+              (conversationEffects runtime (\d _->pure (False,d))) desktop effects
+            hasCopy d=clipboard d/=clipboard live
+            historyUser="User (provider history)"
+            historyAgent="Agent (provider history)"
+            literalReply=T.replace "\r" "\n" recordedReply
+            recordIdWithRole role=case [ident | item<-priorItems, (field "content" item >>= field "role")==Just role,
+                  Just ident<-[field "id" item]] of
+              [ident]->BodyItemId ident
+              _->error ("Missing unique copy role "++T.unpack role)
+        rawTarget<-captureConversationOperation runtime live >>= either (error . T.unpack) pure
+        rawPending<-copyEffectsAt live [ConversationSessionAction (Session.CopyRawConversation (Session.operationReceipt rawTarget))]
+        raw<-await runtime "raw replay copy completes" hasCopy rawPending
+        check "raw copy uses each history role once and preserves literal markdown"
+          (all (\label->T.count label (clipboard raw)==1) [historyUser,historyAgent] &&
+            (historyUser<>"\nHistorical question with [private]") `T.isInfixOf` clipboard raw &&
+            (historyAgent<>"\n"<>literalReply) `T.isInfixOf` clipboard raw)
+        let replayRange=BodySelection (BodyPoint (recordIdWithRole historyUser) 0 0)
+              (BodyPoint (recordIdWithRole "Agent") 0 (T.length oldText))
+            selected=live {conversationViews=M.adjust (\view->view {conversationReplySelection=Just replayRange}) "" (conversationViews live)}
+            (copying,copyRequests)=runCommand Copy selected
+        check "guest restrictions still reject raw and selected conversation copy"
+          (not (guestCommandAllowed AgentCopyRaw) && not (guestCommandAllowedIn selected Copy) &&
+            not (null copyRequests) && not (guestEffectsAllowed copyRequests))
+        pendingCopy<-copyEffectsAt copying copyRequests
+        mixed<-await runtime "mixed replay selection copy completes" hasCopy pendingCopy
+        check "mixed selection attributes provider history and live messages separately"
+          (clipboard mixed==T.intercalate "\n\n"
+            [historyUser<>": Historical question with [private]",historyAgent<>": "<>literalReply,
+              "User: First live query after Resume","Bot: "<>oldText])
 
         let prior=primarySource live
             resumePath=root </> "config" </> "thc-edit" </> "agent-session.json"
