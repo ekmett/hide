@@ -127,9 +127,20 @@ with tempfile.TemporaryDirectory(prefix="hide-atspi-editor-") as directory:
             key("Escape")
             await_value("Haskell menu did not close before opening Help", lambda: root.get_child_count() == 0)
 
-            assert "hide Help" not in title(), "Help unexpectedly open before F1"
-            key("F1")
-            await_value("F1 did not open Help in the installed editor", lambda: "hide Help" in title(),
+            assert "hide Help" not in title(), "Help unexpectedly open before selecting Contents"
+            key("F10")
+            await_value("Haskell File menu did not open for Help navigation", lambda: next(
+                (node for node in children(root) if node.get_role() == Atspi.Role.MENU
+                 and node.get_name() == "File"), None), lambda: help_diagnostics(root))
+            key("Left")
+            help_menu = await_value("Left from File did not select the Help menu", lambda: next(
+                (node for node in children(root) if node.get_role() == Atspi.Role.MENU
+                 and node.get_name() == "Help"), None), lambda: help_diagnostics(root))
+            selected_help = [row.get_name() for row in children(help_menu)
+                             if row.get_state_set().contains(Atspi.StateType.SELECTED)]
+            assert selected_help == ["Contents"], (selected_help, help_diagnostics(root, help_menu))
+            key("Return")
+            await_value("Help Contents did not open in the installed editor", lambda: "hide Help" in title(),
                         lambda: f"window title={title()[:160]!r}, {help_diagnostics(root)}")
             excerpt = await_value("installed editor Help excerpt missing", lambda: help_excerpt(root),
                                   lambda: f"window title={title()[:160]!r}, {help_diagnostics(root)}")

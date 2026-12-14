@@ -37,6 +37,7 @@ pkgs.testers.runNixOSTest {
     html = machine.succeed("find ${hide.data} -path '*/assets/web/index.html'").strip()
     assert html and "\n" not in html
     data = str(PurePosixPath(html).parents[2])
+    machine.succeed("test -r " + shlex.quote(data + "/docs/README.md"))
     machine.succeed(
         "env hide_datadir=" + shlex.quote(data)
         + " python3 /etc/hide-remote-check.py ${hide}/bin/hide"
