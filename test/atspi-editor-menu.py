@@ -96,9 +96,16 @@ with tempfile.TemporaryDirectory(prefix="hide-atspi-editor-") as directory:
                         capture.exists() and capture.stat().st_size > 54)
             window = subprocess.check_output(["xdotool", "search", "--onlyvisible", "--pid", str(frontend.pid)],
                                              text=True, timeout=5).splitlines()[0]
+            # This display belongs to the fixture. Focus the real SDL window so
+            # xdotool sends XTEST keyboard input instead of targeted XSendEvent
+            # messages, which take a different path through the X11 backend.
+            subprocess.run(["xdotool", "windowfocus", "--sync", window], check=True, timeout=5)
 
             def key(value):
-                subprocess.run(["xdotool", "key", "--window", window, value], check=True, timeout=5)
+                subprocess.run(["xdotool", "key", value], check=True, timeout=5)
+
+            def title():
+                return subprocess.check_output(["xdotool", "getwindowname", window], text=True, timeout=5).strip()
 
             key("F10")
             menu = await_value("actual Haskell File menu missing", lambda: next(
@@ -120,9 +127,12 @@ with tempfile.TemporaryDirectory(prefix="hide-atspi-editor-") as directory:
             key("Escape")
             await_value("Haskell menu did not close before opening Help", lambda: root.get_child_count() == 0)
 
+            assert "hide Help" not in title(), "Help unexpectedly open before F1"
             key("F1")
+            await_value("F1 did not open Help in the installed editor", lambda: "hide Help" in title(),
+                        lambda: f"window title={title()[:160]!r}, {help_diagnostics(root)}")
             excerpt = await_value("installed editor Help excerpt missing", lambda: help_excerpt(root),
-                                  lambda: help_diagnostics(root))
+                                  lambda: f"window title={title()[:160]!r}, {help_diagnostics(root)}")
             assert "Install hide" in excerpt.get_name(), help_diagnostics(root, excerpt)
             assert not excerpt.get_state_set().contains(Atspi.StateType.EDITABLE), help_diagnostics(root, excerpt)
             action = excerpt.get_action_iface()
