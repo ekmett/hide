@@ -512,11 +512,11 @@ captureReply cell kind identity revision turn original=original
             ReplyUnavailable->pure ()
             _->do
               let evidence=case (kind,reply) of
-                    (PrimaryProvider,Right _)->case entryReply entry of
+                    (PrimaryProvider,Right ProviderTurnResult{})->case entryReply entry of
                       ReplyPending actual chunks _ _ | actual==turn->ReplyCompleteChunks chunks
                       _->ReplyUnavailable
-                    (ChildProvider,Right result) | not (turnTruncated result)->
-                      maybe ReplyUnavailable (ReplyComplete turn) (boundedReply entry (turnText result))
+                    (ChildProvider,Right (ProviderTurnResult text False _))->
+                      maybe ReplyUnavailable (ReplyComplete turn) (boundedReply entry text)
                     _->ReplyUnavailable
                   next=advanceEvidence entry {entryReply=evidence}
               next `seq` writeTVar cell s {providers=M.insert identity next (providers s)}

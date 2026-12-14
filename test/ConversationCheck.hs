@@ -681,11 +681,13 @@ completionOrderChecks=withTextPresentation $ \presentation->
   scoped "THC_EDIT_SESSION" Nothing $ do
     delivered<-STM.newTQueueIO
     replies<-STM.newTVarIO []
+    stopped<-newEmptyMVar
     let caps=AH.Capabilities False False False []
         stop=STM.atomically $ STM.readTVar replies >>= mapM_ (\cell->void (STM.tryPutTMVar cell (Left "Provider stopped.")))
         acquire _ _ _ _ _ host _ emit=pure $ Right AH.AgentDriver
           { AH.driverDirectory=root,AH.driverSessionKey="completion-order",AH.driverCapabilities=caps
-          , AH.driverConfigure=const (pure (Right caps)),AH.driverCancel=stop,AH.driverStop=stop
+          , AH.driverConfigure=const (pure (Right caps)),AH.driverCancel=stop
+          , AH.driverStop=stop >> void (tryPutMVar stopped ())
           , AH.driverSteer= \_ _ _ _->pure (Left "No steering in this provider.")
           , AH.driverDeliver= \turn query _ submission->do
               admitted<-STM.atomically (Provider.claimProviderSubmission submission)
@@ -696,7 +698,7 @@ completionOrderChecks=withTextPresentation $ \presentation->
               let publish ident text=case ProviderAgent.providerContent host of
                     Just content->content (Just ident) (ProviderAgent.ProviderMessage "Agent" text)
                     Nothing->error "Primary content callback is missing"
-                  finish=STM.atomically (void (STM.tryPutTMVar cell (Right (Provider.ProviderTurnResult "" False (Just (AH.messageText query))))))
+                  finish=STM.atomically (void (STM.tryPutTMVar cell (Right (Provider.ProviderTurnResult "" False (Just "end_turn")))))
                   pollReply=do
                     (result,newlySucceeded)<-STM.atomically $ do
                       result<-STM.tryReadTMVar cell
@@ -709,7 +711,9 @@ completionOrderChecks=withTextPresentation $ \presentation->
                     when (newlySucceeded && AH.messageText query=="disconnect") (emit AH.ProviderClosed)
                     pure result
                   retire=STM.atomically (void (STM.tryPutTMVar cell (Left "Turn retired.")))
-                  receipt=Provider.ProviderTurn turn (Provider.ProviderReply pollReply (STM.atomically (STM.readTMVar cell)) retire) retire
+                  cancelTurn=unless ("ignored cancel" `T.isSuffixOf` AH.messageText query) $
+                    STM.atomically (void (STM.tryPutTMVar cell (Right (Provider.ProviderTurnCancelled "cancelled"))))
+                  receipt=Provider.ProviderTurn turn (Provider.ProviderReply pollReply (STM.atomically (STM.readTMVar cell)) retire) cancelTurn
               when (AH.messageText query=="early") (publish turn "Final early text" >> finish)
               STM.atomically (STM.writeTQueue delivered (turn,publish,finish,firstPoll))
               pure (Right receipt) }
@@ -749,7 +753,45 @@ completionOrderChecks=withTextPresentation $ \presentation->
         (\d->((&& "Final late text" `T.isInfixOf` conversationText d) <$> completed runtime latePoll d)) pending
       check "the stream from the previous turn stays out of the completed transcript"
         (not ("Stale old text" `T.isInfixOf` conversationText settledLate))
-      disconnecting<-send runtime "disconnect" settledLate
+      let agents=conversationAgents runtime
+          hub=AR.agentHub agents
+          primary=AR.primaryAgent agents
+          right=either (error . T.unpack) pure
+          waitTicket ticket delay=AH.waitAgent hub AH.Human primary ticket delay >>= right
+          startTicket text d=do
+            ticket<-AH.sendAgent hub AH.Human primary text >>= right
+            startedTicket<-await runtime "Hub send admission" (const (not <$> STM.atomically (STM.isEmptyTQueue delivered))) d
+            (_,_,finishTicket,observation)<-STM.atomically (STM.readTQueue delivered)
+            polledTicket<-await runtime "Hub turn owned by Primary"
+              (const ((==Just False) . fst <$> STM.readTVarIO observation)) startedTicket
+            pure (ticket,finishTicket,polledTicket)
+      afterCancellations<-foldM (\d (viaHub,lateCancel)->do
+        (ticket,finishTicket,active)<-startTicket "test cancellation" d
+        when lateCancel finishTicket
+        cancellation<-if viaHub
+          then do
+            AH.cancelAgent hub AH.Human primary >>= right
+            unresolved<-waitTicket ticket 0
+            check "requesting cancellation does not preempt the provider's terminal result"
+              (field "status" unresolved==Just ("running"::T.Text))
+            pure active
+          else snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) active [AgentAction "cancel" []]
+        settledCancel<-await runtime "Primary cancellation settled" (idle runtime) cancellation
+        outcome<-waitTicket ticket 1000
+        check "a late cancellation preserves success and an acknowledged cancel reports cancellation"
+          (field "status" outcome==Just (if lateCancel then "completed" else "cancelled"::T.Text) &&
+           status settledCancel==(if lateCancel then "Agent: end_turn" else "Agent: cancelled"))
+        pure settledCancel) settledLate [(False,False),(False,True),(True,False),(True,True)]
+      (ignoredTicket,_,ignoring)<-startTicket "ignored cancel" afterCancellations
+      AH.cancelAgent hub AH.Human primary >>= right
+      timedOut<-await runtime "unacknowledged cancellation retires the provider"
+        (pure . (=="Agent did not acknowledge cancellation.") . status) ignoring
+      timedOutTicket<-waitTicket ignoredTicket 1000
+      check "an ignored cancellation settles its Hub ticket with a failure"
+        (field "status" timedOutTicket==Just ("failed"::T.Text) &&
+         field "error" timedOutTicket==Just ("Agent did not acknowledge cancellation."::T.Text))
+      _<-timeout 3000000 (takeMVar stopped) >>= maybe (error "Timed out provider was not stopped") pure
+      disconnecting<-send runtime "disconnect" timedOut
       disconnectAdmitted<-await runtime "disconnect send admission"
         (const (not <$> STM.atomically (STM.isEmptyTQueue delivered))) disconnecting
       (_,_,finishDisconnect,disconnectPoll)<-STM.atomically (STM.readTQueue delivered)

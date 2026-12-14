@@ -192,7 +192,10 @@ checks=bracket temporary removePathForcibly $ \root -> do
       permissionRetired<-timeout 2000000 (readMVar retiredPermission)
       check "a permission receipt returned after cancellation is retired" (permissionRetired==Just ())
       ended<-timeout 4000000 (wait pending)
-      check "cancel interrupts human approval wait without self-approval" (case ended of Just (Left _)->True; _->False)
+      check "cancel interrupts human approval wait without self-approval" (case ended of
+        Just (Left _)->True
+        Just (Right (ProviderTurnCancelled _))->True
+        _->False)
       let originalReply=do
             permissionEntries<-drop priorPermissionReplies . filter ((==Just ("permission"::T.Text)).field "id") <$> logs
             case permissionEntries of
@@ -249,6 +252,13 @@ checks=bracket temporary removePathForcibly $ \root -> do
     _<-steer running (providerTurnId active) (HubMessage 5 Human "accepted" True) >>= right "next-turn steering after retired submission"
     finished<-timeout 2000000 (awaitProviderReply (providerTurnReply active)) >>= maybe (error "active turn lost after old cancellation") (right "active turn completion")
     check "old-turn cancellation and uncommitted steering leave the active prompt intact" (turnStopReason finished==Just "end_turn")
+    acknowledged<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
+      turn<-newProviderTurnId
+      driverDeliver running turn (prompt "stall") [] submission >>= right "cancelled primary prompt admission"
+    cancelProviderTurn acknowledged
+    cancelResult<-timeout 2000000 (awaitProviderReply (providerTurnReply acknowledged))
+    check "primary cancellation is distinct from successful completion"
+      (cancelResult==Just (Right (ProviderTurnCancelled "cancelled")))
     entered<-newEmptyMVar
     released<-newEmptyMVar
     writeIORef finalContentGate (Just (entered,released))

@@ -365,18 +365,20 @@ worker hub@(AgentHub _ _ ref) ident = do
             | providerTurnId receipt==turn->awaitProviderReply (providerTurnReply receipt)
             | otherwise->pure (Left "Provider returned a receipt for the wrong turn.")) `finally` retireProviderSubmission submission
       atomically $ modifyTVar' ref $ \state -> state
-        {hubEntries = M.adjust (finish message (fmap turnResultValue result)) ident (hubEntries state)}
+        {hubEntries = M.adjust (finish message (result >>= turnResultValue)) ident (hubEntries state)}
       worker hub ident
   where
     finish message result entry
       | not (active entry) || (messageTicket <$> entryCurrent entry)/=Just (messageTicket message)=entry
-      | otherwise=let completed=if entryPhase entry==Cancelling then Left "Agent prompt cancelled." else fmap boundedValue result
+      | otherwise=let completed=if entryPhase entry==Cancelling && not (entryExternal entry)
+                                      then Left "Agent prompt cancelled." else fmap boundedValue result
                       results=M.insert (messageTicket message) (either (Left . boundedError) Right completed) (entryResults entry)
                   in appendEvent "message_finished" (Agent ident) (ticketValue (messageTicket message) completed)
                     entry {entryPhase=if entryCancelPending entry then Cancelling else restingPhase entry,entryCurrent=Nothing,entrySteerTurn=Nothing,entryResults=trimResults results}
 
-turnResultValue :: ProviderTurnResult -> Value
-turnResultValue result=object ["text" .= turnText result,"truncated" .= turnTruncated result,"stopReason" .= turnStopReason result]
+turnResultValue :: ProviderTurnResult -> Either Text Value
+turnResultValue (ProviderTurnCancelled _)=Left "Agent prompt cancelled."
+turnResultValue (ProviderTurnResult text truncated reason)=Right (object ["text" .= text,"truncated" .= truncated,"stopReason" .= reason])
 
 -- These operations are host-only: agent tools cannot change their controlling
 -- user's settings or manufacture a human steering message.
@@ -585,7 +587,7 @@ cancelAgent (AgentHub _ _ ref) actor ident = mask $ \restore -> do
         | entryPhase entry == Cancelling -> pure (Right Nothing)
         | otherwise -> do
             retired<-retireControls entry
-            let next = cancelPending "Agent prompt cancelled." retired
+            let next = cancelPending (not (entryExternal entry)) "Agent prompt cancelled." retired
                   {entryPhase = Cancelling, entryCancelPending = True}
             writeTVar ref $! state
               {hubEntries = M.insert ident (appendEvent "cancelled" actor Null next) (hubEntries state)}
@@ -619,7 +621,7 @@ endAgent (AgentHub _ _ ref) actor ident=do
       Right ()->do
         let ending entry=entryId entry==ident || controls (Agent ident) (entryId entry) state
             drivers=[driver | entry<-M.elems (hubEntries state),ending entry,Just driver<-[entryDriver entry]]
-            stop entry | ending entry=appendEvent "ended" actor Null (cancelPending "Agent session ended." entry) {entryPhase=Ended,entryCurrent=Nothing,entrySteerTurn=Nothing,entryDriver=Nothing,entryControl=Nothing,entryUsage=Nothing}
+            stop entry | ending entry=appendEvent "ended" actor Null (cancelPending True "Agent session ended." entry) {entryPhase=Ended,entryCurrent=Nothing,entrySteerTurn=Nothing,entryDriver=Nothing,entryControl=Nothing,entryUsage=Nothing}
                        | otherwise=entry
         forM_ (filter ending (M.elems (hubEntries state))) retireControlSubmission
         writeTVar ref $! state {hubEntries=M.map stop (hubEntries state)}
@@ -632,9 +634,10 @@ closeAgentHub hub@(AgentHub _ _ ref)=do
   state<-readTVarIO ref
   forM_ [entryId entry | entry<-M.elems (hubEntries state),entryParent entry==Nothing] (\ident->void (endAgent hub Human ident))
 
-cancelPending :: Text -> Entry -> Entry
-cancelPending reason entry=entry {entryQueue=Q.empty,entryResults=trimResults (foldr (\message->M.insert (messageTicket message) (Left reason))
-  (entryResults entry) (toList (entryQueue entry)++maybe [] pure (entryCurrent entry)))}
+cancelPending :: Bool -> Text -> Entry -> Entry
+cancelPending includeCurrent reason entry=entry {entryQueue=Q.empty,entryResults=trimResults (foldr
+  (\message->M.insert (messageTicket message) (Left reason)) (entryResults entry) discarded)}
+  where discarded=toList (entryQueue entry)++if includeCurrent then maybe [] pure (entryCurrent entry) else []
 
 trimResults :: M.Map Int (Either Text Value) -> M.Map Int (Either Text Value)
 trimResults entries=trim (sum (map size (M.elems entries))) entries
@@ -725,7 +728,7 @@ recordDriverEvent (AgentHub _ _ ref) ident epoch event=atomically $ do
       ProviderUsage used size | used>=0 && size>0 && max used size<=1000000000000000 -> entry {entryUsage=Just (used,size)}
                              | otherwise -> entry
       ProviderClosed -> appendEvent "provider_closed" (Agent ident) Null
-        (cancelPending "Agent provider disconnected." entry)
+        (cancelPending True "Agent provider disconnected." entry)
           {entryPhase=Failed,entryCurrent=Nothing,entrySteerTurn=Nothing,entryCancelPending=False,entryControl=Nothing,entryUsage=Nothing}
 
 recordAgentEvent :: AgentHub -> AgentId -> Text -> Value -> IO ()

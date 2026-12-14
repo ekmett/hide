@@ -222,7 +222,7 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
   assert "Hub retains reservation during admitted cancellation" (field "status" cancelling==Just ("cancelling"::T.Text))
   cancelled<-drainAgentRequests runtime
   assert "primary cancel reaches existing UI mailbox" (any isCancel cancelled)
-  assert "real provider outcome settles cancelled receipt" =<< complete client False (Left "Cancelled")
+  assert "real provider outcome settles cancelled receipt" =<< complete client False (Right (ProviderTurnCancelled "cancelled"))
   idle
   result<-waitAgent hub Human primary ticket 0 >>= right
   assert "primary cancellation completes" (field "status" result==Just ("cancelled"::T.Text))
@@ -233,7 +233,8 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
   assert "drain then cancel forbids late admission" (maybe True (const False) stale)
   notActive<-primaryDeliveryActive runtime
   assert "unadmitted cancellation retains no prompt owner" (not notActive)
-  _<-waitAgent hub Human primary unadmitted 0 >>= right
+  unadmittedResult<-waitAgent hub Human primary unadmitted 0 >>= right
+  assert "an unadmitted prompt settles as cancelled" (field "status" unadmittedResult==Just ("cancelled"::T.Text))
   _<-drainAgentRequests runtime
   (first,owned)<-request "redacted result"
   _<-admitPrimaryDelivery runtime owned client key >>= maybe (error "Expected result admission") pure

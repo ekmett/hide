@@ -900,7 +900,9 @@ A driver returns success only after the provider confirms injection into that
 turn. Cancellation, rejection and uncertain ownership retain the draft. Primary Cancel
 retires queued input, questions and host requests synchronously before requesting
 provider cancellation. Cancelling turns refuse steering until their real terminal
-reply or provider retirement.
+reply or provider retirement. A primary ticket stays pending until the provider
+confirms cancellation or returns a terminal result. A missed cancellation
+deadline retires the connection and fails the ticket.
 
 Both providers publish bounded public `DriverEvent`s to the same Hub history.
 Replacing a binding retires its event sink even if the session key repeats;

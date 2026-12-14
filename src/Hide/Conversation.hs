@@ -57,6 +57,8 @@ import Data.Maybe (fromMaybe, mapMaybe, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
 import System.Directory (XdgDirectory(..), getXdgDirectory, canonicalizePath, getCurrentDirectory)
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories)
 import qualified Hide.Terminal as Terminal
@@ -94,7 +96,9 @@ import Hide.Syntax (Style(..),styledText)
 import Hide.WardenRuntime (WardenRuntime,WardenBinding,WardenReceipt,wardenProvider,captureWardenBinding,wardenEnforces,runWarden,checkWarden,WardenOutcome(..),recordWardenOutcome,wardenAgent,WardenAdvice,checkWardenAdvice)
 
 -- One configured stdio provider; its protocol supplies models and tools.
-data Phase = Prompting | CancellingPrompt deriving Eq
+data Phase = Prompting | CancellingPrompt !Word64 deriving Eq
+
+data TurnCompletion = TurnSettled !(Either Text ProviderTurnResult) | TurnCancellationExpired
 -- A human submission can consume only its captured immutable draft. Stable
 -- names in ContentVersion retain no Buffer/Undo; selection/focus are independent.
 type DraftReceipt = Editor.DraftSubmission
@@ -444,7 +448,18 @@ perform runtime@(ConversationState _ ref _ _) action values d=do
 performPrimary :: ConversationState -> Text -> [Text] -> Desktop -> IO Desktop
 performPrimary runtime@(ConversationState _ ref consoles _) action values original = do
   selected<-if action=="show" then ensureConversationEditor runtime "" "Primary" original else pure original
-  d<-if action `elem` ["cancel","configure"] then cancelQuestion runtime "Question cancelled." selected else pure selected
+  unblocked<-if action `elem` ["cancel","configure"] then cancelQuestion runtime "Question cancelled." selected else pure selected
+  -- A provider can finish before the tick first adopts its send receipt.
+  -- Adopt a ready admission before cancelling so its terminal result can win.
+  d<-if action=="cancel"
+    then do
+      current<-readIORef ref
+      case promptPreparation current of
+        Just (SendingPrompt ident _ _ _ _ worker)->poll worker >>= \ready->case ready of
+          Just (Right (Right turn)) | providerTurnId turn==ident->pollPromptPreparation runtime unblocked
+          _->pure unblocked
+        _->pure unblocked
+    else pure unblocked
   previous<-readIORef ref
   now<-getCurrentTime
   zone<-getCurrentTimeZone
@@ -539,10 +554,12 @@ performPrimary runtime@(ConversationState _ ref consoles _) action values origin
         _->pure ()
       mapM_ (AR.retireProviderCalls (conversationAgents runtime)) (connectionIdentity s)
       case activeTurn s of
-        Just turn->cancelProviderTurn turn
+        Just turn | Prompting `elem` M.elems (pending s)->cancelProviderTurn turn
+        Just _->pure ()
         Nothing->mapM_ AH.driverCancel (connection s)
       retired<-retireRequests ref
-      writeIORef ref retired {pending=M.map (\phase->if phase==Prompting then CancellingPrompt else phase) (pending retired),queuedPrompt=Nothing,approvals=retained,presented=if keepDialog then presented s else Nothing,deferredApproval=False}
+      deadline<-(+2000000000) <$> getMonotonicTimeNSec
+      writeIORef ref retired {pending=M.map (\phase->if phase==Prompting then CancellingPrompt deadline else phase) (pending retired),queuedPrompt=Nothing,approvals=retained,presented=if keepDialog then presented s else Nothing,deferredApproval=False}
       -- Context preparation has no provider prompt whose response could release
       -- an admitted Hub receipt. Keep the barrier only after actual prompt IO.
       unless (any isPrompt (M.elems (pending retired))) $
@@ -799,7 +816,7 @@ submitPrimaryPrompt runtime@(ConversationState _ ref _ _) s control prompt (sele
 
 isPrompt :: Phase -> Bool
 isPrompt Prompting=True
-isPrompt CancellingPrompt=True
+isPrompt CancellingPrompt{}=True
 
 steeringPending :: State -> Bool
 steeringPending s=maybe False preparingSteer (promptPreparation s)
@@ -1022,19 +1039,40 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
 -- Sample before draining the mailbox. A ready receipt implies the provider has
 -- published all preceding content. The drain can retire this acquisition, so
 -- only adopt a completion that still owns the current turn afterwards.
-pollProviderTurn :: State -> IO (Maybe (ProviderTurnId,Either Text ProviderTurnResult))
+pollProviderTurn :: State -> IO (Maybe (ProviderTurnId,TurnCompletion))
 pollProviderTurn s=case activeTurn s of
   Nothing->pure Nothing
-  Just turn->fmap (fmap (\result->(providerTurnId turn,result))) (pollProviderReply (providerTurnReply turn))
+  Just turn->pollProviderReply (providerTurnReply turn) >>= \ready->case ready of
+    Just result->pure (Just (providerTurnId turn,TurnSettled result))
+    Nothing->case [deadline | CancellingPrompt deadline<-M.elems (pending s)] of
+      deadline:_->do
+        now<-getMonotonicTimeNSec
+        if now<deadline then pure Nothing else do
+          terminal<-pollProviderReply (providerTurnReply turn)
+          pure (Just (providerTurnId turn,maybe TurnCancellationExpired TurnSettled terminal))
+      []->pure Nothing
 
-adoptProviderTurn :: ConversationState -> Maybe (ProviderTurnId,Either Text ProviderTurnResult) -> Desktop -> IO Desktop
+adoptProviderTurn :: ConversationState -> Maybe (ProviderTurnId,TurnCompletion) -> Desktop -> IO Desktop
 adoptProviderTurn runtime@(ConversationState _ ref _ _) ready d=case ready of
-  Just (ident,result)->do
+  Just (ident,completion)->do
     latest<-readIORef ref
-    if currentTurn latest/=Just ident then pure d else do
-      modifyIORef' ref (\state->state {pending=M.empty,activeTurn=Nothing,currentTurn=Nothing})
-      completeConversationDelivery runtime result
-      pure d {status=either id (\value->"Agent: "<>fromMaybe "finished" (turnStopReason value)) result}
+    if currentTurn latest/=Just ident then pure d else case completion of
+      TurnSettled result->do
+        modifyIORef' ref (\state->state {pending=M.empty,activeTurn=Nothing,currentTurn=Nothing})
+        completeConversationDelivery runtime result
+        pure d {status=case result of
+          Left err->err
+          Right (ProviderTurnCancelled reason)->"Agent: "<>reason
+          Right (ProviderTurnResult _ _ reason)->"Agent: "<>fromMaybe "finished" reason}
+      TurnCancellationExpired->case connectionIdentity latest of
+        Just owner->do
+          let reason="Agent did not acknowledge cancellation."
+          -- Keep the prompt reservation until retirement so a queued delivery
+          -- cannot acquire this connection between settlement and disconnect.
+          completeConversationDelivery runtime (Left reason)
+          disconnected<-receiveProviderEvent runtime d owner AH.ProviderClosed
+          pure disconnected {status=reason}
+        Nothing->pure d
   Nothing->pure d
 
 -- Supply guidance once per connection and again when its saved value changes.

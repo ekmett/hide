@@ -71,7 +71,10 @@ data ProviderTurnResult = ProviderTurnResult
   { turnText :: !Text
   , turnTruncated :: !Bool
   , turnStopReason :: !(Maybe Text)
-  } deriving (Eq,Show)
+  }
+  | ProviderTurnCancelled !Text
+    -- ^ Acknowledged cancellation with its redacted provider stop reason.
+  deriving (Eq,Show)
 
 -- | Successful send admission and the later terminal outcome are separate.
 -- Cancel belongs to this exact turn; it never cancels whichever turn is newer.

@@ -536,7 +536,7 @@ primaryDriver state access identity connection directory key caps = AgentDriver
       -- Draining alone is not admission. Only a claimed provider prompt retains
       -- the Hub reservation until its owner dispatches the terminal response.
       forM_ (filter belongs (deliveries s)) $ \delivery->unless
-        (admittedPrimary s==Just delivery) (void (settleDelivery (Left "Cancelled.") delivery))
+        (admittedPrimary s==Just delivery) (void (settleDelivery (Left "Agent prompt cancelled.") delivery))
       -- Replacement retires old queued cancels under this same state lock and
       -- invalidates the binding before replacing the Hub driver. A callback
       -- captured by Hub before replacement cannot cancel the new UI client.

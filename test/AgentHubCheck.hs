@@ -302,11 +302,11 @@ checks=do
     releaseDelivery<-newEmptyMVar
     delivered<-newTVarIO (0::Int)
     let externalDriver=(driver (AgentId "external-race"))
-          {driverDeliver= \turn _ _ _->completedTurn turn $ do
+          {driverDeliver= \turn message _ _->completedTurn turn $ do
              atomically (modifyTVar' delivered (+1))
              void (tryPutMVar deliveryStarted ())
              readMVar releaseDelivery
-             pure (Right emptyTurnResult)
+             pure (Right (if cancelCurrent && messageTicket message==1 then ProviderTurnCancelled "cancelled" else emptyTurnResult))
           ,driverCancel=void (tryPutMVar releaseDelivery ())}
     bracket (newAgentHub (HubLimits 1 0) launch) closeAgentHub $ \hub->do
       ident<-registerAgent hub "Human prompt race" directory externalDriver >>= right

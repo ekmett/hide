@@ -424,8 +424,12 @@ pump runtime=do
         Right response->do
           keys<-privateKeys runtime
           let redact original=foldr (\key->T.replace key "[private]") original keys
-          reason<-evaluate (force (fmap redact (field "stopReason" response)))
-          Right <$> evaluate (ProviderTurnResult (T.concat (reverse chunks)) truncated reason)
+              reason=field "stopReason" response
+          case reason of
+            Just "cancelled"->Right <$> evaluate (ProviderTurnCancelled (redact "cancelled"))
+            _->do
+              publicReason<-evaluate (force (fmap redact reason))
+              Right <$> evaluate (ProviderTurnResult (T.concat (reverse chunks)) truncated publicReason)
     completeRPC method result=do
       let openingSession=method `elem` ["session/new","session/fork","session/load","session/resume"]
       -- Install session state before waking setup, so adjacent updates bind to it.

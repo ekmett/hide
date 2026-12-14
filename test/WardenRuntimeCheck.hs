@@ -345,10 +345,10 @@ adviceChecks=forM_ [False,True] $ \takeover->withSystemOne $ \system->do
       pending<-pollProviderReply (providerTurnReply partialActive)
       partial<-prepareWardenAdvice binding
       check "streamed text without a terminal receipt is unavailable" (pending==Nothing && isLeft partial)
-      putMVar incompleteReply (Left "Reply interrupted.")
+      putMVar incompleteReply (Right (ProviderTurnCancelled "cancelled"))
       void (pollProviderReply (providerTurnReply partialActive))
       interrupted<-prepareWardenAdvice binding
-      check "failed terminal receipt cannot attest to a complete claim" (isLeft interrupted)
+      check "cancelled terminal receipt cannot attest to a complete claim" (isLeft interrupted)
      else do
       (turn,active)<-deliver "Explain the parser."
       absent<-prepareWardenAdvice binding
