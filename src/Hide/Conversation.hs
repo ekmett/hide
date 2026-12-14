@@ -127,7 +127,12 @@ data SessionAttempt = SessionAttempt
   , attemptPreviousTranscript :: !Transcript.PrimaryTranscript
   , attemptPreviousTimestamp :: !(Maybe UTCTime)
   , attemptProviderClosed :: !(IORef Bool)
+  , attemptMetadata :: !(IORef StartupMetadata)
   }
+
+-- The editor drains these updates before it can adopt the worker's snapshot.
+-- Keep only the latest value of each for this explicit session attempt.
+data StartupMetadata = StartupMetadata !(Maybe AH.Capabilities) !(Maybe (Integer,Integer))
 
 data AcquiredPrimary = AcquiredPrimary !FilePath !AH.AgentDriver !(Maybe ProviderReplay)
 
@@ -827,8 +832,9 @@ changeConversationSession runtime@(ConversationState _ ref _ agents)
         previousLaunch<-evaluate (provider retired)
         previousTimestamp<-traverse evaluate (lastMessageAt retired)
         closed<-newIORef False
+        metadata<-newIORef (StartupMetadata Nothing Nothing)
         attempt<-evaluate (SessionAttempt resume previousLaunch (providerName retired) (providerSavedName retired)
-          (transcript retired) previousTimestamp closed)
+          (transcript retired) previousTimestamp closed metadata)
         let previous=retired {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,
               queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),
               retainedPrimaryBody=Just retainedBody,transcript=Transcript.emptyPrimaryTranscript,lastMessageAt=Nothing,
@@ -1001,7 +1007,8 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
             agentSettings=[],agentSteering=False,agentContextUsage=Nothing})
         Right (AcquiredPrimary root driver replay)->do
           closed<-maybe (pure False) (readIORef . attemptProviderClosed) attempt
-          let sid=AH.driverSessionKey driver; caps=AH.driverCapabilities driver
+          StartupMetadata updatedCaps usage<-maybe (pure (StartupMetadata Nothing Nothing)) (readIORef . attemptMetadata) attempt
+          let sid=AH.driverSessionKey driver; caps=fromMaybe (AH.driverCapabilities driver) updatedCaps
               adopted=adoptReplay replay (maybe s (const (clearPrimaryExpansions s)) attempt)
               disconnected=case attempt >>= attemptResume of
                 Just _->"Agent disconnected while resuming the session."
@@ -1014,7 +1021,9 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
                 lastSession=Just record}
               saveResumeRecord (resumeWriter s) record
             syncConversationAgent runtime
+            forM_ usage $ \(used,size)->publishPrimaryEvent runtime (AH.ProviderUsage used size)
             sendQueued runtime d {agentSettings=publicAgentSettings caps,agentSteering=False,
+              agentContextUsage=maybe (agentContextUsage d) (const usage) attempt,
               status="Conversation ready."}
     Just (ContextPrompt steering text control worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
@@ -1423,7 +1432,12 @@ receiveProviderEvent runtime@(ConversationState _ ref _ agents) d owner event=do
          queuedQueries=childQueries (queuedQueries retired),
          ownedTerminals=S.empty,terminalWaiters=M.empty})
       pure updated {status="Agent disconnected.",agentSteering=False}
-    _ | Just (StartingClient (Just _) _)<-promptPreparation s->pure d
+    _ | Just (StartingClient (Just attempt) _)<-promptPreparation s->do
+      case event of
+        AH.ProviderCapabilities caps->modifyIORef' (attemptMetadata attempt) $ \(StartupMetadata _ usage)->StartupMetadata (Just caps) usage
+        AH.ProviderUsage used size->modifyIORef' (attemptMetadata attempt) $ \(StartupMetadata caps _)->StartupMetadata caps (Just (used,size))
+        _->pure ()
+      pure d
     AH.ProviderCapabilities caps->do
       modifyIORef' ref (\state->state {agentCapabilities=caps})
       publishPrimaryEvent runtime event

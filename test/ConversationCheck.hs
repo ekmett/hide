@@ -853,6 +853,12 @@ resumePreservationChecks=withTextPresentation $ \presentation->
     entered<-newEmptyMVar
     freshStarts<-newIORef (0::Int)
     let caps=AH.Capabilities False True False []
+        model current=AH.ConfigChoice "model-id" "model" current [(current,current)]
+        metadata emit name used=do
+          emit (ProviderAgent.ProviderCapabilities caps {AH.configChoices=[model name]})
+          emit (ProviderAgent.ProviderUsage used 100)
+        hasMetadata name used d=map settingCurrent (agentSettings d)==[name] && agentContextUsage d==Just (used,100)
+        noMetadata d=null (agentSettings d) && agentContextUsage d==Nothing
         gate late=do
           release<-newEmptyMVar
           putMVar entered (late,putMVar release ())
@@ -875,6 +881,8 @@ resumePreservationChecks=withTextPresentation $ \presentation->
               if attempt==0 then pure (Right driver) else do
                 content<-maybe (error "New fixture is missing its content callback") pure (ProviderAgent.providerContent host)
                 when (attempt<4) (content Nothing (toolUpdate "candidate-new"))
+                metadata emit "early-new" 5
+                metadata emit "latest-new" 40
                 gate (pure ())
                 case attempt of
                   1->emit ProviderAgent.ProviderClosed >> pure (Left "Fixture refused New.")
@@ -889,8 +897,11 @@ resumePreservationChecks=withTextPresentation $ \presentation->
                 [ProviderAgent.ReplayedUser ("Historical question with "<>sid),
                  ProviderAgent.ReplayedAssistant (T.replicate (ProviderAgent.providerReplayEntryByteLimit+1) "?"),
                  ProviderAgent.ReplayedAssistant recordedReply] False)
+              metadata emit "early-resume" 5
+              metadata emit ("latest-"<>sid) 30
               gate (do
                 content Nothing (toolUpdate "late-retired-tool")
+                when (sid=="failure") (metadata emit "retired" 99)
                 history (ProviderAgent.ProviderReplay [ProviderAgent.ReplayedAssistant "Stale replay"] False))
               case sid of
                 "failure"->pure (Left "Provider refused this session.")
@@ -928,6 +939,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
               pending<-tickPresented presentation runtime loading
               check "pending resume retains the previous transcript and source"
                 (agentReplying pending && hasOld pending && originalSource/=Nothing && primarySource pending==originalSource)
+              check "starting Resume keeps its candidate metadata private" (noMetadata pending)
               pure (pending,late,release)
             checkpoint=checkpointItems (root </> "pending-resume.checkpoint")
         originalItems<-checkpoint drafted
@@ -941,7 +953,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         kept<-sameDraftRoot drafted failure
         check "failed resume keeps the existing transcript and queued draft"
           (hasOld failure && kept && composerSelection failure==composerSelection drafted && agentQueued failure==0 &&
-            not ("Historical response" `T.isInfixOf` conversationText failure))
+            not ("Historical response" `T.isInfixOf` conversationText failure) && noMetadata failure)
         let dismissed=fst (runCommand DialogCancel failure)
         (cancelling,_,_)<-awaitPending "cancelled" dismissed
         cancelled<-action runtime "cancel" [] cancelling
@@ -964,6 +976,8 @@ resumePreservationChecks=withTextPresentation $ \presentation->
           (\d->not (agentReplying d) && primarySource d/=originalSource && not (hasOld d)) loading
         keptSuccess<-sameDraftRoot drafted resumed
         check "successful resume replaces the transcript and retains the unsent draft" (not (hasOld resumed) && keptSuccess)
+        check "Resume adopts the latest staged settings and usage from its own acquisition"
+          (hasMetadata "latest-success" 30 resumed)
         resumeRecord<-awaitResumeRecord (root </> "config" </> "thc-edit" </> "agent-session.json") "success"
         check "successful resume persists the adopted session"
           ((resumeRecord >>= field "sessionId")==Just ("success"::T.Text))
@@ -1052,6 +1066,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
               starting<-sessionMenuAction runtime AgentNew Nothing d
               (_,release)<-timeout 3000000 (takeMVar entered) >>= maybe (error "New candidate did not enter gated startup") pure
               pendingNew<-tickPresented presentation runtime starting
+              check "starting New keeps its candidate metadata private" (noMetadata pendingNew)
               pure (pendingNew,release)
         (newStarting,releaseNewFailure)<-newPending live
         expectRetained "pending New keeps previous history, checkpoint and draft" newStarting
@@ -1059,7 +1074,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         newFailed<-await runtime "New acquisition failure after close" failed newStarting
         expectRetained "failed New keeps previous history, checkpoint and draft" newFailed
         check "startup error takes precedence over closing the rejected New provider"
-          (status newFailed=="Fixture refused New.")
+          (status newFailed=="Fixture refused New." && noMetadata newFailed)
 
         (newCancelling,_)<-newPending (fst (runCommand DialogCancel newFailed))
         newCancelled<-action runtime "cancel" [] newCancelling >>= tickPresented presentation runtime
@@ -1071,6 +1086,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         closedNew<-await runtime "New provider closes before adoption" failed closingNew
         expectRetained "closed New candidate never replaces history or checkpoint" closedNew
         check "a closed driver reports New startup failure" ("opening a new session" `T.isInfixOf` status closedNew)
+        check "a closed New candidate does not publish its metadata" (noMetadata closedNew)
 
         (successfulNew,releaseNewSuccess)<-newPending (fst (runCommand DialogCancel closedNew))
         releaseNewSuccess
@@ -1079,6 +1095,8 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         replacedItems<-checkpoint replaced
         check "successful New clears the prior transcript and keeps the private draft"
           . (null replacedItems &&) =<< sameDraftRoot drafted replaced
+        check "New adopts the latest staged settings and usage from its own acquisition"
+          (hasMetadata "latest-new" 40 replaced)
         freshRecord<-awaitResumeRecord resumePath "original"
         check "successful New updates the saved provider session"
           ((freshRecord >>= field "sessionId")==Just ("original"::T.Text))
