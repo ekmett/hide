@@ -18,6 +18,7 @@ const context=vm.createContext({
  input:{addEventListener:(name,handler)=>inputHandlers.set(name,handler),value:'',setSelectionRange:()=>{}},
  navigator:{platform:'MacIntel'},HTMLButtonElement:Button,performance:{now:()=>0},
  sessionFrontend:false,composing:false,cursorEpoch:0,frame:{bindingsActive:true,bindings:[]},
+ scale:2,initialScale:2,tiles:new Map(),resize:()=>{},
  fullscreen:new Button(),clipboardAction:new Button(true),resourceAction:new Button(true),
  downloadAction:{focus(){focused=this;}},
  sidebarAccess:{contains:target=>target===context.sidebarAccess},dialogAccess:{contains:target=>target===context.dialogAccess||target===context.dialogChild},menuAccess:{contains:target=>target===context.menuAccess},sourceAccess:{contains:target=>target===context.sourceAccess},imageAccess:{contains:target=>target===context.imageAccess},dialogChild:{},clipboard:'selected',nativeCopies:[],send:packet=>packets.push(packet),command:name=>commands.push(name),
@@ -43,6 +44,28 @@ for(const target of [context.fullscreen,context.clipboardAction,context.resource
 context.sessionFrontend=false;
 const editorKey=(name,flags={})=>key(name,{target:context.input,...flags});
 assert.equal(editorKey('Tab').prevented,true);assert.equal(packets.at(-1).key,'Tab');
+function beforeInput(inputType,flags={}){
+ const event={inputType,preventDefault(){this.prevented=true;},...flags};
+ inputHandlers.get('beforeinput')(event);
+ return event;
+}
+for(const [keyName,inputType] of [['Backspace','deleteContentBackward'],['Delete','deleteContentForward']]){
+ const hardware=editorKey(keyName);
+ assert.equal(hardware.prevented,true); // Suppresses the browser's follow-up beforeinput.
+ assert.deepEqual(packets.filter(packet=>packet.type==='key').map(packet=>packet.key),[keyName]);
+ assert.equal(editorKey('Unidentified').prevented,undefined); // A software keyboard can then send beforeinput.
+ assert.equal(beforeInput(inputType).prevented,true);
+ assert.deepEqual(packets.filter(packet=>packet.type==='key').map(packet=>packet.key),[keyName]);
+ assert.deepEqual(Array.from(packets.at(-1).mods),[]);
+}
+packets.length=0;
+assert.equal(beforeInput('deleteContentBackward',{isComposing:true}).prevented,undefined);
+inputHandlers.get('compositionstart')();
+assert.equal(editorKey('Backspace',{isComposing:true}).prevented,undefined);
+assert.equal(beforeInput('deleteContentBackward').prevented,undefined);
+assert.ok(packets.every(packet=>packet.type==='modifiers'));
+inputHandlers.get('compositionend')({data:'日'});
+assert.deepEqual(packets.filter(packet=>packet.type!=='modifiers').map(packet=>[packet.type,packet.text]),[['text-input','日']]);
 assert.equal(editorKey('Escape').prevented,true);assert.equal(packets.at(-1).key,'Escape');
 assert.equal(editorKey('Tab').prevented,true);assert.equal(focused,context.fullscreen);
 assert.ok(packets.every(packet=>packet.type==='modifiers'));
@@ -95,6 +118,19 @@ key('K',{metaKey:true,shiftKey:true});assert.equal(packets.at(-1).type,'key');
 context.frame.bindings=[['Cmd+Alt+F','hide.search.replace']];
 key('ƒ',{metaKey:true,altKey:true,code:'KeyF'});assert.equal(packets.at(-1).key,'f');assert.deepEqual(Array.from(packets.at(-1).mods),['cmd','alt']);
 assert.equal(key('≈',{altKey:true,code:'KeyX'}).prevented,undefined); // Option text stays composition-owned.
+assert.equal(editorKey('𝄞',{altKey:true}).prevented,undefined);
+context.input.value='\u200b𝄞';
+inputHandlers.get('input')({});
+assert.deepEqual(packets.filter(packet=>packet.type!=='modifiers').map(packet=>[packet.type,packet.text]),[['text-input','𝄞']]);
+assert.equal(editorKey('+',{ctrlKey:true,altKey:true,getModifierState:name=>name==='AltGraph'}).prevented,undefined);
+assert.equal(context.scale,2);
+assert.ok(packets.every(packet=>packet.type==='modifiers'));
+context.input.value='\u200b+';
+inputHandlers.get('input')({});
+assert.equal(packets.at(-1).type,'text-input');
+assert.equal(packets.at(-1).text,'+');
+assert.equal(editorKey('+',{ctrlKey:true}).prevented,true);
+assert.ok(context.scale>2);
 context.frame.terminal=true;key('c',{ctrlKey:true});assert.equal(packets.at(-1).type,'key');assert.deepEqual(Array.from(packets.at(-1).mods),['ctrl']);
 assert.equal(key('r',{ctrlKey:true}).prevented,true);assert.equal(packets.at(-1).key,'r');assert.equal(key('R',{ctrlKey:true,shiftKey:true}).prevented,true);assert.equal(packets.at(-1).key,'R');
 context.frame.terminal=false;assert.equal(key('r',{metaKey:true}).prevented,undefined);assert.equal(key('h',{metaKey:true}).prevented,undefined);

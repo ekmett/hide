@@ -771,8 +771,9 @@ window.addEventListener('keydown',e=>{
    return;
  }
  send({type:'modifiers',mods:mods(e)});
- if(composing||e.isComposing||e.key==='Process'||e.key==='Dead')return;
+ if(composing||e.isComposing||e.key==='Process'||e.key==='Dead'||e.target===input&&e.key==='Unidentified')return;
  if(['Control','Shift','Alt','Meta','CapsLock'].includes(e.key))return;
+ if(e.getModifierState('AltGraph'))return;
  const control=e.ctrlKey||e.metaKey;
  if(frame?.terminal&&e.ctrlKey&&!e.metaKey&&!e.altKey){
    e.preventDefault();send({type:'key',key:e.key,mods:mods(e)});return;
@@ -782,9 +783,8 @@ window.addEventListener('keydown',e=>{
  if((e.ctrlKey||e.altKey&&!e.metaKey)&&['+','=','-','0'].includes(e.key)){
    e.preventDefault();scale=e.key==='0'?initialScale:Math.max(1,Math.min(8,scale+(e.key==='-'?-0.125:0.125)));tiles.clear();resize();return;
  }
- if(e.getModifierState('AltGraph'))return;
  // Option is text input; Command+Option chords use the unmodified key label.
- if(e.altKey&&!control&&navigator.platform.includes('Mac')&&e.key.length===1)return;
+ if(e.altKey&&!control&&navigator.platform.includes('Mac')&&Array.from(e.key).length===1)return;
  const key=e.metaKey&&e.altKey&&/^Key[A-Z]$/.test(e.code)?e.code.slice(3).toLowerCase():e.key;
  const names={ArrowUp:'Up',ArrowDown:'Down',ArrowLeft:'Left',ArrowRight:'Right',' ':'Space',Esc:'Escape'};
  const chord=[e.ctrlKey?'Ctrl':null,e.metaKey?'Cmd':null,e.altKey?'Alt':null,e.shiftKey?'Shift':null,names[key]|| (key.length===1?key.toUpperCase():key)].filter(Boolean).join('+');
@@ -814,6 +814,11 @@ window.addEventListener('cut',e=>{if(semanticReadingTarget(e.target)||nativeCont
 input.addEventListener('beforeinput',e=>{
  const name={historyUndo:'hide.edit.undo',historyRedo:'hide.edit.redo'}[e.inputType];
  if(name){e.preventDefault();command(name);}
+ // Hardware deletion already prevents the keydown default. Input methods
+ // without a usable keydown can request a deletion directly.
+ if(composing||e.isComposing)return;
+ const key={deleteContentBackward:'Backspace',deleteContentForward:'Delete'}[e.inputType];
+ if(key){e.preventDefault();send({type:'key',key,mods:[]});}
 });
 // A nonempty selection target lets browser Edit > Select All reach the canvas editor.
 input.addEventListener('select',()=>{
