@@ -22,10 +22,24 @@ runs:
       with:
         ghc-version: '9.14.1'
         cabal-version: '3.16.0.0'
-    - name: Install pkg-config (Linux)
+    - name: Ensure pkg-config and Ninja (Linux)
       if: runner.os == 'Linux'
       shell: bash
-      run: sudo apt-get update && sudo apt-get install --yes pkg-config ninja-build
+      run: |
+        if command -v pkg-config >/dev/null && command -v ninja >/dev/null; then
+          exit 0
+        fi
+        # These packages come from Ubuntu. Avoid refreshing unrelated runner repositories.
+        ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+        if [[ ! -r "$ubuntu_sources" ]]; then
+          ubuntu_sources=/etc/apt/sources.list
+        fi
+        apt_sources=(
+          -o "Dir::Etc::sourcelist=$ubuntu_sources"
+          -o "Dir::Etc::sourceparts=-"
+        )
+        sudo apt-get "${apt_sources[@]}" update
+        sudo apt-get "${apt_sources[@]}" install --yes pkg-config ninja-build
     - name: Install pkg-config (macOS)
       if: runner.os == 'macOS'
       shell: bash
