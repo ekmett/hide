@@ -618,9 +618,10 @@ completionOrderChecks=withTextPresentation $ \presentation->
               cell<-STM.newEmptyTMVarIO
               firstPoll<-STM.newTVarIO (Nothing,False)
               STM.atomically (STM.modifyTVar' replies (cell:))
-              let publish ident text=case ProviderAgent.providerContent host of
-                    Just content->content (Just ident) (ProviderAgent.ProviderMessage "Agent" text)
+              let publish ident update=case ProviderAgent.providerContent host of
+                    Just content->content (Just ident) update
                     Nothing->error "Primary content callback is missing"
+                  message text=publish turn (ProviderAgent.ProviderMessage "Agent" text)
                   finish=STM.atomically (void (STM.tryPutTMVar cell (Right (Provider.ProviderTurnResult "" False (Just "end_turn")))))
                   pollReply=do
                     (result,newlySucceeded)<-STM.atomically $ do
@@ -630,14 +631,14 @@ completionOrderChecks=withTextPresentation $ \presentation->
                           succeeded=case result of Just (Right _)->True; _->False
                       STM.writeTVar firstPoll (first,alreadySucceeded || succeeded)
                       pure (result,succeeded && not alreadySucceeded)
-                    when (newlySucceeded && AH.messageText query=="late") (publish turn "Final late text")
+                    when (newlySucceeded && AH.messageText query=="late") (message "Final late text")
                     when (newlySucceeded && AH.messageText query=="disconnect") (emit AH.ProviderClosed)
                     pure result
                   retire=STM.atomically (void (STM.tryPutTMVar cell (Left "Turn retired.")))
                   cancelTurn=unless ("ignored cancel" `T.isSuffixOf` AH.messageText query) $
                     STM.atomically (void (STM.tryPutTMVar cell (Right (Provider.ProviderTurnCancelled "cancelled"))))
                   receipt=Provider.ProviderTurn turn (Provider.ProviderReply pollReply (STM.atomically (STM.readTMVar cell)) retire) cancelTurn
-              when (AH.messageText query=="early") (publish turn "Final early text" >> finish)
+              when (AH.messageText query=="early") (message "Final early text" >> finish)
               STM.atomically (STM.writeTQueue delivered (turn,publish,finish,firstPoll))
               pure (Right receipt) }
         send runtime text d=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d
@@ -670,12 +671,27 @@ completionOrderChecks=withTextPresentation $ \presentation->
       pending<-await runtime "late exact receipt polled" (const ((/=Nothing) . fst <$> STM.readTVarIO latePoll)) admitted
       check "second turn has a fresh receipt and first polls pending" . (&&early/=late) . (==(Just False,False)) =<< STM.readTVarIO latePoll
       check "pending exact receipt keeps the owner busy" . not =<< idle runtime pending
-      publish early "Stale old text"
+      publish early (ProviderAgent.ProviderMessage "Agent" "Stale old text")
       finish
       settledLate<-await runtime "late completion drains its last content"
         (\d->((&& "Final late text" `T.isInfixOf` conversationText d) <$> completed runtime latePoll d)) pending
       check "the stream from the previous turn stays out of the completed transcript"
         (not ("Stale old text" `T.isInfixOf` conversationText settledLate))
+      let omittedPrompt="Reply with unsupported content"
+          omissionNotice="The agent returned content this editor cannot display."
+      omitted<-send runtime omittedPrompt settledLate
+      omittedAdmission<-await runtime "unsupported content turn admitted"
+        (const (not <$> STM.atomically (STM.isEmptyTQueue delivered))) omitted
+      (omittedTurn,publishOmission,finishOmitted,omittedPoll)<-STM.atomically (STM.readTQueue delivered)
+      publishOmission late ProviderAgent.ProviderOutputOmitted
+      publishOmission omittedTurn ProviderAgent.ProviderOutputOmitted
+      finishOmitted
+      settledOmission<-await runtime "unsupported content notice reaches the conversation viewport"
+        (\d->((&& omissionNotice `T.isInfixOf` conversationText d) <$> completed runtime omittedPoll d)) omittedAdmission
+      let visible=conversationText settledOmission
+          (beforeNotice,_) = T.breakOn omissionNotice visible
+      check "exact-turn notice follows its prompt without changing the successful stop reason"
+        (T.count omissionNotice visible==1 && omittedPrompt `T.isInfixOf` beforeNotice && status settledOmission=="Agent: end_turn")
       let agents=conversationAgents runtime
           hub=AR.agentHub agents
           primary=AR.primaryAgent agents
@@ -704,7 +720,7 @@ completionOrderChecks=withTextPresentation $ \presentation->
         check "a late cancellation preserves success and an acknowledged cancel reports cancellation"
           (field "status" outcome==Just (if lateCancel then "completed" else "cancelled"::T.Text) &&
            status settledCancel==(if lateCancel then "Agent: end_turn" else "Agent: cancelled"))
-        pure settledCancel) settledLate [(False,False),(False,True),(True,False),(True,True)]
+        pure settledCancel) settledOmission [(False,False),(False,True),(True,False),(True,True)]
       (ignoredTicket,_,ignoring)<-startTicket "ignored cancel" afterCancellations
       AH.cancelAgent hub AH.Human primary >>= right
       timedOut<-await runtime "unacknowledged cancellation retires the provider"

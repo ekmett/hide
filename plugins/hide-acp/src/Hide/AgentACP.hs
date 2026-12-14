@@ -186,10 +186,16 @@ rememberReplay runtime params update=forM_ (Replay.decodeReplayChunk update) $ \
     when (field "sessionId" params==Just session) $
       modifyIORef' staged (Replay.appendReplayChunk chunk)
 
-data TurnOutput = TurnOutput !Int ![Text] !Bool !Bool
+data TurnOutput = TurnOutput
+  { retainedChars :: !Int
+  , retainedChunks :: ![Text]
+  , outputTruncated :: !Bool
+  , outputOmitted :: !Bool
+  , outputVisible :: !Bool
+  }
 
 emptyTurnOutput :: TurnOutput
-emptyTurnOutput=TurnOutput 0 [] False False
+emptyTurnOutput=TurnOutput 0 [] False False False
 
 -- Existing pump correlation owns pending host results, including lightweight
 -- exit waiters. No per-result worker or second host ingress is created.
@@ -476,7 +482,7 @@ pump runtime=do
     completePrompt result=do
       tails<-atomicModifyIORef' (streamTails runtime) (\values->(M.empty,values))
       forM_ (M.toList tails) (\(kind,text)->emitChunk runtime kind text False)
-      TurnOutput _ chunks truncated omitted<-atomicModifyIORef' (output runtime) (\retained->(emptyTurnOutput,retained))
+      retained<-atomicModifyIORef' (output runtime) (\current->(emptyTurnOutput,current))
       case result of
         Left rpcFailure->Left <$> evaluate (force (publicRPCFailure "session/prompt" rpcFailure))
         Right response->do
@@ -486,9 +492,9 @@ pump runtime=do
           case reason of
             Just "cancelled"->Right <$> evaluate (ProviderTurnCancelled (redact "cancelled"))
             _->do
-              when (omitted && all (T.all isSpace) chunks) (emitContent runtime ProviderOutputOmitted)
+              when (outputOmitted retained && not (outputVisible retained)) (emitContent runtime ProviderOutputOmitted)
               publicReason<-evaluate (force (fmap redact reason))
-              Right <$> evaluate (ProviderTurnResult (T.concat (reverse chunks)) truncated publicReason)
+              Right <$> evaluate (ProviderTurnResult (T.concat (reverse (retainedChunks retained))) (outputTruncated retained) publicReason)
     completeRPC method result=do
       let openingSession=method `elem` ["session/new","session/fork","session/load","session/resume"]
       -- Install session state before waking setup, so adjacent updates bind to it.
@@ -532,8 +538,7 @@ pump runtime=do
             -- not keep the block or inspect its payload, metadata or URIs.
             withMVar (pending runtime) $ \_->do
               turn<-readIORef (activeTurn runtime)
-              when (isJust turn) $ modifyIORef' (output runtime) $ \(TurnOutput size chunks truncated _)->
-                TurnOutput size chunks truncated True
+              when (isJust turn) $ modifyIORef' (output runtime) $ \retained->retained {outputOmitted=True}
       _->pure ()
 
 -- | Bounded public tool/plan/usage projection shared by primary and child ACP
@@ -570,16 +575,18 @@ publishUpdate runtime kind value = publish runtime (ProviderUpdate kind value)
 
 emitChunk :: Runtime -> Text -> Text -> Bool -> IO ()
 emitChunk runtime kind text truncated=unless (T.null text && not truncated) $ do
-  when (kind=="output") $ modifyIORef' (output runtime) $ \(TurnOutput retained chunks wasTruncated omitted)->
+  when (kind=="output") $ modifyIORef' (output runtime) $ \retained->
     -- Primary has a separate full transcript. A prefix beyond the Hub's
     -- encoded result limit already produces its existing oversized sentinel.
     let limit=if providerKind runtime==PrimaryProvider then 1024*1024 else 131072
         size=T.length text
-        remaining=limit-retained
+        remaining=limit-retainedChars retained
         kept=min remaining size
         copied=T.copy (T.take kept text)
-        captured=if kept==0 then chunks else copied `seq` copied:chunks
-    in TurnOutput (retained+kept) captured (wasTruncated || truncated || size>remaining) omitted
+        captured=if kept==0 then retainedChunks retained else copied `seq` copied:retainedChunks retained
+    in retained {retainedChars=retainedChars retained+kept,retainedChunks=captured,
+      outputTruncated=outputTruncated retained || truncated || size>remaining,
+      outputVisible=outputVisible retained || (providerKind runtime==PrimaryProvider && not (T.all isSpace text))}
   publishUpdate runtime kind (object ["text" .= T.take 8192 text,"truncated" .= (truncated || T.length text>8192)])
   when (providerKind runtime==PrimaryProvider && kind `elem` ["output","user"])
     (emitContent runtime (ProviderMessage (if kind=="output" then "Agent" else "You") text))

@@ -287,6 +287,11 @@ checks=bracket temporary removePathForcibly $ \root -> do
     blockEvents<-drop beforeBlocks <$> readIORef events
     check "unsupported block payloads never enter the public event stream"
       (map fst blockEvents==["output"] && map (field "text" . snd) blockEvents==[Just ("Visible answer"::T.Text)])
+    lateText<-deliver running (prompt "blocks-late-text") >>= right "mixed output beyond retention cap"
+    check "only whitespace was retained from the mixed reply"
+      (turnTruncated lateText && T.length (turnText lateText)==1024*1024 && T.null (T.strip (turnText lateText)))
+    check "streamed visible text beyond the cap still suppresses the omission notice"
+      . (==[Just omittedTurn]) =<< readIORef omittedTurns
     earlier<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
       turn<-newProviderTurnId
       driverDeliver running turn (HubMessage 2 Human (T.replicate 70000 "x") True) [] submission >>= right "large primary prompt admission"
@@ -618,11 +623,13 @@ fixture=unlines
   , "  if 'disconnect' in text: sys.exit(0)"
   , "  elif text.startswith('blocks-'):"
   , "   block={'sessionUpdate':'agent_message_chunk','content':{'type':'image','data':'private base64 payload','uri':'file:///private/image','mimeType':'image/png'}}"
-  , "   if text in ['blocks-only','blocks-mixed','blocks-cancelled','blocks-failed']: update(block)"
+  , "   if text in ['blocks-only','blocks-mixed','blocks-cancelled','blocks-failed','blocks-late-text']: update(block)"
   , "   if text=='blocks-only': update({'sessionUpdate':'agent_message_chunk','content':{'type':'resource_link','uri':'https://example.invalid/private','name':'private resource'}})"
   , "   if text=='blocks-foreign': send({'method':'session/update','params':{'sessionId':'foreign','update':block}})"
   , "   if text=='blocks-thought': update(dict(block,sessionUpdate='agent_thought_chunk'))"
-  , "   if text=='blocks-mixed': update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Visible answer'}})"
+  , "   if text=='blocks-late-text':"
+  , "    for _ in range(128): update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':' '*8192}})"
+  , "   if text in ['blocks-mixed','blocks-late-text']: update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Visible answer'}})"
   , "   if text=='blocks-failed': send({'id':i,'error':{'code':-32603,'message':'private provider diagnostic'}})"
   , "   else: reply(i,{'stopReason':'cancelled' if text=='blocks-cancelled' else 'end_turn'})"
   , "  elif text in ['prompt-auth-required','prompt-method-missing','prompt-other-error']:"
