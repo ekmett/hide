@@ -522,39 +522,47 @@ draftReceiptChecks=withTextPresentation $ \presentation->
     let base=(addDocument (Just (FileState source Nothing)) (newBuffer "main=1\n") (initialDesktop (100,35))) {sideTree=Just (emptySidebar root 20 False)}
     -- Submission identity is captured before the initial provider handshake.
     bracket (lookupEnv "THC_CONNECT_GATE" <* setEnv "THC_CONNECT_GATE" gate) (restoreDraftEnvironment "THC_CONNECT_GATE") $ \_->
-      forM_ [False,True] $ \cancelled->C.withConsoles $ \consoles -> withConversationAt (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \runtime->do
-        configured<-configure runtime base
-        original<-evaluate (newBuffer "stream")
+      forM_ [False,True] $ \cancelled->do
         before<-length <$> readMessages (root </> "messages.jsonl")
         createNamedPipe gate 0o600
         withHeldRead server gate "connected" $ \opened release writer->do
-          submitted<-submit runtime QuerySubmit (draftBuffer original configured)
-          let awaitConnection d=do
-                openedNow<-not <$> isEmptyMVar opened
-                if openedNow then pure d else tickConversation runtime d >>= \next->threadDelay 1000 >> awaitConnection next
-          connecting<-timeout 3000000 (awaitConnection submitted) >>= maybe (error "Initial editor connection did not reach its gate") pure
-          waitForReader opened
-          followup<-evaluate (newBuffer "stream\nconnecting followup")
-          queuedConnecting<-submit runtime QuerySubmit (draftBuffer followup connecting)
-          check "input while initializing joins the original provider queue" (agentQueued queuedConnecting==1)
-          retired<-if cancelled then send runtime "cancel" [] queuedConnecting >>= tickConversation runtime else pure queuedConnecting
-          newer<-fresh original
-          putMVar release (); wait writer
-          when cancelled $ check "Cancel removes captured startup queries before completing the handshake" (agentQueued retired==0)
-          let sentTexts :: [Value] -> [Maybe T.Text]
-              sentTexts messages=
-                [case (field "prompt" params::Maybe [Value]) of Just (first:_)->field "text" first; _->Nothing
-                | entry<-messages,field "method" entry==Just ("session/prompt"::T.Text),Just params<-[field "params" entry::Maybe Value]]
-          -- Observe this request at its provider, not a momentarily idle view.
-          delivered<-if cancelled then pure (draftBuffer newer retired) else
-            await runtime "initial queued prompt receipt"
-              (\_->elem (Just ("stream\nconnecting followup"::T.Text)) . sentTexts . drop before <$> readMessages (root </> "messages.jsonl"))
-              (draftBuffer newer retired)
-          accepted<-primaryDone runtime "connecting replacement" delivered
-          sent<-sentTexts . drop before <$> readMessages (root </> "messages.jsonl")
-          if cancelled then check ("cancellation retires unaccepted startup queries: "++show sent) (null sent)
-          else check ("initial connection accepts queued input in order: "++show (sent,status accepted,agentReplying accepted,agentQueued accepted)) (sent==[Just "stream",Just "stream\nconnecting followup"])
-          check "connecting submission cannot clear a same-text new draft" (contents (composerBuffer accepted)=="stream")
+          C.withConsoles $ \consoles -> withConversationAt (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \runtime->do
+           configured<-configure runtime base
+           original<-evaluate (newBuffer "stream")
+           submitted<-submit runtime QuerySubmit (draftBuffer original configured)
+           let awaitConnection d=do
+                 openedNow<-not <$> isEmptyMVar opened
+                 if openedNow then pure d else tickConversation runtime d >>= \next->threadDelay 1000 >> awaitConnection next
+           connecting<-timeout 3000000 (awaitConnection submitted) >>= maybe (error "Initial editor connection did not reach its gate") pure
+           waitForReader opened
+           followup<-evaluate (newBuffer "stream\nconnecting followup")
+           queuedConnecting<-submit runtime QuerySubmit (draftBuffer followup connecting)
+           check "input while initializing joins the original provider queue" (agentQueued queuedConnecting==1)
+           retired<-if cancelled then send runtime "cancel" [] queuedConnecting >>= tickConversation runtime else pure queuedConnecting
+           newer<-fresh original
+           unless cancelled (putMVar release WriteHeldPayload >> wait writer)
+           when cancelled $ check "Cancel removes captured startup queries before completing the handshake" (agentQueued retired==0)
+           let sentTexts :: [Value] -> [Maybe T.Text]
+               sentTexts messages=
+                 [case (field "prompt" params::Maybe [Value]) of Just (first:_)->field "text" first; _->Nothing
+                 | entry<-messages,field "method" entry==Just ("session/prompt"::T.Text),Just params<-[field "params" entry::Maybe Value]]
+           -- Observe this request at its provider, not a momentarily idle view.
+           delivered<-if cancelled then pure (draftBuffer newer retired) else
+             await runtime "initial queued prompt receipt"
+               (\_->elem (Just ("stream\nconnecting followup"::T.Text)) . sentTexts . drop before <$> readMessages (root </> "messages.jsonl"))
+               (draftBuffer newer retired)
+           accepted<-primaryDone runtime "connecting replacement" delivered
+           sent<-sentTexts . drop before <$> readMessages (root </> "messages.jsonl")
+           unless cancelled $ check ("initial connection accepts queued input in order: "++show (sent,status accepted,agentReplying accepted,agentQueued accepted)) (sent==[Just "stream",Just "stream\nconnecting followup"])
+           check "connecting submission cannot clear a same-text new draft" (contents (composerBuffer accepted)=="stream")
+          when cancelled $ do
+           -- Conversation teardown joins acquisition retirement before the gate
+           -- closes. Do not race a fixture write against the cancelled reader.
+           putMVar release AbandonHeldPayload
+           wait writer
+           methods<-map (field "method" :: Value -> Maybe T.Text) . drop before <$> readMessages (root </> "messages.jsonl")
+           check "cancellation retires the held startup without starting a session or sending a prompt"
+             (methods==[Just "initialize"])
         removeFile gate
     writeFile context "[editor.agent]\ncontext='receipt guidance'\n"
     forM_ [(False,False,False),(False,True,False),(False,True,True),(True,False,False),(True,True,False)] $ \(steer,replaced,requeue)->withObservedInput ConversationInput.primaryInput $ \acknowledged declaration->C.withConsoles $ \consoles -> withConversationAt (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just declaration) (Just ConversationInput.childInput) consoles root $ \runtime->do
@@ -634,7 +642,7 @@ draftReceiptChecks=withTextPresentation $ \presentation->
             pending<-await runtime "cancelled turn refuses direct control" (const (maybe False (const True) <$> poll request)) refused
             outcome<-wait request
             check "fresh direct steering cannot enter a cancelling primary turn" (either (const True) (const False) outcome)
-            putMVar release (); wait writer
+            putMVar release WriteHeldPayload; wait writer
             settled<-primaryDone runtime "cancellation acknowledgement" pending
             check "steering during primary cancellation retains the draft" (contents (composerBuffer settled)=="after cancel")
           after<-readMessages (root </> "messages.jsonl")
@@ -661,7 +669,7 @@ draftReceiptChecks=withTextPresentation $ \presentation->
             waitForReader opened
             current<-if replaced then fresh original else pure original
             hidden<-send runtime "show" [] (draftBuffer current submitted)
-            putMVar release (); wait writer
+            putMVar release WriteHeldPayload; wait writer
             let accepted _=do
                   value<-AH.statusAgent hub AH.Human ident >>= either (error.T.unpack) pure
                   pure (field "status" value==Just ("idle"::T.Text))
@@ -2149,7 +2157,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
           (contents (composerBuffer progressed)=="draft stays responsive" && "during read " `T.isInfixOf` contents (documentBuffer (sourceDocument progressed)))
         check "file results are not delivered out of request order" . (==Nothing) =<< response "slow-write"
         check "held read has not been released" =<< isEmptyMVar release
-        putMVar release ()
+        putMVar release WriteHeldPayload
         wait writer
         completed<-done runtime progressed
         readResult<-response "slow-read"
@@ -2168,7 +2176,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
                 else waiting {buffers=M.map (\doc->if fmap filePath (documentFile doc)==Just source
                   then doc {documentBuffer=(newBuffer "same revision replacement") {revision=revision (documentBuffer doc)}} else doc) (buffers waiting)}
           check "prepared response stays queued until FIFO head completes" . (==Nothing) =<< response (scenario<>"-source")
-          putMVar releaseCapture ()
+          putMVar releaseCapture WriteHeldPayload
           wait writer
           completed<-done runtime guarded
           answer<-response (scenario<>"-source")
@@ -2210,7 +2218,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
         waitForReader opened
         repeatedTick<-timeout 1000000 (tickSessionServices runtime held)
         check "repeated ticks do not join or duplicate blocked settings discovery" (maybe False (const True) repeatedTick)
-        putMVar release ()
+        putMVar release WriteHeldPayload
         wait writer
         let loop current=do
               next<-tickSessionServices runtime current
@@ -2953,8 +2961,10 @@ temporary=do
 #ifndef mingw32_HOST_OS
 -- A child process can block opening the write end without blocking a GHC
 -- capability. Its acknowledgement proves that the capture reader has opened;
--- only the explicit gate releases the payload and EOF.
-withHeldRead :: FilePath -> FilePath -> String -> (MVar () -> MVar () -> Async () -> IO a) -> IO a
+-- only the explicit gate writes or abandons the payload and releases EOF.
+data HeldPayload = WriteHeldPayload | AbandonHeldPayload
+
+withHeldRead :: FilePath -> FilePath -> String -> (MVar () -> MVar HeldPayload -> Async () -> IO a) -> IO a
 withHeldRead server pipe payload action =
   withCreateProcess (proc "python3" [server,"held-pipe-writer",pipe,payload])
     {std_in=CreatePipe,std_out=CreatePipe} $ \input output _ child ->
@@ -2966,11 +2976,14 @@ withHeldRead server pipe payload action =
             marker<-B8.hGetLine ready
             check "held read child acknowledges actual reader" (marker=="reader-ready")
             putMVar opened ()
-            takeMVar release
-            BS.hPut gate "!"
+            request<-takeMVar release
+            let (signal,outcome)=case request of
+                  WriteHeldPayload->("!","held read child writes the payload and exits")
+                  AbandonHeldPayload->("x","held read child abandons the payload and exits")
+            BS.hPut gate signal
             hFlush gate
             code<-waitForProcess child
-            check "held read child exits successfully" (code==ExitSuccess)) $ action opened release
+            check (outcome++": "++show code) (code==ExitSuccess)) $ action opened release
         _ -> error "Held read child pipes missing"
 
 waitForReader :: MVar () -> IO ()
@@ -2986,8 +2999,9 @@ providerScript=unlines
   , "if len(sys.argv)==4 and sys.argv[1]=='held-pipe-writer':"
   , "  with open(sys.argv[2],'wb',buffering=0) as output:"
   , "    print('reader-ready',flush=True)"
-  , "    assert sys.stdin.buffer.read(1)==b'!'"
-  , "    output.write(sys.argv[3].encode('utf-8'))"
+  , "    request=sys.stdin.buffer.read(1)"
+  , "    assert request in (b'!',b'x')"
+  , "    if request==b'!': output.write(sys.argv[3].encode('utf-8'))"
   , "  sys.exit(0)"
   , "log=open(os.environ['THC_LOG'],'a',encoding='utf-8',buffering=1)"
   , "sid='fixture-session'; prompt=None; serial=0; terminal_serial=0; scenario=''"
