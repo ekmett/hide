@@ -62,7 +62,7 @@ checks = Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTo
       let hub = agentHub runtime
           primary = primaryAgent runtime
           spec = SpawnSpec "child" "Inspect code" project Shared Fresh Nothing Nothing
-      token <- primaryServers runtime >>= endpointToken
+      token <- acquirePrimaryToken runtime
       assert "primary token resolves to primary identity" . (==Just primary) =<< resolveAgentAccess (agentAccess runtime) token
       rejected <- spawnAgent hub Human spec
       assert "malformed policy blocks spawning but not editor startup" (either (const True) (const False) rejected)
@@ -391,7 +391,7 @@ persistenceChecks root = do
     (primary,child,workspace,oldToken,oldChildToken,oldAccess) <- withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) startEditor (const (error "Unexpected editor reconnect")) project launch $ \runtime -> do
       activateAgentCheckpoint runtime
       let hub = agentHub runtime
-      token <- primaryServers runtime >>= endpointToken
+      token <- acquirePrimaryToken runtime
       _ <- syncPrimary runtime project Nothing "primary-private" (Capabilities False True False []) False Nothing >>= right
       child <- spawnAgent hub Human spec >>= right
       workspace <- agentSession runtime child >>= maybe (error "Missing recoverable workspace") pure
@@ -426,7 +426,7 @@ persistenceChecks root = do
     withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Recovery must not start a new editor")) resumeEditor project launch $ \runtime -> do
       activateAgentCheckpoint runtime
       assert "restored primary identity is stable" (primaryAgent runtime==primary)
-      token <- primaryServers runtime >>= endpointToken
+      token <- acquirePrimaryToken runtime
       assert "recovery issues a fresh bearer" (token/=oldToken)
       assert "old bearer is invalid in recovered runtime" . (==Nothing) =<< resolveAgentAccess (agentAccess runtime) oldToken
       restored <- statusAgent (agentHub runtime) Human child >>= right
@@ -509,6 +509,12 @@ waitRequests runtime = timeout 3000000 loop >>= maybe (error "Timed out waiting 
 await :: String -> IO Bool -> IO ()
 await label condition = timeout 3000000 loop >>= assert label . (==Just ())
   where loop = condition >>= \ready -> unless ready (threadDelay 1000 >> loop)
+
+acquirePrimaryToken :: AgentRuntime -> IO T.Text
+acquirePrimaryToken runtime=do
+  owner<-newProviderIdentity
+  beginPrimaryAcquisition runtime owner
+  primaryServers runtime owner >>= endpointToken
 
 endpointToken :: [ProviderEndpoint] -> IO T.Text
 endpointToken endpoints=case [T.pack value | endpoint<-endpoints,(name,value)<-environment (endpointLaunch endpoint),name=="THC_EDIT_MCP_TOKEN"] of

@@ -31,6 +31,9 @@ checks = do
   check "every concurrent grant resolves only to its host-bound identity" (all (==Just first) resolved)
   unknown <- mapM (resolveAgentAccess access) ["", "agent-1", T.replicate 48 "0", T.replicate 1024 "a"]
   check "agent IDs and invalid or ungranted strings are not capabilities" (all (==Nothing) unknown)
+  revokeAgentToken access (head tokens)
+  oneRevoked<-mapM (resolveAgentAccess access) (other:tokens)
+  check "one acquisition revokes only its own bearer" (oneRevoked==Just second:Nothing:map (const (Just first)) (tail tokens))
   revokeAgentAccess access first
   revoked <- mapM (resolveAgentAccess access) tokens
   preserved <- resolveAgentAccess access other

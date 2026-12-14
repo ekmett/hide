@@ -14,7 +14,7 @@
 -- runtime. They are not checkpointed or publicly rendered. Resolving a token
 -- establishes identity only; live-agent and operation checks remain with the hub.
 module Hide.AgentAccess
-  (AgentAccess, newAgentAccess, grantAgentAccess, revokeAgentAccess, resolveAgentAccess, resolveActiveAgentAccess) where
+  (AgentAccess, newAgentAccess, grantAgentAccess, revokeAgentToken, revokeAgentAccess, resolveAgentAccess, resolveActiveAgentAccess) where
 
 import Control.Concurrent.STM
 import qualified Data.Map.Strict as M
@@ -40,6 +40,11 @@ grantAgentAccess access@(AgentAccess registry) ident = do
       writeTVar registry (M.insert token ident grants)
       pure True
   if accepted then pure token else grantAgentAccess access ident
+
+-- | Revoke only the grant whose provider acquisition ended.
+revokeAgentToken :: AgentAccess -> Text -> IO ()
+revokeAgentToken (AgentAccess registry) token =
+  atomically (modifyTVar' registry (M.delete token))
 
 -- | Revoke every capability associated with this agent.
 revokeAgentAccess :: AgentAccess -> AgentId -> IO ()

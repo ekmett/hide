@@ -137,7 +137,13 @@ checks=bracket temporary removePathForcibly $ \root ->
         (not (null requests) && maybe False (maybe False (const True) . conversationSource) (M.lookup "" (conversationViews primaryCaptured)))
     record<-newSessionRecord Nothing ["--",root]
     rememberSession record
-    environment "THC_EDIT_SESSION" (Just (sessionId record)) $ C.withConsoles $ \consoles -> withConversationAt (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \conversation -> withTextPresentation $ \presentation->do
+    granted<-newIORef []
+    let observe acquire kind owner launch endpoints context host request emit=do
+          let tokens=[T.pack value | server<-endpoints,(name,value)<-Provider.environment (endpointLaunch server),name=="THC_EDIT_MCP_TOKEN"]
+          modifyIORef' granted (++tokens)
+          acquire kind owner launch endpoints context host request emit
+    environment "THC_EDIT_SESSION" (Just (sessionId record)) $ C.withConsoles $ \consoles ->
+      withConversationAt (observe <$> ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \conversation -> withTextPresentation $ \presentation->do
       let agents=conversationAgents conversation
           hub=AR.agentHub agents
           primary=AR.primaryAgent agents
@@ -171,8 +177,7 @@ checks=bracket temporary removePathForcibly $ \root ->
             where loop current=do next<-tickBody presentation conversation current; ok<-test next; if ok then pure next else threadDelay 10000 >> loop next
       shown<-ui "show" [] initial
       connected<-send "Hello" shown >>= tickUntil (primarySettled "Hello")
-      servers<-AR.primaryServers agents
-      let tokens=[T.pack value | server<-servers,(name,value)<-Provider.environment (endpointLaunch server),name=="THC_EDIT_MCP_TOKEN"]
+      tokens<-readIORef granted
       let publicSafe desktop=do
             let readable=T.concat ([body | ident<-M.keys (buffers desktop),Just body<-[sanitizedBuffer desktop ident]]++readableBodies desktop)
                 private="private-main-key":tokens
@@ -411,7 +416,7 @@ checks=bracket temporary removePathForcibly $ \root ->
       privateConfig<-submit QuerySubmit (draft "private-configuration" (Selection 21 21) afterChildCancel)
       redactedConfig<-testUntil "private configuration query accepted" (pure . (\d->
         not (agentReplying d) && T.null (contents (composerBuffer d)) && null (childAgentSettings d))) privateConfig
-      let private="private-main-key":tokens
+      private<-("private-main-key":) <$> readIORef granted
       publicDirectory<-AH.listAgents hub AH.Human >>= right
       publicCapture<-capture font redactedConfig True >>= right
       ensure "child capability keys never reach directory/title or screen text/image input"

@@ -16,7 +16,7 @@
 -- retained and disables spawning rather than being silently replaced.
 module Hide.AgentRuntime
   ( AgentRuntime, AgentRequest(..), ProviderCall(..), primaryProviderHost, publishProviderEvent, retireProviderCalls, PrimaryDelivery, deliveryMessage, admitPrimaryDelivery, rejectPrimaryDelivery, completePrimaryDelivery, primaryDeliveryActive, acknowledgePrimaryDelivery, deliveryTurn, deliverySubmission, PrimaryControl(..), requestPrimaryQuery, primaryControlCurrent, rejectPrimaryControl, failPrimaryControl, withAgentRuntime, withAgentRuntimeUsing
-  , agentHub, agentAccess, primaryAgent, primaryServers, drainAgentRequests
+  , agentHub, agentAccess, primaryAgent, beginPrimaryAcquisition, primaryServers, retirePrimaryAcquisition, drainAgentRequests
   , syncPrimary, recordPrimaryEvent, failPendingPrimary, agentSession, agentSavedLaunchAvailable, agentDirectoryResources, checkpointAgents, activateAgentCheckpoint, runtimeNotice, requestAgentCreation, requestAgentReconnect
   ) where
 
@@ -109,7 +109,7 @@ instance Eq PrimaryControl where
 
 data AgentRuntime = AgentRuntime
   { agentHub :: AgentHub, agentAccess :: AgentAccess, primaryAgent :: AgentId
-  , runtimeState :: MVar RuntimeState, primaryToken :: Text
+  , runtimeState :: MVar RuntimeState
   , rootSession :: Maybe SessionRecord, configuredLaunch :: IO ProviderLaunch
   , checkpointFile :: Maybe FilePath, checkpointWritable :: Bool
   , checkpointLock :: MVar (), reconnectWorkers :: MVar (M.Map AgentId (Async ()))
@@ -124,6 +124,7 @@ data RuntimeState = RuntimeState
   , permissions :: M.Map AgentId [MVar (Either Text (Maybe Text))]
   , sessions :: M.Map AgentId SessionRecord
   , launches :: M.Map AgentId ProviderLaunch
+  , primaryAcquisition :: Maybe (ProviderIdentity,Maybe Text)
   , primaryState :: Maybe (FilePath,Maybe (ProviderIdentity),Text,Capabilities)
   , primaryControl :: Maybe PrimaryControl
   , primaryEvents :: Maybe (DriverEvent -> IO ())
@@ -141,7 +142,7 @@ withAgentRuntimeUsing providerFactory openEditor restoreEditor directory getLaun
   where
     acquire = mask $ \restore -> do
       access <- newAgentAccess
-      state <- newMVar (RuntimeState [] 0 [] [] Nothing M.empty M.empty M.empty Nothing Nothing Nothing False Nothing False)
+      state <- newMVar (RuntimeState [] 0 [] [] Nothing M.empty M.empty M.empty Nothing Nothing Nothing Nothing False Nothing False)
       root <- lookupEnv "THC_EDIT_SESSION" >>= traverse (\sid -> do
         saved <- loadSession sid
         case saved of
@@ -180,7 +181,6 @@ withAgentRuntimeUsing providerFactory openEditor restoreEditor directory getLaun
       putMVar identity ident
       modifyMVar_ recoveryFault (const (pure fault))
       modifyMVar_ initial (const (pure False))
-      token <- grantAgentAccess access ident `onException` cleanup
       modifyMVar_ state $ \s -> pure s
         { sessions=maybe id (M.insert ident) root (maybe M.empty savedSessions recovered)
         , launches=maybe M.empty savedLaunches recovered
@@ -188,7 +188,7 @@ withAgentRuntimeUsing providerFactory openEditor restoreEditor directory getLaun
       lock <- newMVar ()
       workers <- newMVar M.empty
       creation <- newMVar Nothing
-      pure (AgentRuntime hub access ident state token root getLaunch path (fault==Nothing) lock workers creation)
+      pure (AgentRuntime hub access ident state root getLaunch path (fault==Nothing) lock workers creation)
     release runtime =
       -- The periodic worker is already joined by withAsync. Join pending host
       -- acquisition before saving, preserving startup cancellation in the final
@@ -209,8 +209,37 @@ withAgentRuntimeUsing providerFactory openEditor restoreEditor directory getLaun
         ids <- M.keys . sessions <$> readMVar (runtimeState runtime)
         mapM_ (revokeAgentAccess (agentAccess runtime)) (primaryAgent runtime:ids)
 
-primaryServers :: AgentRuntime -> IO [ProviderEndpoint]
-primaryServers runtime = maybe (pure []) (\record -> editorEndpointsAt (sessionId record) (Just (primaryToken runtime))) (rootSession runtime)
+-- | Reserve the exact provider scope before its worker begins. No endpoint
+-- discovery or bearer generation runs on the editor owner.
+beginPrimaryAcquisition :: AgentRuntime -> ProviderIdentity -> IO ()
+beginPrimaryAcquisition runtime owner=modifyMVar_ (runtimeState runtime) $ \state->do
+  forM_ (primaryAcquisition state >>= snd) (revokeAgentToken (agentAccess runtime))
+  pure state {primaryAcquisition=if closed state then Nothing else Just (owner,Nothing)}
+
+-- | Mint on the acquiring worker. If retirement won the race, the new grant
+-- is revoked before any endpoint can publish it to an expired worker.
+primaryServers :: AgentRuntime -> ProviderIdentity -> IO [ProviderEndpoint]
+primaryServers runtime owner=case rootSession runtime of
+  Nothing->pure []
+  Just record->mask $ \restore->do
+    let access=agentAccess runtime
+    token<-grantAgentAccess access (primaryAgent runtime)
+    let revoke=revokeAgentToken access token
+    attached<-modifyMVar (runtimeState runtime) (\state->
+      if not (closed state) && primaryAcquisition state==Just (owner,Nothing)
+        then pure (state {primaryAcquisition=Just (owner,Just token)},True)
+        else pure (state,False)) `onException` revoke
+    if attached then restore (editorEndpointsAt (sessionId record) (Just token)) `onException` retirePrimaryAcquisition runtime owner
+    else revoke >> ioError (userError "Primary provider acquisition expired.")
+
+-- | Retire only this acquisition. Independently issued credentials for the
+-- same stable agent and the credential of any successor stay authorized.
+retirePrimaryAcquisition :: AgentRuntime -> ProviderIdentity -> IO ()
+retirePrimaryAcquisition runtime owner=modifyMVar_ (runtimeState runtime) $ \state->case primaryAcquisition state of
+  Just (current,token) | current==owner->do
+    mapM_ (revokeAgentToken (agentAccess runtime)) token
+    pure state {primaryAcquisition=Nothing}
+  _->pure state
 
 -- | Actual native services for one host-minted primary acquisition. The existing
 -- runtime mailbox owns pending calls; retiring an acquisition fills all replies.
@@ -273,6 +302,7 @@ validateProviderCall operation=case operation of
 -- Closing/overrun rejects the adapter rather than creating an unbounded host log.
 publishProviderEvent :: AgentRuntime -> ProviderIdentity -> DriverEvent -> IO ()
 publishProviderEvent runtime identity event=do
+  case event of ProviderClosed->retirePrimaryAcquisition runtime identity; _->pure ()
   bytes<-case event of
     ProviderUpdate _ value->pure (fromIntegral (BL.length (encode value)))
     ProviderCapabilities caps->evaluate (length (show caps))
@@ -559,7 +589,10 @@ primaryDriver state access identity connection directory key caps = AgentDriver
           keep _=True
       pure s {requests=filter keep (requests s)++[CancelPrimary | current && not (closed s)]}
   , driverStop=do
-      identity >>= mapM_ (revokeAgentAccess access)
+      ident<-identity
+      modifyMVar_ state $ \current->do
+        mapM_ (revokeAgentAccess access) ident
+        pure current {primaryAcquisition=Nothing}
       failDeliveries state "Primary agent ended."
       enqueue state EndPrimary }
 

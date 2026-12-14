@@ -354,6 +354,7 @@ closeConversation (ConversationState _ ref consoles agents) = do
   let (registry,command)=settingsCommands s
   void (Command.retireCommand registry (Command.commandRef command))
   writeIORef ref (abandonQuestion "Editor session closed." s) {questionsClosed=True}
+  mapM_ (AR.retirePrimaryAcquisition agents) (connectionIdentity s)
   AR.failPendingPrimary agents "Editor session closed."
   mapM_ denyChild (map snd (approvals s))
   mapM_ preparationCancel (promptPreparation s)
@@ -510,7 +511,10 @@ performPrimary runtime@(ConversationState _ ref consoles _) action values origin
         SendingPrompt _ submission _ _ _ _->retireProviderSubmission submission
         SteeringPrompt submission _ _ _ _->retireProviderSubmission submission
         _->pure ()
-      mapM_ (AR.retireProviderCalls (conversationAgents runtime)) (connectionIdentity s)
+      case promptPreparation s of
+        Just StartingClient{}->mapM_ (AR.retirePrimaryAcquisition agents) (connectionIdentity s)
+        _->pure ()
+      mapM_ (AR.retireProviderCalls agents) (connectionIdentity s)
       case activeTurn s of
         Just turn | Prompting `elem` M.elems (pending s)->cancelProviderTurn turn
         Just _->pure ()
@@ -833,13 +837,16 @@ start (ConversationState _ ref _ agents) requestedResume d=mask_ $ do
               AH.ProviderClosed->mapM_ (\closed->writeIORef closed True) closedFlag
               _->pure ()
             AR.publishProviderEvent agents identity event
-      worker<-asyncWithUnmask $ \unmask->do
+      let retire=AR.retirePrimaryAcquisition agents identity
+      AR.beginPrimaryAcquisition agents identity
+      worker<-(asyncWithUnmask $ \unmask->(do
         root<-unmask (canonicalizePath directory)
-        endpoints<-AR.primaryServers agents
+        endpoints<-AR.primaryServers agents identity
         let request=AH.StartRequest (AR.primaryAgent agents) AH.Human
               (AH.SpawnSpec "Primary" "Conversation" root AH.Shared AH.Fresh Nothing Nothing) Nothing resume
         acquired<-acquire PrimaryProvider identity launch endpoints "" (AR.primaryProviderHost agents identity root) request emit
-        pure ((\driver->(root,driver)) <$> acquired)
+        case acquired of Left _->retire; Right _->pure ()
+        pure ((\driver->(root,driver)) <$> acquired)) `onException` retire) `onException` retire
       writeIORef ref s {provider=launch,providerName=if candidateLaunch==provider s then providerName s else Nothing,
         connectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt worker),
         retainedPrimaryBody=maybe Nothing (const (retainedPrimaryBody s)) attempt}
@@ -901,6 +908,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
         Left err | Just _<-resume->resumeFailed runtime err d
         Left err->do
           AR.failPrimaryControl agents err
+          mapM_ (AR.retirePrimaryAcquisition agents) (connectionIdentity s)
           mapM_ (AR.retireProviderCalls agents) (connectionIdentity s)
           retired<-retireRequests ref
           writeIORef ref retired {queuedPrompt=Nothing,connectionIdentity=Nothing,
@@ -1518,6 +1526,7 @@ retireRequests ref = mask $ \restore -> do
         Just (StartingClient (Just attempt) _)->keepDrafts
           {provider=resumePreviousLaunch attempt,providerName=resumePreviousName attempt,connectionIdentity=Nothing,
            transcript=resumePreviousTranscript attempt,lastMessageAt=resumePreviousTimestamp attempt}
+        Just StartingClient{}->keepDrafts {connectionIdentity=Nothing}
         _->keepDrafts
   forM_ (fst =<< activeInput) (void . Editor.abortEditorSubmission)
   -- Invocation is not query admission. Retire all primary intents still waiting
@@ -1540,6 +1549,7 @@ retireProviderResources (ConversationState _ ref consoles agents) reason=do
   current<-readIORef ref
   mapM_ (cancelApproval . snd) (approvals current)
   forM_ (concat (M.elems (terminalWaiters current))) (\(_,reply)->void (tryPutMVar reply (Left reason)))
+  mapM_ (AR.retirePrimaryAcquisition agents) (connectionIdentity current)
   mapM_ (AR.retireProviderCalls agents) (connectionIdentity current)
   retired<-retireRequests ref
   tids<-evaluate (force (S.toList (ownedTerminals retired)))

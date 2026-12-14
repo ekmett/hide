@@ -110,7 +110,8 @@ import Hide.Commands (configuredBindings)
 import Hide.Markdown (renderMarkdown)
 import Hide.Syntax (Style(..),StyledText,StyledRow(..),Sigils(..),styledText,styledContents,styledLength,splitStyledText,graphemeText)
 import Hide.Terminal (terminalAvailable)
-import Hide.Session (checkpointPath)
+import Hide.Session (checkpointPath,newSessionRecord,sessionId)
+import Hide.AgentAccess (grantAgentAccess,resolveAgentAccess)
 import Hide.Recovery (writeCheckpoint,readCheckpoint)
 
 draftBuffer :: Buffer -> Desktop -> Desktop
@@ -953,10 +954,15 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
     rejectStart<-newEmptyMVar
     finishFirst<-newEmptyMVar
     launches<-newIORef []
+    grants<-newIORef []
     deliveries<-newIORef []
     let caps=AH.Capabilities False False False []
-        acquire _ _ launch _ _ _ _ _=do
+        acquire _ owner launch endpoints _ _ _ _=do
           let executable=Provider.executable launch
+              tokens=[T.pack token | endpoint<-endpoints,(key,token)<-Provider.environment (ProviderAgent.endpointLaunch endpoint),
+                key=="THC_EDIT_MCP_TOKEN"]
+          token<-case tokens of [value]->pure value; _->error "No bearer for acquiring provider"
+          modifyIORef' grants (++[(owner,token)])
           modifyIORef' launches (++[executable])
           if executable=="default-fixture" then putMVar failedStart () >> takeMVar rejectStart >> pure (Left "Fixture startup refused.")
           else pure (Right (AH.AgentDriver root "queue-fixture" caps (const (pure (Right caps)))
@@ -983,8 +989,14 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
         send runtime text=submit runtime QuerySubmit . edit text
         startupFailed d=maybe False ((=="Cannot start agent").dialogTitle) (dialog d)
 
-    withConversationAt (Just acquire) (Just AgentTranscript.presentConversation)
+    record<-newSessionRecord Nothing ["--",root]
+    scoped "THC_EDIT_SESSION" (Just (sessionId record)) $
+      withConversationAt (Just acquire) (Just AgentTranscript.presentConversation)
       (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
+      let agents=conversationAgents runtime
+          primary=AR.primaryAgent agents
+          access=AR.agentAccess agents
+      independent<-grantAgentAccess access primary
       showing<-action runtime [AgentAction "show" []] (initialDesktop (80,25))
       preparing<-select runtime "Default" showing
       waiting<-send runtime "first startup query" preparing
@@ -992,10 +1004,14 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
       connecting<-await runtime "queued query must start the disconnected provider" (\_->isJust <$> tryReadMVar failedStart) waiting
       check "starting a queued query keeps its original draft until provider delivery"
         (contents (composerBuffer connecting)=="first startup query")
+      [(oldOwner,oldToken)]<-readIORef grants
+      check "the gated startup has an authorized bearer" . (==Just primary) =<< resolveAgentAccess access oldToken
       queued<-send runtime "queued before failure" connecting
       check "new input is held during provider startup" (agentQueued queued==1)
       putMVar rejectStart ()
       refused<-await runtime "failed startup settles queued editor inputs" (pure . startupFailed) (edit "newer unsent draft" queued)
+      check "failed acquisition revokes its own bearer" . (==Nothing) =<< resolveAgentAccess access oldToken
+      check "failed acquisition preserves independent access" . (==Just primary) =<< resolveAgentAccess access independent
       let cleared=fst (handleEvent (V.EvKey V.KEsc []) refused)
       check "failed startup keeps the current draft and clears queued intent"
         (contents (composerBuffer cleared)=="newer unsent draft" && agentQueued cleared==0 && not (agentReplying cleared))
@@ -1024,6 +1040,21 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
       check "fresh alternate provider receives only explicit queries in order" .
         (==[("alternate-fixture","first ordered query"),("alternate-fixture","second ordered query")]) =<< readIORef deliveries
       check "sending the ordered queue consumes only accepted drafts" (T.null (contents (composerBuffer settled)))
+
+      [_,(liveOwner,liveToken)]<-readIORef grants
+      cancelled<-action runtime [AgentAction "cancel" []] settled
+      check "ordinary cancellation preserves the live acquisition bearer" . (==Just primary) =<< resolveAgentAccess access liveToken
+      target<-captureConversationSession runtime cancelled >>= either (error . T.unpack) pure
+      replacement<-action runtime [ConversationSessionAction (Session.NewConversation (Session.conversationReceipt target))] cancelled
+      check "explicit replacement revokes the outgoing bearer before startup completes" . (==Nothing) =<< resolveAgentAccess access liveToken
+      _<-await runtime "replacement completes with the same session key" (\d->do
+        issued<-readIORef grants
+        pure (length issued==3 && not (agentReplying d))) replacement
+      [_,_,(_,freshToken)]<-readIORef grants
+      AR.publishProviderEvent agents oldOwner ProviderAgent.ProviderClosed
+      AR.publishProviderEvent agents liveOwner ProviderAgent.ProviderClosed
+      check "late close of an older acquisition preserves the new bearer" . (==Just primary) =<< resolveAgentAccess access freshToken
+      check "replacement preserves independent access to the stable agent" . (==Just primary) =<< resolveAgentAccess access independent
   where
     scoped name value=bracket (lookupEnv name <* set name value) (set name) . const
     set name=maybe (unsetEnv name) (setEnv name)
