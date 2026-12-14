@@ -14,7 +14,7 @@
 -- installed as an immutable document. External resources travel as HTTP(S) URLs
 -- or bounded MIME-tagged bytes, never a remote filesystem path. Native openers
 -- receive argument vectors; their process exit is reaped asynchronously.
-module Hide.Links (followLink, prepareLink, prepareMarkdown, LinkResult, applyLink, openResource, validWebURL, openerCommand) where
+module Hide.Links (helpDocumentPath, followLink, prepareLink, prepareMarkdown, LinkResult, applyLink, openResource, validWebURL, openerCommand) where
 
 import Hide.FileIO (withFileRead)
 
@@ -43,6 +43,10 @@ import Hide.LSP (uriFilePath)
 import Hide.Markdown (renderMarkdownWithShellBlocks)
 import Hide.Model
 import Hide.Syntax (styledContents,splitStyledText)
+
+-- | The bundled entry used by interactive Help and preview scenes.
+helpDocumentPath :: FilePath
+helpDocumentPath = "docs/README.md"
 
 -- | Accept control-free absolute HTTP(S) URLs with a nonempty host.
 validWebURL :: Text -> Bool

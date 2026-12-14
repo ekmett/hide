@@ -47,7 +47,7 @@ import Hide.Files (filePath)
 import Hide.Font (loadFont)
 import Hide.Frontend (modeSize)
 import Hide.Sidebar (hitCurrent,treeFocused)
-import Hide.Links (prepareLink,applyLink)
+import Hide.Links (prepareLink,applyLink,helpDocumentPath)
 import Paths_hide (getDataFileName)
 import Hide.Model hiding (Paste, message)
 import Hide.Protocol
@@ -599,7 +599,7 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
           pure (False,d {status=if queued then "Opening link…" else "Link loader is busy; try again shortly."},replies)
         effect _ result@(True,_,_) _ = pure result
         effect stamp (_,d,replies) request = case request of
-          ReadHelp -> getDataFileName "README.md" >>= \helpPath -> queueLink stamp Nothing d replies (Just helpPath) ""
+          ReadHelp -> getDataFileName helpDocumentPath >>= \helpPath -> queueLink stamp Nothing d replies (Just helpPath) ""
           FollowTreeLink trace resource target -> queueLink stamp (Just (Left trace)) d replies (Just resource) target
           FollowLink origin target
             | not (linkOriginCurrent d origin)->pure (False,d {status="Link body expired."},replies)

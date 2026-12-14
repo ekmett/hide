@@ -749,10 +749,10 @@ The Documentation workflow rebuilds and publishes every push to `main` at
 [ekmett.github.io/hide](https://ekmett.github.io/hide/). It can also be
 started manually from GitHub Actions.
 
-Keep the [README](../README.md) useful both on GitHub and as F1 Help. Put detailed
-workflows in the [user guide](README.md), and keep design history in `design/`
-and `plans/`. User documentation should name the action, menu or key needed to
-perform it.
+Keep the project README useful on GitHub and the [editor guide index](README.md)
+useful as the bundled F1 entry. Put detailed workflows in the linked user
+guides, and keep design history in `design/` and `plans/`. User documentation
+should name the action, menu or key needed to perform it.
 
 Bundled font terms and provenance are in [assets/fonts](../assets/fonts/README.md).
 Skylighting and its bundled grammar set are GPL-2 licensed; skylighting-core is

@@ -150,8 +150,8 @@ the selected directory; it does not require a build or a Cabal plan.
 
 ## Documentation and links
 
-**F1** opens the rendered README. Click a colored link such as
-**Installation** to open that Markdown document in Help. Press **Tab** or
+**F1** opens the bundled [editor guide](README.md). Click a colored link such as
+**Install hide** to open that Markdown document in Help. Press **Tab** or
 **Shift+Tab** to select the next or previous link in Help and **Enter** to open
 it. Relative links follow from the document you are reading, including links
 back up to its parent folder. Drag across a link to select its text without

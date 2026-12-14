@@ -32,16 +32,15 @@ import Hide.Buffer (BufferContent, bufferContent, contentLength, contentLineAt, 
 import Hide.GuestAccess (protectedPath,protectedFilePath,protectedBuffer)
 import Hide.Files (FileState(..),loadFile)
 import Hide.Plugin.BufferHost (ContentVersion,captureVersion,versionCurrent)
-import Paths_hide (getDataFileName)
+import Paths_hide (getDataDir,getDataFileName)
 import System.Directory (canonicalizePath)
-import System.FilePath (takeDirectory)
 import Hide.DebuggerSidebarTypes
 import Hide.DownloadsWindowTypes
 import qualified Hide.Plugin.Tree as Tree
 import Hide.DocumentationHost (DocsCommands, readDocs)
 import qualified Hide.LSP as L
 import Hide.Plugin.Documentation
-import Hide.Links (LinkResult, applyLink, prepareMarkdown)
+import Hide.Links (LinkResult, applyLink, helpDocumentPath, prepareMarkdown)
 import Hide.BufferView (BufferView(..))
 import qualified Hide.Plugin.EditorHost as Editor
 import Hide.SidebarCommands (SidebarHost,SidebarContext(..),SidebarReply(..),sidebarInvocationContext,adoptForm,adoptPopupForm)
@@ -198,9 +197,10 @@ adoptPublications host@(MenuHost menus _ _ changes _ _ _)=drain (16::Int)
 
 helpCommand :: DocsCommands -> CommandDef MenuContext () (FilePath,T.Text)
 helpCommand docs=CommandDef "hide.help.contents" "Help contents" unit output $ \_ ()->do
-  path<-getDataFileName "README.md" >>= canonicalizePath
-  let resolve _=pure (takeDirectory path)
-      readAll start pieces=case readArguments "editor" "README.md" start 500 of
+  path<-getDataFileName helpDocumentPath >>= canonicalizePath
+  root<-getDataDir >>= canonicalizePath
+  let resolve _=pure root
+      readAll start pieces=case readArguments "editor" helpDocumentPath start 500 of
         Left err->pure (Left (CommandRejected err))
         Right arguments->do
           loaded<-readDocs docs resolve arguments

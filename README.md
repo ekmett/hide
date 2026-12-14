@@ -63,8 +63,9 @@ exit. Editing files does not require HLS, THC or an agent provider.
 Click menu names or use F10, arrows and Enter; Escape cancels. Function keys may
 need Fn/Globe. The [editing guide](docs/editing.md) lists platform shortcuts.
 
-In Help, press **Tab** or **Shift+Tab** to select a link and **Enter** to open
-it. Press **F6** or choose **Window > Next** to return to your editor windows.
+F1 opens the bundled [editor guide](docs/README.md). In Help, press **Tab** or
+**Shift+Tab** to select a link and **Enter** to open it. Press **F6** or choose
+**Window > Next** to return to your editor windows.
 
 ## Editing
 
@@ -158,7 +159,7 @@ build includes the terminal display, local sessions and SSH editing.
 
 [Contributing](docs/contributing.md) covers builds, checks and source layout.
 [Architecture](docs/architecture.md) describes buffers and rendering;
-[design documents](docs/design/) record work in progress.
+[design references](docs/README.md#development-and-reference) provide more background.
 
 [THC](https://github.com/ekmett/thc) is the separate compiler and runtime.
 

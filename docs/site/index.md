@@ -84,8 +84,8 @@ hide --window buildbox:projects/example
 
 ## Documentation and development
 
-The [guide index](../README.md) lists the user guides, and the
-[F1 quick reference](../../README.md) collects everyday commands.
+The [guide index](../README.md) lists the user guides and opens in the editor
+with **F1**.
 Read the [architecture](../architecture.md) and
 [development guide](../contributing.md) to work on the editor itself.
 The [documentation build guide](build.md) explains how this site is built and

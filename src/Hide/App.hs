@@ -52,7 +52,7 @@ import Hide.WardenMenu (parseWardenSettings,withWardenMenu)
 import Hide.WardenRuntime
 import Hide.MCPPermissions
 import Hide.ClipboardMCP
-import Hide.Links (followLink)
+import Hide.Links (followLink,helpDocumentPath)
 import Hide.Environment
 import Hide.ControlMCP
 import Control.Exception (evaluate, finally, catch, AsyncException(UserInterrupt), Exception, throwIO)
@@ -772,7 +772,7 @@ applyEffects = foldM apply . (False,)
     apply (_,d) RefreshRenamedPath{}=pure (False,d)
     apply (_,d) InvokeMenu{}=pure (False,d {status="Registered menu actions are unavailable in this preview."})
     apply (_,d) ReadHelp=do
-      path<-getDataFileName "README.md"
+      path<-getDataFileName helpDocumentPath
       (opened,_)<-followLink False d (Just path) ""
       pure (False,opened)
     apply (_,d) (FollowTreeLink trace path target)

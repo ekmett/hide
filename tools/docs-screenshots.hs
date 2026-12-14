@@ -300,7 +300,7 @@ main = PluginWindow.withWindowScope $ \downloadScope -> do
         documentationLinks d = do
           opened <- command Help (fst (handleEvent (V.EvResize 80 25) d {sideTree=Nothing}))
           case (activeWindow opened,activeDocument opened) of
-            (Just _,Just doc) | (offset,_,target):_<-filter (\(_,_,url)->url=="docs/install.md") (documentLinks doc) -> do
+            (Just _,Just doc) | (offset,_,target):_<-filter (\(_,_,url)->url=="install.md") (documentLinks doc) -> do
               let (row,col)=bufferLineColumn (documentBuffer doc) offset
                   scroll=max 0 (row-3)
                   positioned=modifyActive (\w->w {bounds=Rect 1 1 78 12,scrollRow=scroll}) opened
@@ -313,7 +313,7 @@ main = PluginWindow.withWindowScope $ \downloadScope -> do
               unless (null pending && contextKind shown==LinkContext (OpenLink (SourceLink (documentMarkdownPath doc)) target))
                 (fail "Documentation link menu did not open")
               pure shown
-            _ -> fail "README Installation link is missing"
+            _ -> fail "Help guide installation link is missing"
         review d = do
           let file=root </> "src/Hide/Frontend.hs"
           source <- TIO.readFile file

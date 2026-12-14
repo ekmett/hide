@@ -12,7 +12,7 @@ module MenuCommandsCheck (checks) where
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket,bracket_,finally)
 import Control.Concurrent.MVar
-import System.Directory (getCurrentDirectory,getTemporaryDirectory,createDirectory,removeFile,removePathForcibly)
+import System.Directory (canonicalizePath,getCurrentDirectory,getTemporaryDirectory,createDirectory,removeFile,removePathForcibly)
 import System.Environment (lookupEnv,setEnv,unsetEnv)
 import Control.Monad (unless)
 import Data.Aeson
@@ -23,7 +23,8 @@ import System.Timeout (timeout)
 import Hide.Commands (configuredBindings, contributedBindingCommands)
 import qualified Hide.Bindings as Bindings
 import qualified Data.Map.Strict as M
-import Hide.Buffer (contents)
+import qualified Hide.App as App
+import Hide.Buffer (bufferLineAt,contents)
 import Hide.DocumentationHost
 import System.FilePath ((</>))
 import System.IO (openTempFile,hClose)
@@ -33,7 +34,7 @@ import Hide.MenuCommands
 import Hide.Model
 import Hide.Plugin.Command (withRegistry,registerCommand,CommandDef(..),Codec(..))
 import qualified Hide.Plugin.Menu as Plugin
-import Hide.Links (prepareMarkdown)
+import Hide.Links (followLink,prepareMarkdown)
 import MenuExtension
 import Data.Aeson.Types (parseEither)
 import Hide.GuestAccess (beginGuestInput)
@@ -106,12 +107,32 @@ runChecks=withDocsCommands $ \docs->withRegistry $ \registry->withMenuCommands d
   let (fromF1,effects)=handleEvent (V.EvKey (V.KFun 1) []) initial
   check "F1 resolves live contributed Help lifetime" (effects==[InvokeMenu helpRef Plugin.HumanMenu Nothing])
   help<-run fromF1 effects
-  check "registered help prepares styled document with relative links" (maybe False (\doc->documentMarkdownPath doc/=Nothing && not (null (documentLinks doc)) && documentLabel doc==Just "hide Help") (activeDocument help))
+  guidePath<-canonicalizePath ("docs" </> "README.md")
+  installPath<-canonicalizePath ("docs" </> "install.md")
+  let shownGuide d=maybe False ((==Just guidePath).documentMarkdownPath) (activeDocument d)
+      foldText=case (activeWindow help,activeDocument help) of
+        (Just w,Just doc)->T.unlines
+          [bufferLineAt (documentBuffer doc) row | row<-take (windowContentRows help doc w) [scrollRow w..]]
+        _->""
+  check "80x25 F1 leads with keyboard help and first-use guide links"
+    (shownGuide help && all (`T.isInfixOf` foldText)
+      ["Editor guide","Shift+Tab","Install hide","Open, edit and save your first file","Navigate and arrange windows",
+       "Switch buffer views","Install and connect an agent provider","Send your first query"])
+  let (focusedLink,_) = handleEvent (V.EvKey (V.KChar '\t') []) help
+  case snd (handleEvent (V.EvKey V.KEnter []) focusedLink) of
+    [FollowLink origin target] | linkOriginCurrent focusedLink origin && target=="install.md" -> do
+      (installed,_)<-followLink True focusedLink (linkOriginPath origin) target
+      check "First F1 link opens the real bundled Installation guide"
+        (maybe False ((==Just installPath).documentMarkdownPath) (activeDocument installed))
+    _->error "First F1 keyboard link should be Installation"
+  (_,preview)<-uncurry App.applyEffects (runCommand Help App.demoDesktop)
+  check "The CLI Help preview opens the same bundled guide as F1" (shownGuide preview)
   let helpIndex=case findIndex (\(title,_,_)->title=="Help") menus of Just index->index; _->error "missing help slot"
       popup=initial {menu=Just (helpIndex,0)}
       (chosen,popupEffects)=handleEvent (V.EvKey V.KEnter []) popup
   check "Help popup invokes same exact contribution as F1" (popupEffects==effects)
-  _<-run chosen popupEffects
+  popupHelp<-run chosen popupEffects
+  check "Help Contents opens the same bundled guide as F1" (shownGuide popupHelp)
   packet<-either error pure (parseEither parseInput (object ["type" .= ("menu"::T.Text),"command" .= Plugin.menuName extension,"registry" .= Plugin.menuEpoch extension,"generation" .= Plugin.menuGeneration extension]))
   let transport=object (frameMetadata "/tmp" initial++["menuCommands" .= map fst protocolMenuCommands])
   frame<-either error pure (parseRemoteFrame transport (replicate 25 (toJSON ([]::[Value]))))

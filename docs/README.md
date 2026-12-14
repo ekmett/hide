@@ -3,29 +3,34 @@ SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0 -->
 
 # Editor guide
 
-hide is a Haskell IDE and the Turbo Haskell editor. It does not require
-Turbo Haskell to function. These guides cover editing files,
-using Haskell language tools, building and debugging programs, reviewing Git
-changes and working with agents. The same editor runs in a terminal, a native
-window or a browser, locally or over SSH.
+In Help, press **Tab** or **Shift+Tab** to select a link and **Enter** to open
+it. **F6** or **Window > Next** cycles back to your other editor windows.
+
+- [Install hide](install.md)
+- [Open, edit and save your first file](editing.md#your-first-session)
+- [Navigate and arrange windows](editing.md#windows)
+- [Switch buffer views](editing.md#buffer-views)
+- [Install and connect an agent provider](conversations.md#configure-a-provider)
+- [Send your first query](conversations.md#send-a-query)
 
 ## Getting started
 
-Start with [Installation](install.md), then follow
-[your first session](editing.md#your-first-session) from launch through saving
-and exiting. No language server or agent setup is needed to edit files.
+Open the current project from a terminal with:
+
+```sh
+hide .
+```
+
+No language server, agent provider or Turbo Haskell installation is needed to
+edit files. The command `hide --help` lists startup options.
 
 | Task | Guide |
 | --- | --- |
-| Build and launch the editor | [Installation](install.md) |
-| Open files, navigate, search and arrange windows | [Editing](editing.md) |
+| Search, navigate, and arrange windows | [Editing](editing.md) |
 | Detach, return later or change frontends | [Sessions](sessions.md) |
 | Choose a frontend, change appearance or use the clipboard | [Display and frontends](display.md) |
 | Set startup defaults and tool permissions | [Configuration](configuration.md) |
 | Inspect and change binary files | [Hex editing](hex.md) |
-
-[F1 Help](../README.md) is the short guide bundled with the editor. The command
-`hide --help` lists startup options.
 
 ## Working on a project
 
@@ -44,6 +49,6 @@ and exiting. No language server or agent setup is needed to edit files.
 
 [Development](contributing.md) gives the source layout and checks.
 [Architecture](architecture.md) describes shared buffers, saves, rendering and
-remote transport. The [design records](design/) and [implementation plans](plans/)
-explain how the pieces were developed; use the guides above for the current
-commands and workflow.
+remote transport. The [plugin design](design/haskell-plugins.md) and
+[sidebar navigation plan](plans/sidebar-navigation.md) explain those parts of
+the editor.

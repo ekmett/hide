@@ -49,7 +49,7 @@ guides =
   , Guide "docs/remote.md" "remote" "Remote editing"
   , Guide "docs/contributing.md" "contributing" "Development"
   , Guide "docs/architecture.md" "architecture" "Architecture"
-  , Guide "README.md" "quick-reference" "F1 quick reference"
+  , Guide "README.md" "quick-reference" "Project README"
   , Guide "docs/site/build.md" "build-site" "Build this site"
   , Guide "LICENSE.md" "license" "Licensing Terms"
   ]
