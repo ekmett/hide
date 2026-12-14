@@ -313,13 +313,27 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         print('Live dialog search remap, removed old chord and action-specific projection passed')
         print('Live macOS-profile clipboard remaps, removed accelerator, and worker reload across browser transport passed')
 
-    def help_search():
+    def help_search(streamer=False):
         original = source.read_bytes()
         before = sessions.copy()
-        process, ws, display = web([str(source)])
+        process, ws, display = web(['--streamer' if streamer else '--no-streamer', str(source)])
         created = sessions - before
         assert len(created) == 1, created
         serial = 0
+        if streamer:
+            private_query = 'hide-private-search-' + secrets.token_hex(12)
+            read_packet = display.read
+
+            def read_without_private_query():
+                packet = read_packet()
+                assert private_query not in json.dumps(packet), 'Private query in browser packet'
+                assert private_query not in display_text(display), 'Private query in painted browser cells'
+                dialog = packet.get('semanticDialog') or {}
+                if dialog.get('present'):
+                    assert dialog['nodes'] == [], 'Private dialog nodes in Streamer mode'
+                return packet
+
+            display.read = read_without_private_query
 
         def send(**fields):
             nonlocal serial
@@ -334,6 +348,12 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
 
         def menu_items():
             return (display.meta.get('semanticMenu') or {}).get('nodes', [])
+
+        def modal():
+            return display.meta.get('semanticDialog') or {}
+
+        def focused_control():
+            return next((node['name'] for node in modal().get('nodes', []) if node['focused']), None)
 
         def current_item():
             return next((node['id'] for node in menu_items() if node['current']), None)
@@ -358,22 +378,42 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
             display.wait_frame(lambda: current_item() != previous)
         assert current_item() == search_node['id'], menu_items()
         send(type='key', key='Enter')
-        expect_text(display, 'Search text')
-        query = 'a project compiler or an agent provider'
-        send(type='text-input', text=query)
-        send(type='key', key='Enter')
-        display.wait_frame(lambda: 'Documentation search' in excerpt().get('value', '') and
-                           re.search(r'editing\.md:\d+', excerpt().get('value', '')))
-        send(type='key', key='Tab')
-        display.wait_frame(lambda: re.fullmatch(r'editing\.md:\d+', selection() or ''))
-        result_selection = selection()
+        if streamer:
+            display.wait_frame(lambda: modal().get('present') is True)
+            assert modal()['nodes'] == [] and not excerpt().get('present')
+            send(type='text-input', text=private_query)
+            send(type='key', key='Enter')
+            display.wait_frame(lambda: modal().get('present') is False and
+                               ('hide.help.back', True) in map(tuple, display.meta.get('menuState', [])))
+            assert modal()['nodes'] == [] and not excerpt().get('present')
+        else:
+            display.wait_frame(lambda: focused_control() == 'Search text')
+            assert [(node['role'], node['name']) for node in modal()['nodes']] == [
+                ('dialog', 'Search documentation'), ('textbox', 'Search text'),
+                ('button', 'Search'), ('button', 'Cancel')]
+            assert not excerpt().get('present')
+            send(type='key', key='Tab')
+            display.wait_frame(lambda: focused_control() == 'Search')
+            send(type='key', key='Tab', mods=['shift'])
+            display.wait_frame(lambda: focused_control() == 'Search text')
+            query = 'a project compiler or an agent provider'
+            send(type='text-input', text=query)
+            display.wait_frame(lambda: any(node['role'] == 'textbox' and node['focused'] and node['value'] == query
+                                           for node in modal().get('nodes', [])))
+            send(type='key', key='Enter')
+            display.wait_frame(lambda: 'Documentation search' in excerpt().get('value', '') and
+                               re.search(r'editing\.md:\d+', excerpt().get('value', '')))
+            assert modal()['present'] is False and modal()['nodes'] == []
+            send(type='key', key='Tab')
+            display.wait_frame(lambda: re.fullmatch(r'editing\.md:\d+', selection() or ''))
+            result_selection = selection()
 
-        send(type='key', key='Enter')
-        display.wait_frame(lambda: query in ' '.join(' '.join(
-            excerpt().get('value', '').splitlines()[:3]).split()) and
-            'Documentation search' not in excerpt().get('value', ''))
-        send(type='key', key='ArrowLeft', mods=['alt'])
-        display.wait_frame(lambda: selection() == result_selection)
+            send(type='key', key='Enter')
+            display.wait_frame(lambda: query in ' '.join(' '.join(
+                excerpt().get('value', '').splitlines()[:3]).split()) and
+                'Documentation search' not in excerpt().get('value', ''))
+            send(type='key', key='ArrowLeft', mods=['alt'])
+            display.wait_frame(lambda: selection() == result_selection)
         send(type='key', key='ArrowLeft', mods=['alt'])
         display.wait_frame(lambda: selection() == contents_selection and
                            'Editor guide' in excerpt().get('value', ''))
@@ -385,7 +425,10 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         wait_for(lambda: all(not (catalog / (ident + '.json')).exists() for ident in created))
         sessions.difference_update(created)
         assert source.read_bytes() == original
-        print('Live browser Help search opens the guide, restores selections with Back, and exits without editing the source')
+        if streamer:
+            print('Live browser Streamer mode hides private Help search dialog and results, then restores public Help')
+        else:
+            print('Live browser Help search exposes dialog focus, opens the guide, and restores selections with Back')
 
     def wordstar_keys():
         target=root/'WordStar.hs'
@@ -408,6 +451,7 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
 
     try:
         help_search()
+        help_search(streamer=True)
         if sys.argv[2:] == ['--help-search-only']:
             sys.exit(0)
         wordstar_keys()
