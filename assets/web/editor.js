@@ -11,6 +11,7 @@ const resourceAction = document.querySelector('#open-resource');
 const downloadAction = document.querySelector('#download-file');
 const sidebarAccess = document.querySelector('#semantic-sidebar');
 const dialogAccess = document.querySelector('#semantic-dialog');
+const dialogFocusStatus = document.querySelector('#dialog-focus-status');
 const menuAccess = document.querySelector('#semantic-menu');
 const sourceAccess = document.querySelector('#semantic-source');
 const sourceText = document.querySelector('#semantic-source-text');
@@ -453,11 +454,20 @@ function receiveSource(value,announce=true){
  announceHelpLink(announce?selectedLink:null);
 }
 // A complete current-modal projection grants reading, never editor actions.
+let dialogFocusAnnouncement='';
+function announceDialogFocus(){
+ const text=document.activeElement===input?dialogFocusAnnouncement:'';
+ if(dialogFocusStatus.textContent!==text)dialogFocusStatus.textContent=text;
+}
+input.addEventListener('focus',announceDialogFocus);
+input.addEventListener('blur',()=>{if(dialogFocusStatus.textContent)dialogFocusStatus.textContent='';});
+function clearDialogFocus(){dialogFocusAnnouncement='';announceDialogFocus();}
 function clearDialog(){
+ clearDialogFocus();
  dialogAccess.replaceChildren();dialogAccess.hidden=true;dialogAccess.removeAttribute('aria-label');
  sourceCovered=false;semanticCovering();
 }
-function receiveDialog(value){
+function receiveDialog(value,announce=true){
  const invalid=()=>{clearDialog();clearSource();throw new Error('Invalid dialog metadata');};
  const integer=n=>Number.isSafeInteger(n)&&n>=0;
  const validId=id=>Array.isArray(id)&&id.every(part=>typeof part==='string'&&part.length<=24)&&id[0]==='dialog'&&(id.length===1||
@@ -518,6 +528,18 @@ function receiveDialog(value){
  dialogAccess.setAttribute('aria-label',root.name);
  dialogAccess.setAttribute('aria-description','Read-only current dialog. Use editor controls to edit or activate.'+(value.truncated?' More dialog content is not included.':''));
  dialogAccess.hidden=false;
+ // Use only the projected title and direct control labels. Option names can
+ // describe a selected value, so they stay in the reader's dialog view.
+ const controls=value.nodes.filter(node=>node.parent?.length===1&&node.id.length===3&&
+   (node.id[1]==='field'&&['textbox','checkbox','radiogroup','listbox','combobox'].includes(node.role)||
+    node.id[1]==='button'&&node.role==='button'));
+ const focused=controls.filter(node=>node.focused);
+ const label=text=>!/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(text)?text.trim():'';
+ const title=label(root.name),current=focused.length===1?label(focused[0].name):'';
+ const sameLabel=current?controls.filter(node=>label(node.name)===current):[];
+ dialogFocusAnnouncement=announce&&title&&current?
+   `${title}: ${current}${sameLabel.length>1?` (${sameLabel.indexOf(focused[0])+1} of ${sameLabel.length})`:''}`:'';
+ announceDialogFocus();
 }
 // The painted dropdown is a read-only menu. Reader focus is local; host-current,
 // disabled and checked states are separate facts and never authorize activation.
@@ -704,6 +726,7 @@ function connect(){
    }else if(message.type==='connection'){
      if(!message.connected||message.attachment!=null&&message.attachment!==peerAttachment){
        retireClipboardPreview();clearClipboardRequest();
+       clearDialogFocus();
        if(frame?.semanticSource?.help)clearSource();
      }
      transportConnected=message.connected;peerAttachment=message.attachment??peerAttachment;ready=message.connected&&glyphs.size>0&&(!sessionFrontend||hasFrame);if(!message.connected){closeInference();platformSent=false;attachmentEpoch++;if(!message.switching){clearSidebar();clearDialog();clearMenu();clearSource();images.clear();}dirty=true;}status.textContent=message.message|| (ready?'Connected':'Reconnecting…');publishFrontend();
@@ -717,7 +740,7 @@ function connect(){
      const changedMode=Object.hasOwn(message,'mode')&&mode!==message.mode;
      frame={...frame,...message};updateTitle();unsaved=frame.dirty;guardLeave();[cols,lines]=frame.size;mode=frame.mode||3;clipboard=frame.selection??'';
      if(composition&&composition.focus!==compositionFocus())retireComposition();
-     if(Object.hasOwn(message,'semanticDialog'))receiveDialog(message.semanticDialog);
+     if(Object.hasOwn(message,'semanticDialog'))receiveDialog(message.semanticDialog,!sessionFrontend||transportConnected===true);
      else if(message.reset)clearDialog();
      if(Object.hasOwn(message,'semanticMenu'))receiveMenu(message.semanticMenu);
      else if(message.reset)clearMenu();

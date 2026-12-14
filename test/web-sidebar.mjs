@@ -22,6 +22,11 @@ class Element {
 }
 const sidebarAccess=new Element(),dialogAccess=new Element(),menuAccess=new Element(),imageAccess=new Element(),sourceAccess=new Element(),sourceText=new Element('textarea'),document={activeElement:{},createElement:tag=>new Element(tag)};
 const helpAnnouncements=[];
+const dialogAnnouncements=[],editorInput=new Element('textarea');
+const dialogFocusStatus={
+ get textContent(){return dialogAnnouncements.at(-1)??'';},
+ set textContent(value){dialogAnnouncements.push(value);}
+};
 const helpLinkStatus={
  get textContent(){return helpAnnouncements.at(-1)??'';},
  set textContent(value){helpAnnouncements.push(value);}
@@ -31,9 +36,10 @@ assert.match(fs.readFileSync('assets/web/index.html','utf8'),/id="semantic-sideb
 sidebarAccess.setAttribute('role','tree');sidebarAccess.hidden=true;
 assert.match(fs.readFileSync('assets/web/index.html','utf8'),/id="semantic-menu"[^>]*role="menu"/);
 assert.match(fs.readFileSync('assets/web/index.html','utf8'),/id="help-link-status"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
+assert.match(fs.readFileSync('assets/web/index.html','utf8'),/id="dialog-focus-status"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
 menuAccess.setAttribute('role','menu');menuAccess.hidden=true;
 const packets=[];
-const context=vm.createContext({sidebarAccess,dialogAccess,menuAccess,imageAccess,sourceAccess,sourceText,helpLinkStatus,document,status:{textContent:''},cols:80,lines:25,send:packet=>packets.push(packet)});
+const context=vm.createContext({sidebarAccess,dialogAccess,dialogFocusStatus,menuAccess,imageAccess,sourceAccess,sourceText,helpLinkStatus,document,input:editorInput,status:{textContent:''},cols:80,lines:25,send:packet=>packets.push(packet)});
 vm.runInContext(source.slice(start,source.indexOf('// Authorized download bytes',start)),context);
 const token='a'.repeat(48),id=name=>['tree',token,name];
 const root={id:['sidebar'],parent:null,role:'tree',name:'Sidebar',bounds:null,selected:false,focused:false,expanded:null,loading:false,childrenKnown:1,moreChildren:false,index:null,generation:1,level:0,posInSet:0,setSize:1};
@@ -91,6 +97,7 @@ function checkCovered(covered){
 const priorFocus=document.activeElement;
 dialog(modal);assert.equal(dialogAccess.hidden,false);assert.equal(document.activeElement,priorFocus);
 assert.equal(dialogAccess.getAttribute('aria-label'),dialogRoot.name);
+assert.deepEqual(dialogAnnouncements,[]);
 assert.equal(dialogItems()[0].value,field.value);assert.equal(dialogItems()[0].readOnly,true);assert.equal(dialogItems()[0].tabIndex,-1);
 assert.match(dialogItems()[0].getAttribute('aria-description'),/Focused in editor/);
 assert.equal(dialogItems()[1].getAttribute('aria-checked'),'true');assert.equal(dialogItems()[2].getAttribute('role'),'button');
@@ -108,15 +115,36 @@ dialog({...modal,nodes:[dialogRoot,{...combo,value:'UTF-16'}, {...option,name:'U
 assert.equal(dialogItems()[0],comboWrapper);assert.equal(comboWrapper.children[0],readingCombo);assert.equal(document.activeElement,readingCombo);
 assert.equal(readingCombo.value,'UTF-16');assert.equal(comboWrapper.children[1].children[0].getAttribute('aria-selected'),'false');
 
+document.activeElement=editorInput;editorInput.events.get('focus')();
+assert.equal(dialogFocusStatus.textContent,`${dialogRoot.name}: ${combo.name}`);
+const sameLabel={...field,id:['dialog','field','1'],focused:false};
+const twoFields=[dialogRoot,field,sameLabel,{...button,value:'private button value'}];
+dialog({...modal,nodes:twoFields});
+assert.equal(dialogFocusStatus.textContent,`${dialogRoot.name}: ${field.name} (1 of 2)`);
+const announcementsBeforeTyping=dialogAnnouncements.length;
+dialog({...modal,nodes:[dialogRoot,{...field,value:'private text while typing'},sameLabel,button]});
+assert.equal(dialogAnnouncements.length,announcementsBeforeTyping);
+dialog({...modal,nodes:[dialogRoot,{...field,focused:false},{...sameLabel,focused:true},button]});
+assert.equal(dialogFocusStatus.textContent,`${dialogRoot.name}: ${field.name} (2 of 2)`);
+dialog({...modal,nodes:[dialogRoot,{...field,focused:false},sameLabel,{...button,value:'private button value',focused:true}]});
+assert.equal(dialogFocusStatus.textContent,`${dialogRoot.name}: ${button.name}`);
+document.activeElement=dialogAccess;editorInput.events.get('blur')();
+assert.equal(dialogFocusStatus.textContent,'');
+dialog(modal);assert.equal(dialogFocusStatus.textContent,'');
+document.activeElement=editorInput;editorInput.events.get('focus')();
+assert.equal(dialogFocusStatus.textContent,`${dialogRoot.name}: ${field.name}`);
+
 dialog({...modal,nodes:[]});assert.equal(dialogAccess.hidden,true);assert.equal(dialogItems().length,0);
+assert.equal(dialogFocusStatus.textContent,'');
 checkCovered(true); // A private current modal still covers the underlying surface.
-dialog({present:false,readOnly:true,truncated:false,nodes:[]});checkCovered(false);
+dialog(modal);dialog({present:false,readOnly:true,truncated:false,nodes:[]});checkCovered(false);
+assert.equal(dialogFocusStatus.textContent,'');
 for(const invalid of [
  {...modal,readOnly:false},{...modal,present:false}, {...modal,nodes:[dialogRoot,{...field,id:['dialog','field',0]}]}, {...modal,nodes:[dialogRoot,{...field,value:'x'.repeat(2049)}]},
  {...modal,nodes:[dialogRoot,{...field,name:'x'.repeat(257)}]}, {...modal,nodes:[dialogRoot,{...field,bounds:[79,2,2,1]}]},
  {...modal,nodes:[dialogRoot,{...field,parent:field.id}]},
  {...modal,nodes:[dialogRoot,...Array.from({length:17},(_,i)=>({...field,id:['dialog','field',String(i)],value:'x'.repeat(2048)}))]}, {...modal,nodes:Array(257).fill(dialogRoot)},
-]){dialog(modal);assert.throws(()=>dialog(invalid),/Invalid dialog/);assert.equal(dialogAccess.hidden,true);assert.equal(dialogItems().length,0);}
+]){dialog(modal);assert.throws(()=>dialog(invalid),/Invalid dialog/);assert.equal(dialogAccess.hidden,true);assert.equal(dialogItems().length,0);assert.equal(dialogFocusStatus.textContent,'');}
 assert.equal(packets.length,0);
 // Use the production socket/frame merger to exercise delta, reset and reconnect invalidation.
 const sockets=[],noOp=()=>{};
@@ -211,17 +239,22 @@ assert.equal(sidebarAccess.hidden,true);assert.equal(sourceText.value,'');
 await message({type:'frame',rows:[],semanticSidebar:snapshot,semanticSource:excerpt});sockets.at(-1).close();assert.equal(sidebarAccess.hidden,true);assert.equal(sourceText.value,'');
 vm.runInContext('connect()',context);
 await message({type:'frame',size:[80,25],rows:[],semanticSidebar:snapshot,semanticSource:excerpt});assert.equal(sidebarAccess.hidden,false);
+document.activeElement=editorInput;editorInput.events.get('focus')();
 await message({type:'frame',rows:[],semanticDialog:modal,semanticSource:excerpt});assert.equal(dialogAccess.hidden,false);assert.equal(sourceText.value,'');
 assert.equal(sourceAccess.hidden,true);assert.equal(sourceAccess.getAttribute('aria-hidden'),'true');
+assert.equal(dialogFocusStatus.textContent,`${dialogRoot.name}: ${field.name}`);
 await message({type:'frame',rows:[]});assert.equal(dialogAccess.hidden,false); // Omitted metadata retains the complete snapshot.
+assert.equal(dialogFocusStatus.textContent,`${dialogRoot.name}: ${field.name}`);
 await message({type:'frame',rows:[],semanticDialog:{...modal,nodes:[]},semanticSource:excerpt});assert.equal(sourceText.value,''); // Private modals also cover source text.
+assert.equal(dialogFocusStatus.textContent,'');
 await message({type:'frame',rows:[],semanticSource:excerpt});assert.equal(dialogAccess.hidden,true);assert.equal(sourceAccess.hidden,true);assert.equal(sourceText.value,'');
 await message({type:'frame',rows:[],semanticDialog:{present:false,readOnly:true,truncated:false,nodes:[]}});assert.equal(dialogAccess.hidden,true);assert.equal(sourceText.value,'');
 await message({type:'frame',rows:[],semanticSource:excerpt});assert.equal(sourceAccess.hidden,false); // A dismissed modal requires a fresh source snapshot.
-await message({type:'frame',rows:[],semanticDialog:modal});await message({type:'frame',rows:[],reset:true});assert.equal(dialogAccess.hidden,true);
-await message({type:'frame',rows:[],semanticDialog:modal});await message({type:'assets',glyphs:[]});assert.equal(dialogAccess.hidden,true);
-await message({type:'frame',rows:[],semanticDialog:modal});await message({type:'connection',connected:false});assert.equal(dialogAccess.hidden,true);
-await message({type:'frame',rows:[],semanticDialog:modal});sockets.at(-1).close();assert.equal(dialogAccess.hidden,true);
+for(const teardown of [{type:'frame',rows:[],reset:true},{type:'assets',glyphs:[]},{type:'connection',connected:false}]){
+ await message({type:'frame',rows:[],semanticDialog:modal});assert.equal(dialogFocusStatus.textContent,`${dialogRoot.name}: ${field.name}`);
+ await message(teardown);assert.equal(dialogAccess.hidden,true);assert.equal(dialogFocusStatus.textContent,'');
+}
+await message({type:'frame',rows:[],semanticDialog:modal});sockets.at(-1).close();assert.equal(dialogAccess.hidden,true);assert.equal(dialogFocusStatus.textContent,'');
 assert.ok(packets.every(packet=>['frontend','theme'].includes(packet.type))); // Projection handling emits no actions.
 console.log('Browser sidebar/dialog/source semantics, read-only reading, scalar and viewport bounds, focus and connection lifecycle checks passed');
 
