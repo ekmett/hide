@@ -63,9 +63,10 @@ exit. Editing files does not require HLS, THC or an agent provider.
 Click menu names or use F10, arrows and Enter; Escape cancels. Function keys may
 need Fn/Globe. The [editing guide](docs/editing.md) lists platform shortcuts.
 
-F1 opens the bundled [editor guide](docs/README.md). In Help, press **Tab** or
-**Shift+Tab** to select a link and **Enter** to open it. Press **F6** or choose
-**Window > Next** to return to your editor windows.
+Press **F1** or choose **Help > Contents** to open the bundled
+[editor guide](docs/README.md). In Help, press **Tab** or **Shift+Tab** to select
+a link and **Enter** to open it. Press **F6** or choose **Window > Next** to return
+to your editor windows.
 
 ## Editing
 

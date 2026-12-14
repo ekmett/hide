@@ -48,10 +48,11 @@ loading state come from the same prepared rows as the editor frame. Scrolling
 includes the ancestors needed to describe the visible rows. Bounds follow
 window movement, display scale and clipping.
 
-Modal dialogs expose their visible labels, allowed field values, choices and
-editor focus. Opening a dialog hides the underlying sidebar, image descriptions
-and text excerpt from accessibility until it closes. Use your accessibility
-tools to read these controls and the editor's normal controls to change them.
+The browser and native macOS expose visible dialog labels, allowed field values,
+choices, and editor focus. In the browser, the screen reader can announce the
+focused control's label while the editor input has keyboard focus. Opening a
+dialog hides the sidebar, image descriptions, and text excerpt from accessibility
+until it closes. Use the editor's normal controls to change dialog fields.
 
 The browser and native macOS frontends also expose a read-only excerpt of the
 focused source or Help view. In the browser, look for the **Visible source** or
@@ -68,7 +69,7 @@ can announce a selection change when the full link label fits in the excerpt.
 Use the editor keyboard controls to follow the link. **Help > Back** restores the
 previous page, selection and scroll position. Its default shortcut is **Alt+Left**.
 Help keeps up to four previous pages within its history size limit.
-**F1** opens Contents and starts a new Help history.
+Press **F1** or choose **Help > Contents** to start a new Help history.
 
 On native Linux and Windows builds, the optional `accesskit` flag enables
 read-only painted menus and visible Help excerpts through AT-SPI and UI

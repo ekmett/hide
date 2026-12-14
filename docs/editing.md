@@ -42,8 +42,8 @@ You can edit and save without HLS, a project compiler or an agent provider.
    detach and return later.
 
 Click menu names, or press F10 and use the arrows and Enter. Escape cancels a
-menu or dialog. F1 opens Help. Press F6 to cycle back to your source window,
-or click it.
+menu or dialog. Press **F1** or choose **Help > Contents** to open Help. Press
+**F6** to cycle back to your source window, or click it.
 On some keyboards, function keys need Fn/Globe. Menu actions remain available
 when the operating system or browser reserves a shortcut.
 
@@ -150,7 +150,8 @@ the selected directory; it does not require a build or a Cabal plan.
 
 ## Documentation and links
 
-**F1** opens the bundled [editor guide](README.md). Click a colored link such as
+Press **F1** or choose **Help > Contents** to open the bundled
+[editor guide](README.md). Click a colored link such as
 **Install hide** to open that Markdown document in Help. Press **Tab** or
 **Shift+Tab** to select the next or previous link in Help and **Enter** to open
 it. Relative links follow from the document you are reading, including links

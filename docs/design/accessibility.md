@@ -375,9 +375,9 @@ The **NixOS / installed editor** CI job runs `nix flake check`, which executes
 both AT-SPI clients in `nix/check.nix`. The default client checks the SDL C
 fixture's menu and Help snapshots. The `HIDE_ATSPI_EDITOR=1` client launches the
 installed Haskell editor on a software Vulkan driver. It inspects the File menu,
-then opens F1 Help and checks that Tab updates the selected link description on
-the retained excerpt. F10 retires the Help element, and Escape restores the
-excerpt and selected link. The client also checks clean session exit.
+then opens **Help > Contents** and checks that Tab updates the selected link
+description on the retained excerpt. F10 retires the Help element, and Escape
+restores the excerpt and selected link. The client also checks clean session exit.
 
 The fixtures exercise X11 at scale one. Orca usability, Wayland global
 positioning, high-DPI geometry, source text, dialog/sidebar adapters, editing

@@ -94,8 +94,9 @@ to integrate a different transport into the editor.
 2. Open **Tools > Conversation**, enter “Reply with ready,” and press **Enter**.
    Wait for the reply to finish. This checks that the editor can start the
    provider, open a session and receive its answer.
-3. With the primary conversation focused, open **Tools > Resume session…** and
-   submit the saved ID shown in the form. If the provider supports history
+3. If your provider supports session load or resume, you can also test
+   **Tools > Resume session…**. Open it with the primary conversation focused
+   and submit the saved ID shown in the form. If the provider supports history
    loading, look for the exchange marked as provider history. With a resume-only
    provider, send a follow-up to check that the session continues.
 
