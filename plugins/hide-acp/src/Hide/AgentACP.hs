@@ -250,13 +250,22 @@ cancelPrompt runtime sid=do
 configure :: Runtime -> Text -> Value -> [(Text,Text)] -> IO (Either Text Capabilities)
 configure runtime sid initialized settings=(withMVar (serial runtime) $ \_ -> safely $ do
   unless (length settings<=2 && length settings==M.size (M.fromList settings)) (raise "Choose at most one model and effort setting.")
-  forM_ settings $ \(ident,value)->do
-    available<-configChoices . parseCapabilities Null <$> readIORef (configuration runtime)
-    unless (length [() | choice<-available,configId choice==ident,value `elem` map fst (configValues choice)]==1)
-      (raise "Requested configuration value is not advertised by this provider.")
-    result<-rpc runtime (Just 30000000) "session/set_config_option" (object ["sessionId" .= sid,"configId" .= ident,"value" .= value])
-    either (\err->close runtime >> raise err) (const (pure ())) result
-  readIORef (configuration runtime) >>= publicCapabilities runtime initialized) `onException` close runtime
+  let choices snapshot ident=filter ((==ident) . configId) (configChoices (parseCapabilities Null snapshot))
+      confirms snapshot (ident,value)=case choices snapshot ident of
+        [choice]->configCurrent choice==value
+        _->False
+      unconfirmed="The ACP provider did not confirm the requested configuration."
+  forM_ settings $ \setting@(ident,value)->do
+    snapshot<-readIORef (configuration runtime)
+    case choices snapshot ident of
+      [choice] | value `elem` map fst (configValues choice)->unless (configCurrent choice==value) $ do
+        result<-rpc runtime (Just 30000000) "session/set_config_option" (object ["sessionId" .= sid,"configId" .= ident,"value" .= value])
+        acknowledged<-either (\err->close runtime >> raise err) pure result
+        unless (confirms acknowledged setting) (raise unconfirmed)
+      _->raise "Requested configuration value is not advertised by this provider."
+  snapshot<-readIORef (configuration runtime)
+  unless (all (confirms snapshot) settings) (raise unconfirmed)
+  publicCapabilities runtime initialized snapshot) `onException` close runtime
 
 steer :: Runtime -> Text -> Bool -> ProviderTurnId -> HubMessage -> [Text] -> ProviderSubmission -> IO (Either Text ())
 steer runtime sid supported turn message extra submission=steerBlocks runtime sid supported turn
@@ -400,7 +409,7 @@ pump runtime=do
           Just "agent_message_chunk"->chunk "output" update
           Just "agent_thought_chunk"->chunk "thought" update
           Just "user_message_chunk"->chunk "user" update
-          Just "config_option_update"->writeIORef (configuration runtime) update >> publishCapabilities runtime
+          Just "config_option_update"->when (configurationSnapshot update) (publishConfiguration runtime update)
           _->do
             keys<-privateKeys runtime
             let redact text=foldr (\key->T.replace key "[private]") text keys
@@ -442,17 +451,19 @@ pump runtime=do
               writeIORef (configuration runtime) value
           _->pure ()
         _->pure ()
-      when (method=="session/set_config_option") $ case result of
-        Right value | field "configOptions" value/=(Nothing::Maybe [Value])->do
-          writeIORef (configuration runtime) value
-          publishCapabilities runtime
-        _->pure ()
-      evaluate $ force $ case result of
+      completed<-case result of
         Left rpcFailure
           | openingSession && field "code" rpcFailure==Just (-32000::Int)->
-              Left "ACP provider requires authentication. Sign in using the agent's own tools on the host running Hide, then retry."
-          | otherwise->Left "ACP request failed."
-        Right response->Right response
+              pure (Left "ACP provider requires authentication. Sign in using the agent's own tools on the host running Hide, then retry.")
+          | otherwise->pure (Left "ACP request failed.")
+        Right response | method=="session/set_config_option"->Right <$> case response of
+          -- Snapshot the configuration before waking the waiter. A provider
+          -- can send the authoritative options in an update before its ack.
+          Object fields | not (KM.member "configOptions" fields)->readIORef (configuration runtime)
+          _ | configurationSnapshot response->publishConfiguration runtime response >> pure response
+          _->pure Null
+        Right response->pure (Right response)
+      evaluate (force completed)
     chunk kind update=case field "content" update of
       Just content | field "type" content==Just ("text"::Text),Just text<-field "text" content->do
         keys<-privateKeys runtime
@@ -522,11 +533,24 @@ publicCapabilities runtime initialized value=do
   keys<-privateKeys runtime
   pure (filterPrivateCapabilities keys (parseCapabilities initialized value))
 
-publishCapabilities :: Runtime -> IO ()
-publishCapabilities runtime=do
+-- Unsupported option types remain allowed in the snapshot. Reject malformed
+-- entries rather than clearing already-known settings on a bad update.
+configurationSnapshot :: Value -> Bool
+configurationSnapshot value=case field "configOptions" value :: Maybe [Value] of
+  Just choices->all valid choices
+  Nothing->False
+  where
+    valid choice=case (field "id" choice,field "type" choice) of
+      (Just ident,Just kind) | not (T.null ident) && not (T.null kind)->
+        kind/="select" || (field "currentValue" choice/=(Nothing::Maybe Text) &&
+          field "options" choice/=(Nothing::Maybe [Value]))
+      _->False
+
+publishConfiguration :: Runtime -> Value -> IO ()
+publishConfiguration runtime snapshot=do
+  writeIORef (configuration runtime) snapshot
   initialized<-readIORef (initializeInfo runtime)
-  value<-readIORef (configuration runtime)
-  publicCapabilities runtime initialized value >>= publish runtime . ProviderCapabilities
+  publicCapabilities runtime initialized snapshot >>= publish runtime . ProviderCapabilities
 
 privateKeys :: Runtime -> IO [Text]
 privateKeys runtime=do

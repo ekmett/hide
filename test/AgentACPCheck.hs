@@ -207,6 +207,24 @@ checks=bracket temporary removePathForcibly $ \root -> do
     check "stopped provider rejects new work" . maybe False (const True) =<< timeout 2000000 (driverStop running)
     stopped<-deliver running (prompt "ordinary")
     check "stopped provider does not hang on requests" (case stopped of Left _->True; _->False)
+  forM_ ["empty","unchanged","malformed","update","dependent"] $ \mode->do
+    let configuredLaunch=launch {environment=("CONFIG_RESPONSE",mode):environment launch}
+    configured<-startChild configuredLaunch [] "" denyPermission request emit >>= right "start configuration fixture"
+    bracket (pure configured) driverStop $ \running->do
+      let settings=[("model-id","model-b")]++[("effort-id","high") | mode=="dependent"]
+      result<-driverConfigure running settings
+      case mode of
+        "update"->check "a config update before an empty acknowledgement confirms the requested value"
+          (case result of Right caps->map configCurrent (configChoices caps)==["model-b","low"]; _->False)
+        _->do
+          check ("unconfirmed configuration is reported for "++mode)
+            (case result of Left err->err=="The ACP provider did not confirm the requested configuration."; _->False)
+          retained<-driverConfigure running [] >>= right "read retained configuration"
+          let effort=if mode=="dependent" then "high" else "low"
+          check ("failed configuration preserves the last authoritative settings for "++mode)
+            (map configCurrent (configChoices retained)==["model-a",effort])
+          _<-deliver running (prompt "ordinary") >>= right "unconfirmed configuration keeps the provider usable"
+          pure ()
   -- Primary input retains the editor's domain; child coordination messages keep
   -- their smaller public bound. Use real admission/reply receipts here as well:
   -- cancelling an old completed turn must not touch the next active prompt.
@@ -464,7 +482,18 @@ fixture=unlines
   , "  if 'withhold' in text: continue"
   , "  outcome='promptRequired' if 'idle-race' in text else 'startedNewTurn' if 'legacy' in text else 'injected'; reply(i,{'outcome':outcome})"
   , "  if outcome=='injected': reply(active,{'stopReason':'end_turn'})"
-  , " elif method=='session/set_config_option': selected[p['configId']]=p['value']; reply(i,{'configOptions':options()})"
+  , " elif method=='session/set_config_option':"
+  , "  mode=os.environ.get('CONFIG_RESPONSE')"
+  , "  if mode=='empty': reply(i,{})"
+  , "  elif mode=='unchanged': reply(i,{'configOptions':options()})"
+  , "  elif mode=='malformed':"
+  , "   update({'sessionUpdate':'config_option_update','configOptions':[{}]}); reply(i,{'configOptions':[{}]})"
+  , "  elif mode=='update':"
+  , "   selected[p['configId']]=p['value']; update({'sessionUpdate':'config_option_update','configOptions':options()}); reply(i,{})"
+  , "  else:"
+  , "   selected[p['configId']]=p['value']"
+  , "   if mode=='dependent' and p['configId']=='effort-id': selected['model-id']='model-a'"
+  , "   reply(i,{'configOptions':options()})"
   , " elif method=='session/prompt':"
   , "  active=i; text=p['prompt'][-1]['text']"
   , "  if 'disconnect' in text: sys.exit(0)"
