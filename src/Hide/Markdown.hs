@@ -215,10 +215,23 @@ shift offset block=case block of
 normalizeProse :: Styled -> Styled
 normalizeProse=intercalate [("\n",Plain,Nothing)] . map normalizeLine . rows
   where
-    normalizeLine=compactRuns . intercalate [(" ",Plain,Nothing)] . wordsOf . boundedParts
-    wordsOf pending=case dropWhile whitespace pending of
+    normalizeLine line=case proseWords line of
       []->[]
-      remaining->let (word,rest)=break whitespace remaining in concat word:wordsOf rest
+      (_,first):rest->compactRuns (first++concat [(" ",style,Nothing):word | (style,word)<-rest])
+
+-- The canonical and displayed blank both retain link ownership when all the
+-- whitespace between two words belongs to the same link. Ordinary whitespace
+-- between separate links stays unlinked, even if their destinations match.
+proseWords :: Styled -> [(Style,Styled)]
+proseWords = wordsOf . boundedParts
+  where
+    wordsOf pending=case span whitespace pending of
+      (_,[])->[]
+      (gap,remaining)->let (word,rest)=break whitespace remaining
+                       in (gapStyle (concat gap),compactRuns (concat word)):wordsOf rest
+    gapStyle gap=case linkSpans (plainRuns gap) of
+      [(0,end,target)] | end==lengthOf gap->LinkStyle target Plain
+      _->Plain
     whitespace part=all (\(text,_,_)->T.all isSpace text) part && all (\(_,style,_)->styleOverflowExtent style==Nothing) part
 
 -- | Return borrowed styled runs and half-open scalar-offset shell spans.
@@ -226,10 +239,16 @@ normalizeProse=intercalate [("\n",Plain,Nothing)] . map normalizeLine . rows
 -- expansion and padding. Offsets count characters, not terminal cells.
 renderMarkdownWithShellBlocks :: Int -> T.Text -> (StyledText,[(Int,Int,T.Text,T.Text)])
 renderMarkdownWithShellBlocks requested source =
-  (compactStyled (plainRuns (intercalate [("\n",Plain,Nothing)] (map fst rendered))), reverse (snd (foldl collect (0,[]) rendered)))
+  (compactStyled (joinRows (map fst rendered)), reverse (snd (foldl collect (0,[]) rendered)))
   where
     Markdown parsed=parseMarkdown source
     rendered=concatMap (\(MarkdownBlock block _ gap)->render False (max 1 requested) (Blocks ([block]++[Gap | gap]))) parsed
+    joinRows []=[]
+    joinRows [row]=plainRuns row
+    joinRows (row:rest)=appendRow row (joinRows rest)
+    appendRow [("",style@LinkStyle{},Nothing)] rest=("\n",style):rest
+    appendRow ((value,style,_):row) rest=(value,style):appendRow row rest
+    appendRow [] rest=("\n",Plain):rest
     collect (offset,found) (chars,payload)=
       let end=offset+lengthOf chars
           next=case payload of
@@ -329,23 +348,23 @@ stripFinalNewline chars=case reverse chars of
   _->chars
 
 wrapWords :: Bool -> Int -> Styled -> [Styled]
-wrapWords wide width = go 0 [] . map (\word->(word,columns wide word)) . wordsOf . boundedParts
+wrapWords wide width = go 0 [] . map (\(space,word)->(space,word,columns wide word)) . proseWords
   where
     -- Word splitting removes tabs; advances compose with the inserted one-cell
     -- blank. Carry the accepted width instead of segmenting the row again.
     go !_ current [] = [current]
-    go !_ [] ((word,advance):rest)
+    go !_ [] ((_,word,advance):rest)
       | advance > width =
           let parts=wrapExact wide width word; final=last parts
           in init parts ++ go (columns wide final) final rest
       | otherwise = go advance word rest
-    go !col current remaining@((word,advance):rest)
-      | col + 1 + advance <= width = go (col+1+advance) (current ++ [(" ",Plain,between current word)] ++ word) rest
-      | otherwise = current : go 0 [] remaining
-    wordsOf pending=case dropWhile whitespace pending of
-      []->[]
-      remaining->let (word,rest)=break whitespace remaining in compactRuns (concat word):wordsOf rest
-    whitespace part=all (\(text,_,_)->T.all isSpace text) part && all (\(_,style,_)->styleOverflowExtent style==Nothing) part
+    go !col current remaining@((space,word,advance):rest)
+      | col + 1 + advance <= width = go (col+1+advance) (current ++ [(" ",space,between current word)] ++ word) rest
+      | otherwise = markBreak space current : go 0 [] remaining
+    -- The plain-text rendering replaces this zero-width marker with the row
+    -- separator. The mapped layout leaves it outside both rows' source ranges.
+    markBreak style@LinkStyle{} current=current++[("",style,Nothing)]
+    markBreak _ current=current
 
 -- Canonical prose has one space between words. Its rendered blank retains that
 -- source interval; the same interval is merely absent at a soft row boundary.

@@ -25,6 +25,12 @@ checks = do
       styled = renderMarkdown 80 "# Heading\n\nSome *emphasis* and **strong** with `code`."
   check "headings and inline markup render with styles" (text 80 "# Heading" == "Heading" && contains 'H' (SectionStyle 1 (BoldStyle (Heading 1))) styled && contains 'e' (ItalicStyle Constructor) styled && contains 's' (BoldStyle Keyword) styled && contains 'c' Literal styled)
   check "links retain destination metadata and decode entities" (text 80 "[docs][ref] &amp; &#955;\n\n[ref]: https://example.test/a" == "docs & λ" && linkSpans (renderMarkdown 80 "[docs](https://example.test/a)")==[(0,4,"https://example.test/a")])
+  let linkedWords="[first link](same) [next link](same)"
+  check "linked spaces retain the complete label without joining adjacent links to the same destination"
+    (linkSpans (renderMarkdown 80 linkedWords)==[(0,10,"same"),(11,20,"same")])
+  check "a soft wrap within a link retains its span while a wrap between links keeps them separate"
+    (text 5 linkedWords=="first\nlink\nnext\nlink" &&
+      linkSpans (renderMarkdown 5 linkedWords)==[(0,10,"same"),(11,20,"same")])
   check "escapes are parsed by CommonMark" (text 80 "\\*literal\\*" == "*literal*")
   check "ordered, nested lists and quotes render" ("3. one\n4. two\n   • nested" `T.isInfixOf` text 80 "3. one\n4. two\n   - nested" && text 80 "> quote" == "> quote")
   let haskell = renderMarkdown 80 "```haskell\nmodule X where\nx = 42\n```"

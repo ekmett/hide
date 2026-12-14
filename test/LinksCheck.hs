@@ -89,6 +89,16 @@ checks=bracket temporary removePathForcibly $ \root->do
       (case openedLink lastLink of [FollowLink _ "docs/install.md#linux-fonts"]->True; _->False) &&
       null backEffects && caretAt backToFirst==caretAt firstLink && caretAt backWrap==caretAt lastLink &&
       caretAt forwardWrap==caretAt firstLink)
+  wrapped<-prepareMarkdown 5 keyboardPath "" "[first link](same) [next link](same)"
+  let (wrappedHelp,_)=applyLink wrapped d
+      (wrappedFirst,_)=handleEvent tab wrappedHelp
+      (wrappedNext,_)=handleEvent tab wrappedFirst
+      (wrappedAgain,_)=handleEvent tab wrappedNext
+      selected state=selection <$> activeWindow state
+  check "Help treats each wrapped multiword link as one Tab stop even when destinations match"
+    (selected wrappedFirst==Just (Selection 10 0) &&
+      selected wrappedNext==Just (Selection 20 11) &&
+      selected wrappedAgain==selected wrappedFirst)
   case openedLink lastLink of
     [FollowLink origin target]->do
       check "Enter captures the current Help document and attachment"
