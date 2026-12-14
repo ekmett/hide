@@ -16,9 +16,10 @@ from the conversation's project directory. Right-click a linked image and choose
 
 Install and authenticate an Agent Client Protocol (ACP) provider that runs
 over standard input and output. This can be the agent's own executable in ACP
-mode or a separate adapter. In **Options > Agents**, enter the executable,
-its arguments as a JSON array and environment overrides as a JSON object.
-Select **OK** and look for **Agent configuration saved** in the status bar.
+mode or a separate adapter. With one launch, **Options > Agents…** opens its
+private **Agent launch** form. Enter a **Name**, the **Executable**, **Arguments** as
+a JSON array of strings, and **Environment** overrides as a JSON object with
+string values. Select **Save**.
 The editor launches the executable directly, with one process argument per
 array item.
 
@@ -27,6 +28,7 @@ For Codex, install the published
 
 | Field | Value |
 | --- | --- |
+| Name | `Codex` |
 | Executable | `codex-acp` |
 | Arguments | `[]` |
 | Environment | `{}` |
@@ -36,22 +38,28 @@ The adapter version exercised with the editor is
 select an existing Codex executable. Provider installation, authentication and
 model access are separate from the editor.
 
-Settings remain in the user's legacy `thc-edit` configuration directory. In a remote
-session, configure the provider on the remote host, where it runs beside the
-project.
+Launches are saved on the editor host. In a remote session, configure the
+provider on the remote host, where it runs beside the project.
+[ACP launch configuration](configuration.md#acp-launches)
 
 ### Use another ACP agent
 
 Install and authenticate that agent's ACP stdio executable or adapter on the
-host running hide. Use the adapter's documented ACP command in **Options > Agents**.
+host running hide. Use the adapter's documented ACP command in **Options > Agents…**.
 Set **Executable** to the program's absolute path or a command on the editor
 host's `PATH`. Put each ACP flag or argument in its own JSON string under
 **Arguments**. Use `[]` when the program needs no arguments, and `{}` for
 **Environment** when it needs no overrides.
 
+Save under a new name to keep the previous launch, or save under the same
+name to update it. With multiple saved launches, **Options > Agents…** lists
+their names and **Edit current launch…**. Select a name and choose **Continue**
+to switch to that launch. To edit a saved launch, switch to it first, then
+reopen **Options > Agents…** and choose **Edit current launch…**.
+
 To switch providers after chatting, let the active reply finish or use
-**Tools > Cancel reply** before saving the new settings. Saving disconnects
-the primary conversation from its current provider session. Choose
+**Tools > Cancel reply** before changing the launch. Changing the launch
+disconnects the primary conversation from its current provider session. Choose
 **Tools > New conversation** to start with an empty transcript and send a query
 using the newly configured provider.
 
@@ -243,6 +251,10 @@ editor session selected by `--resume`.
 Resumption uses capabilities advertised by the provider. Transcript replay
 requires provider support for loading the conversation; a provider that only
 resumes may continue the session without replaying its earlier messages.
+The editor uses the launch recorded for the provider session. Resuming leaves
+the default launch in place. If the resumed settings have no matching saved
+launch, editing them opens a **Save As** form with a blank **Name**. Saving
+those settings under a name retains the resumed provider session's identity.
 If resumption fails or is cancelled, the existing transcript and unsent draft
 remain available. Send a query to open a new provider session.
 

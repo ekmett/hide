@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
+{-# LANGUAGE OverloadedStrings #-}
 -- | Module      : Hide.Plugin.ConversationSession
 -- Copyright   : (c) Edward Kmett 2026
 -- License     : BSD-2-Clause OR Apache-2.0
@@ -11,11 +12,13 @@
 -- request grants no authority: the host rechecks idle state and the original
 -- provider/configuration before retiring or starting any provider resources.
 module Hide.Plugin.ConversationSession
-  ( ConversationTarget(..), ConversationOperationTarget(..), ContextScope(..)
+  ( ConversationTarget(..), ConversationOperationTarget(..), ContextScope(..), ProviderSelection(..), agentLaunchName
   , ConversationRequest(..)
   ) where
 
 import Data.Text (Text)
+import qualified Data.Text as T
+import Data.Char (isControl)
 import Hide.Plugin.Provider (ProviderLaunch)
 
 -- | Immutable admission input captured at the human menu invocation. New selects
@@ -36,7 +39,18 @@ data ContextScope = GlobalContext | ProjectContext deriving (Eq,Show)
 -- the original owner and idle state.
 data ConversationOperationTarget receipt = ConversationOperationTarget
   { operationReceipt :: !receipt, operationProvider :: !ProviderLaunch
+  , operationProviderName :: !(Maybe Text), operationProviderNames :: ![Text]
+  , operationProviderRetry :: !Bool
   , operationConfigurable :: !Bool }
+
+data ProviderSelection = SelectProvider !Text | SaveProvider !Text !ProviderLaunch
+  deriving Eq
+
+agentLaunchName :: Text -> Either Text Text
+agentLaunchName input
+  | T.null name || T.length name>80 || T.any isControl name=Left "Enter a launch name of 1–80 characters without control characters."
+  | otherwise=Right name
+  where name=T.strip input
 
 -- | Closed lifecycle operations; the receipt cannot be supplied through JSON.
 -- Resume carries a validated nonempty, trimmed ID. The host owns provider
@@ -45,7 +59,7 @@ data ConversationRequest receipt
   = NewConversation !receipt
   | ResumeConversation !receipt !Text
   | OpenConversation !receipt
-  | ConfigureConversation !receipt !ProviderLaunch
+  | ConfigureConversation !receipt !ProviderSelection
   | OpenConversationContext !receipt !ContextScope
   | CopyRawConversation !receipt
   deriving Eq

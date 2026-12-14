@@ -171,6 +171,7 @@ library
   other-modules:
       Hide.ConversationBody
     , Hide.ConversationSessionTypes
+    , Hide.AgentLaunches
     , Hide.Plugin.EditorHost
     , Hide.WorkspaceRename
     , Hide.LineChunks

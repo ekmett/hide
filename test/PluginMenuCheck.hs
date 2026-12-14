@@ -127,7 +127,8 @@ checks=do
         publisher=MenuPublisher (contributeMenu menus) (void . retireMenu menus)
         captured (_,receipt)=Right (ConversationTarget receipt True "private-resume-id")
         originalLaunch=ProviderLaunch "codex-acp" ["--stdio"] [("TOKEN","private-value")]
-        operation (_,receipt)=Right (ConversationOperationTarget receipt originalLaunch (receipt/=10))
+        operation (_,receipt)=Right (ConversationOperationTarget receipt originalLaunch (Just "Default")
+          (if receipt==20 then ["Default","Other"] else ["Default"]) False (receipt/=10))
         check label condition=unless condition (error label)
     ConversationMenus.withConversationMenus forms publisher captured operation SessionRequest cancelConversationAction $ do
       metadata<-menuSnapshot menus
@@ -152,18 +153,39 @@ checks=do
         Right (SessionForm prepared)->do
           let initial=case Form.formSpec prepared of
                 Form.InputsFormSpec _ fields _->M.fromList [(Form.inputId field,Form.inputInitial field) | field<-fields]
-                _->error "Provider form must expose its three named inputs"
+                _->error "Provider form must expose its named inputs"
           check "provider prefill is private"
             (Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm)
           result<-Form.invokeFormAction prepared (HumanMenu,4) (Form.InputValues initial)
           check "provider form roundtrips launch privately against its original receipt"
-            (case result of Right (SessionRequest (ConfigureConversation 3 launch))->launch==originalLaunch; _->False)
+            (case result of Right (SessionRequest (ConfigureConversation 3 (SaveProvider "Default" launch)))->launch==originalLaunch; _->False)
           denied<-Form.invokeFormAction prepared (AgentMenu,3) (Form.InputValues initial)
           check "agent cannot submit a retained provider form" (case denied of Left CommandRejected{}->True; _->False)
           invalid<-Form.invokeFormAction prepared (HumanMenu,3)
             (Form.InputValues (M.insert "environment" "{\"BAD=NAME\":\"value\"}" initial))
-          check "provider form rejects invalid process environment" (case invalid of Left InvalidArguments{}->True; _->False)
+          check "provider form privately retains invalid process environment for correction" (case invalid of
+            Right (SessionForm retry)->Form.formDisclosure (Form.formReference retry)==Form.PrivateForm &&
+              case Form.formSpec retry of
+                Form.InputsFormSpec _ fields _->any ((=="{\"BAD=NAME\":\"value\"}").Form.inputInitial) fields
+                _->False
+            _->False)
         _->error "Declared provider menu did not prepare its form"
+      chooser<-invokeMenu menus (reference "hide.agents.provider") (HumanMenu,20)
+      case chooser of
+        Right (SessionForm prepared)->do
+          check "saved agent chooser is private and carries only names" (case Form.formSpec prepared of
+            Form.ChoiceFormSpec _ _ [("edit",_),("launch:Default","Use Default"),("launch:Other","Use Other")] "launch:Default" _->
+              Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm
+            _->False)
+          selected<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "launch:Other")
+          check "choosing a saved launch injects only its name and the original receipt" (case selected of
+            Right (SessionRequest (ConfigureConversation 20 (SelectProvider "Other")))->True
+            _->False)
+          edit<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "edit")
+          check "the chooser can open the current launch for editing" (case edit of
+            Right (SessionForm form)->case Form.formSpec form of Form.InputsFormSpec{}->True; _->False
+            _->False)
+        _->error "Named launches did not produce a chooser"
       contextual<-invokeMenu menus (reference "hide.agents.context") (HumanMenu,5)
       case contextual of
         Right (SessionForm prepared)->do

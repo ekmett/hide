@@ -328,7 +328,8 @@ runEditor plugins args = do
         agentDirectory<-getXdgDirectory XdgConfig "thc-edit"
         endpoints<-maybe (pure []) (\sid -> do endpoint<-sessionEndpoint sid; pure [takeDirectory endpoint]) daemon
         sessionStore<-sessionStoreDirectory
-        privatePaths<-mapM canonicalizePath ([configPath,localConfigPath,sessionStore,agentDirectory </> "agents.json",agentDirectory </> "agent-session.json"]++endpoints)
+        privatePaths<-mapM canonicalizePath ([configPath,localConfigPath,sessionStore,
+          agentDirectory </> "agents.json",agentDirectory </> "agents.json.lock",agentDirectory </> "agent-session.json"]++endpoints)
         protectedDesktop<-initializeSidebar sidebarHost staged {guestPrivatePaths=privatePaths}
         if Html `elem` flags then prepareTextPresentations protectedDesktop {buffers=M.map highlightDocument (buffers protectedDesktop)} >>= TIO.putStr . snapshotHtml
         else if Snapshot `elem` flags then prepareTextPresentations protectedDesktop {buffers=M.map highlightDocument (buffers protectedDesktop)} >>= TIO.putStr . snapshot

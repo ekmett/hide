@@ -9,9 +9,10 @@
 -- Host-private session receipt. Small immutable identities bind the running
 -- owner, provider launch, connection, session and advertised configuration;
 -- no desktop, buffer or provider callback crosses the plugin boundary.
-module Hide.ConversationSessionTypes (ConversationSessionReceipt(..),ConversationAdviceTarget(..)) where
+module Hide.ConversationSessionTypes (ConversationSessionReceipt(..),AgentLaunchSnapshot(..),ConversationAdviceTarget(..)) where
 
 import Data.Text (Text)
+import Data.Map.Strict (Map)
 import Data.Unique (Unique)
 import System.Mem.StableName (StableName)
 import Hide.Plugin.Provider (ProviderLaunch,ProviderIdentity)
@@ -24,8 +25,13 @@ data ConversationSessionReceipt = ConversationSessionReceipt
   !Unique !AgentId !(StableName ProviderLaunch) !(Maybe (ProviderIdentity))
   !(Maybe Text) !(Maybe AgentConfigRef)
   | ConversationOperationReceipt !Unique !(StableName ProviderLaunch) !(Maybe ProviderIdentity)
-      !(Maybe Text) !FilePath !Text !(Maybe ConversationCopy)
+      !(Maybe Text) !FilePath !Text !(Maybe ConversationCopy) !(Maybe Text) !AgentLaunchSnapshot
   deriving Eq
+
+-- Private immutable launch table. Receipt comparisons inspect only its identity.
+data AgentLaunchSnapshot = AgentLaunchSnapshot !(StableName (Map Text ProviderLaunch)) !(Map Text ProviderLaunch) !(Maybe Text)
+instance Eq AgentLaunchSnapshot where
+  AgentLaunchSnapshot a _ x==AgentLaunchSnapshot b _ y=a==b && x==y
 
 -- | Exact empty composer selected by a human menu invocation. These immutable
 -- keys retain neither its Buffer/Undo nor a Desktop. Advice preparation has no

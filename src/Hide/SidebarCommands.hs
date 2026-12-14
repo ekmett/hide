@@ -1205,12 +1205,16 @@ forceFormReply reply@(SidebarWarden reference mode)=evaluate reference >> evalua
 forceFormReply reply@(SidebarSystemOne choice)=evaluate choice >> evaluate reply
 forceFormReply reply@SidebarRename{}=evaluate reply
 forceFormReply reply@SidebarPopupForm{}=evaluate reply
+forceFormReply reply@SidebarForm{}=evaluate reply
 forceFormReply reply@(SidebarConversation request)=do
   case request of
     Conversation.NewConversation{}->pure ()
     Conversation.ResumeConversation _ sid->evaluate (T.length sid) >> pure ()
     Conversation.OpenConversation{}->pure ()
-    Conversation.ConfigureConversation _ launch->evaluate (force (Provider.executable launch,Provider.arguments launch,Provider.environment launch)) >> pure ()
+    Conversation.ConfigureConversation _ selection->case selection of
+      Conversation.SelectProvider name->evaluate (T.length name) >> pure ()
+      Conversation.SaveProvider name launch->evaluate (T.length name) >>
+        evaluate (force (Provider.executable launch,Provider.arguments launch,Provider.environment launch)) >> pure ()
     Conversation.OpenConversationContext _ scope->evaluate scope >> pure ()
     Conversation.CopyRawConversation{}->pure ()
   evaluate reply
@@ -1249,6 +1253,7 @@ finishFormJob host@(SidebarHost _ ref _ cancellation _ _) core d reference worke
       consumed<-if current then Form.finishFormSubmission reference else Form.retireForm reference >> pure False
       case result of
         Right (Right (SidebarPopupForm prepared)) | consumed,Just (hub,target)<-inputPopup state->adoptPopupForm host hub target prepared adopted
+        Right (Right (SidebarForm prepared)) | consumed,Nothing<-inputPopup state->adoptForm host True prepared d
         Right (Right (SidebarAgent request)) | consumed,acceptedFormRequest request->snd <$> core adopted [AgentSidebarAction request]
         Right (Right (SidebarSession request@SessionDeleted{})) | consumed->snd <$> core d [SessionSidebarAction request]
         Right (Right (SidebarConversation request)) | consumed->snd <$> core d [ConversationSessionAction request]

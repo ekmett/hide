@@ -53,7 +53,7 @@ textPresentationEffects (TextPresentation _ _ requested) fallback original=foldM
     step (_,desktop) (CopyConversation copy)
       | copyCurrent desktop copy=writeIORef requested (Just copy) >> pure (False,desktop)
       | otherwise=pure (False,desktop)
-    step (_,desktop) (ConversationSessionAction (Conversation.CopyRawConversation (ConversationOperationReceipt _ _ _ _ _ target (Just copy))))
+    step (_,desktop) (ConversationSessionAction (Conversation.CopyRawConversation (ConversationOperationReceipt _ _ _ _ _ target (Just copy) _ _)))
       | target==conversationTarget desktop,copySerial copy==fst (clipboardExport desktop)+1=do
           let updated=desktop {clipboardExport=(copySerial copy,Nothing),status="Preparing conversation copy."}
           if copyCurrent updated copy then writeIORef requested (Just copy) >> pure (False,updated)

@@ -8,7 +8,7 @@
 -- Stability   : experimental
 -- Portability : CPP, OverloadedStrings
 
-module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, withConversationMenusFixture, humanMenuAction) where
+module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, namedLaunchChecks, withConversationMenusFixture, humanMenuAction) where
 import AgentHubCheck (completedTurn,emptyTurnResult)
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Provider as Provider
@@ -174,22 +174,39 @@ withHumanMenuAction runtime command value invoke original=withConversationMenuOw
         case value of
           Nothing->pure form
           Just values->do
+            editForm<-case (command,dialog form,values) of
+              (AgentOptions,Just dg,_) | PluginChoiceForm{}<-purpose dg,length values>=3->
+                act (runCommand DialogAccept (form {dialog=Just dg {fields=
+                  [ListBox label choices 0 | ListBox label choices _<-fields dg]}})) >>= bounded "Agent edit form" . opened
+              _->pure form
             let fill dg=dg {fields=case (fields dg,values) of
+                  ([ListBox label options _],[name]) | command==AgentOptions->
+                    [ListBox label options (case [index | (index,option)<-zip [0..] options,option=="Use "<>name] of
+                      index:_->index
+                      []->error "Missing named agent launch")]
                   ([ListBox label options _],scope:_)->[ListBox label options (if scope=="global" then 0 else 1)]
+                  (initialName:inputs,[commandText,argv,env]) | command==AgentOptions->initialName:zipWith inputValue inputs [commandText,argv,env]
                   (inputs,_)->zipWith inputValue inputs values}
                 inputValue (Input label _ _) text=SelectedInput label text (Selection (T.length text) (T.length text))
                 inputValue (SelectedInput label _ _) text=SelectedInput label text (Selection (T.length text) (T.length text))
                 inputValue existing _=existing
-                typed=form {dialog=fmap fill (dialog form)}
+                typed=editForm {dialog=fmap fill (dialog editForm)}
+                expectedLaunch=case values of
+                  [commandText,argv,env]->Just (Nothing,commandText,argv,env)
+                  [name,commandText,argv,env]->Just (Just name,commandText,argv,env)
+                  _->Nothing
                 adopted d=do
                   next<-tick d
                   captured<-captureConversationOperation runtime next
                   case captured of
-                    Right target | command==AgentOptions,commandText:argv:env:_<-values
+                    Right target | command==AgentOptions,Just (name,commandText,argv,env)<-expectedLaunch
                       ,Right expectedArguments<-eitherDecodeStrict' (TE.encodeUtf8 argv)
                       ,Right expectedEnvironment<-eitherDecodeStrict' (TE.encodeUtf8 env)
                       ,let expected=Provider.ProviderLaunch (T.unpack (T.strip commandText)) expectedArguments (M.toList expectedEnvironment)
-                      ,Session.operationProvider target==expected,Session.operationConfigurable target->pure next
+                      ,Session.operationProvider target==expected,Session.operationConfigurable target,not (Session.operationProviderRetry target)
+                      ,maybe True (\selected->Session.operationProviderName target==Just selected) name->pure next
+                    Right target | command==AgentOptions,[name]<-values,Session.operationProviderName target==Just name,
+                      Session.operationConfigurable target,not (Session.operationProviderRetry target)->pure next
                     Right _ | command==AgentGuidance,_:expectedPath:_<-values
                       ,(filePath <$> (documentFile =<< activeDocument next))==Just (T.unpack expectedPath)->pure next
                     _->threadDelay 1000 >> adopted next
@@ -919,6 +936,58 @@ resumePreservationChecks=withTextPresentation $ \presentation->
   where
     scoped name value action=bracket (lookupEnv name <* put value) put (const action)
       where put=maybe (unsetEnv name) (setEnv name)
+
+namedLaunchChecks :: IO ()
+namedLaunchChecks=bracket temporary removePathForcibly $ \root->
+  bracket (lookupEnv "XDG_CONFIG_HOME" <* setEnv "XDG_CONFIG_HOME" root) restoreConfig $ \_->
+  C.withConsoles $ \consoles->do
+    let directory=root </> "thc-edit"
+        file=directory </> "agents.json"
+        originalLaunch=Provider.ProviderLaunch "original" ["--stdio"] [("TOKEN","fixture-value")]
+        initial=initialDesktop (80,25)
+        withRuntime=withConversationAt Nothing (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root
+        save runtime values=humanMenuAction runtime AgentOptions (Just values)
+        current runtime d=captureConversationOperation runtime d >>= either (error . T.unpack) pure
+    createDirectoryIfMissing True directory
+    let flat=encode (object ["executable" .= ("original"::T.Text),"arguments" .= (["--stdio"]::[T.Text]),
+          "environment" .= object ["TOKEN" .= ("fixture-value"::T.Text)]])
+    BL.writeFile file flat
+    withRuntime $ \first->withRuntime $ \second->do
+      shown<-humanMenuAction first Conversation Nothing initial
+      let draft=draftAt (newBuffer "keep my unsent draft") (Selection 2 9) shown
+      loaded<-current first draft
+      unchanged<-BL.readFile file
+      check "existing flat launch is available without rewriting its file"
+        (Session.operationProvider loaded==originalLaunch && Session.operationProviderNames loaded==["Default"] && unchanged==flat)
+      alternate<-save first ["Alternate","alternate","[\"--acp\"]","{}"] draft
+      _<-save second ["Independent","independent","[]","{}"] initial
+      restored<-save first ["Default"] alternate
+      restoredDraft<-sameDraftRoot draft restored
+      selected<-current first restored
+      check "switching restores all original launch values and keeps the unsent draft"
+        (Session.operationProvider selected==originalLaunch && restoredDraft &&
+         Session.operationProviderNames selected==["Alternate","Default","Independent"])
+      secondDefault<-save second ["Default"] initial
+      _<-save second ["Default","changed","[]","{}"] secondDefault
+      let stale=Session.ConfigureConversation (Session.operationReceipt selected)
+            (Session.SaveProvider "Default" (Provider.ProviderLaunch "unsaved" [] []))
+      submitted<-snd <$> conversationEffects first (\d _->pure (False,d)) restored [ConversationSessionAction stale]
+      let awaitRetry d=do
+            next<-Conversation.tickConversation first d
+            target<-captureConversationOperation first next
+            case target of
+              Right captured | Session.operationProviderRetry captured->pure (next,captured)
+              _->threadDelay 1000 >> awaitRetry next
+      (rejected,retry)<-timeout 5000000 (awaitRetry submitted) >>= maybe (error "Stale launch edit was not rejected") pure
+      let expectedRetry=Provider.ProviderLaunch "unsaved" [] []
+      stillDrafted<-sameDraftRoot restored rejected
+      check "conflicting launch edit preserves the submitted values and private draft"
+        (Session.operationProvider retry==expectedRetry && Session.operationProviderName retry==Just "Default" &&
+         stillDrafted && "changed in another editor" `T.isInfixOf` status rejected)
+      saved<-decodeStrict' <$> BS.readFile file
+      check "stale launch edit leaves the concurrent update on disk"
+        ((saved >>= field "launches" >>= field "Default" >>= field "executable")==Just ("changed"::T.Text))
+  where restoreConfig=maybe (unsetEnv "XDG_CONFIG_HOME") (setEnv "XDG_CONFIG_HOME")
 
 checks :: AllocationProfile -> IO ()
 checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \presentation->
@@ -2474,11 +2543,15 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
       check "explicit resume selects saved provider and working directory"
         (field "cwd" (last loads)==Just providerRoot)
       configured<-send runtime "options" [] loaded
+      local<-captureConversationOperation runtime loaded >>= either (error . T.unpack) pure
       check "saved provider selection is local to the resumed editor"
-        (case dialog configured of Just dg->any (\value->case value of Input "Executable" text _->text=="python3";SelectedInput "Executable" text _->text=="python3";_->False) (fields dg); _->False)
+        (Provider.executable (Session.operationProvider local)=="python3" && Session.operationProviderName local==Nothing &&
+          case dialog configured of
+            Just dg->any (\value->case value of ListBox _ choices _->"Use Default" `elem` choices; _->False) (fields dg)
+            _->False)
     globalProvider<-decodeStrict' <$> BS.readFile (settings </> "agents.json")
     check "resuming a saved provider does not rewrite global configuration"
-      ((globalProvider >>= field "executable")==Just ("not-the-saved-provider"::T.Text))
+      ((globalProvider >>= field "launches" >>= field "Default" >>= field "executable")==Just ("not-the-saved-provider"::T.Text))
     C.withConsoles $ \consoles -> withConversation (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles $ \runtime -> do
       configured<-configure runtime ("yes"::T.Text) desktop
       answered<-prompt runtime ("wide\n"<>T.unwords (replicate 90 "user-width")) configured >>= done runtime >>= await runtime "adopted wide reply" (T.isInfixOf "live λ".conversationText)

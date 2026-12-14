@@ -262,6 +262,7 @@ tests = askOption $ \profile->withResource
   , testCase "Conversation.drafts" ConversationCheck.draftReceiptChecks
   , testCase "Conversation.completion" ConversationCheck.completionOrderChecks
   , testCase "Conversation.resume-preservation" ConversationCheck.resumePreservationChecks
+  , testCase "Conversation.named-launches" ConversationCheck.namedLaunchChecks
   , testCase "Conversation.model-choices" ConversationCheck.modelChoiceChecks
   , testCase "Conversation" (ConversationCheck.checks profile)
   , testCase "AgentFiles" AgentFilesCheck.checks

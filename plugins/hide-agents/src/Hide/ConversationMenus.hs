@@ -1,4 +1,4 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE OverloadedStrings, RecursiveDo #-}
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
 -- | Module      : Hide.ConversationMenus
 -- Copyright   : (c) Edward Kmett 2026
@@ -17,6 +17,7 @@ import Control.Exception (bracket,evaluate)
 import Data.Aeson (Value(Null), ToJSON, encode, eitherDecodeStrict')
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as M
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -34,7 +35,7 @@ withConversationMenus :: Sidebar.Sidebar c r -> Menu.MenuPublisher c r
   -> (c -> Either Text (ConversationTarget receipt))
   -> (c -> Either Text (ConversationOperationTarget receipt))
   -> (ConversationRequest receipt -> r) -> Menu.MenuAction c r -> IO a -> IO a
-withConversationMenus forms menus capture captureOperation inject cancel use=withRegistry $ \registry->do
+withConversationMenus forms menus capture captureOperation inject cancel use=withRegistry $ \registry->mdo
   let command name title run=registerCommand registry (CommandDef name title hidden hidden run)
         >>= either (ioError . userError . show) pure
       human ctx
@@ -65,21 +66,47 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
     either (Left . CommandRejected) (Right . inject . OpenConversation . operationReceipt) (operation ctx))
   copy<-command "hide.agents.copy" "Copy raw conversation" (\ctx ()->pure $
     either (Left . CommandRejected) (Right . inject . CopyRawConversation . operationReceipt) (operation ctx))
-  configure<-command "hide.agents.configure" "Configure provider" (\ctx (receipt,fields)->pure $ do
-    either (Left . CommandRejected) Right (human ctx)
-    launch<-either (Left . InvalidArguments . T.pack) Right (parseProvider fields)
-    Right (inject (ConfigureConversation receipt launch)))
+  let providerForm receipt title values=do
+        prepared<-Form.prepareForm Form.PrivateForm
+          (Form.InputsFormSpec title
+            [ Form.InputField "name" "Name" (values M.! "name")
+            , Form.InputField "executable" "Executable" (values M.! "executable")
+            , Form.InputField "arguments" "Arguments (JSON array)" (values M.! "arguments")
+            , Form.InputField "environment" "Environment (JSON object)" (values M.! "environment")
+            ] "Save")
+          (Form.inputsFormAction registry configure (Right . (,) receipt) (\_ reply->pure reply))
+        pure (Sidebar.formReply forms <$> prepared)
+      editProvider captured=
+        let launch=operationProvider captured
+        in providerForm (operationReceipt captured) "Agent launch"
+          (M.fromList [("name",maybe "" id (operationProviderName captured)),("executable",T.pack (executable launch)),
+            ("arguments",jsonText (arguments launch)),("environment",jsonText (M.fromList (environment launch)))] :: M.Map Text Text)
+  configure<-command "hide.agents.configure" "Save agent launch" (\ctx (receipt,fields)->case human ctx of
+    Left err->pure (Left (CommandRejected err))
+    Right ()->case (,) <$> agentLaunchName (fields M.! "name") <*> parseProvider fields of
+      Left err->providerForm receipt err fields
+      Right (name,launch)->pure (Right (inject (ConfigureConversation receipt (SaveProvider name launch)))))
+  chooseProvider<-command "hide.agents.select" "Select agent launch" (\ctx (captured,choice)->case human ctx of
+    Left err->pure (Left (CommandRejected err))
+    Right () | choice=="edit"->editProvider captured
+    Right () | Just name<-T.stripPrefix "launch:" choice, name `elem` operationProviderNames captured->
+      pure (Right (inject (ConfigureConversation (operationReceipt captured) (SelectProvider name))))
+    _->pure (Left (InvalidArguments "Unknown agent launch.")))
   provider<-command "hide.agents.provider" "Agents…" (\ctx ()->case operation ctx of
     Left err->pure (Left (CommandRejected err))
     Right captured | not (operationConfigurable captured)->pure (Left (CommandRejected "Cancel the current reply before changing providers."))
+    Right captured | length (operationProviderNames captured)<=1,
+      operationProviderRetry captured || isJust (operationProviderName captured)->editProvider captured
     Right captured->do
-      let launch=operationProvider captured
+      let names=operationProviderNames captured
+          editLabel=if operationProviderRetry captured then "Retry unsaved launch…" else "Edit current launch…"
+          choices=("edit",editLabel):[("launch:"<>name,"Use "<>name) | name<-names]
+          initial=case operationProviderName captured of
+            Just name | not (operationProviderRetry captured),name `elem` names->"launch:"<>name
+            _->"edit"
       prepared<-Form.prepareForm Form.PrivateForm
-        (Form.InputsFormSpec "Agents"
-          [Form.InputField "executable" "Executable" (T.pack (executable launch))
-          ,Form.InputField "arguments" "Arguments (JSON array)" (jsonText (arguments launch))
-          ,Form.InputField "environment" "Environment (JSON object)" (jsonText (M.fromList (environment launch)))] "OK")
-        (Form.inputsFormAction registry configure (Right . (,) (operationReceipt captured)) (\_ reply->pure reply))
+        (Form.ChoiceFormSpec "Agents" "Choose an agent launch" choices initial "Continue")
+        (Form.formAction registry chooseProvider (\choice->(captured,choice)) (\_ reply->pure reply))
       pure (Sidebar.formReply forms <$> prepared))
   editContext<-command "hide.agents.edit-context" "Edit agent context" (\ctx (receipt,scope)->pure $ do
     either (Left . CommandRejected) Right (human ctx)
@@ -115,10 +142,10 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
 
 -- Parsing belongs to the form worker. Values remain private, and argv is never
 -- interpreted by a shell. The form owner checks the exact named field set.
-parseProvider :: M.Map Text Text -> Either String ProviderLaunch
+parseProvider :: M.Map Text Text -> Either Text ProviderLaunch
 parseProvider fields=do
-  argv<-eitherDecodeStrict' (TE.encodeUtf8 (fields M.! "arguments"))
-  env<-eitherDecodeStrict' (TE.encodeUtf8 (fields M.! "environment"))
+  argv<-either (const (Left "Arguments must be a JSON array of strings.")) Right (eitherDecodeStrict' (TE.encodeUtf8 (fields M.! "arguments")))
+  env<-either (const (Left "Environment must be a JSON object of strings.")) Right (eitherDecodeStrict' (TE.encodeUtf8 (fields M.! "environment")))
   let launch=ProviderLaunch (T.unpack (T.strip (fields M.! "executable"))) argv (M.toList env)
   if null (executable launch) then Left "Enter an executable."
   else if any (elem '\0') (executable launch:arguments launch++concatMap (\(k,v)->[k,v]) (environment launch))

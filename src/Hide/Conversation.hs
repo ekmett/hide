@@ -24,6 +24,7 @@ module Hide.Conversation (ConversationState, conversationAgents, captureAgentSet
 
 import Hide.Sidebar
 import Hide.ConversationBody
+import Hide.AgentLaunches
 import Hide.SessionServices (persist)
 import Prelude hiding (reads)
 import Control.DeepSeq (force)
@@ -120,6 +121,7 @@ data AgentControlResult = AgentControlAccepted | ConversationInputAccepted !Edit
 -- own updates through the normal transcript admission path.
 data ResumeAttempt = ResumeAttempt
   { resumePreviousLaunch :: !ProviderLaunch
+  , resumePreviousName :: !(Maybe Text)
   , resumePreviousTranscript :: !Transcript.PrimaryTranscript
   , resumePreviousTimestamp :: !(Maybe UTCTime)
   , resumeProviderClosed :: !(IORef Bool)
@@ -254,7 +256,9 @@ data ChildTranscript = ChildTranscript !AH.AgentConversationHistory !Int !Transc
 data State = State
   { conversationWarden :: Maybe WardenRuntime
   , sessionIdentity :: !Unique
-  , provider :: ProviderLaunch, connection :: Maybe AH.AgentDriver, connectionIdentity :: Maybe ProviderIdentity, providerFactory :: Maybe StartAgentProvider,
+  , provider :: ProviderLaunch, providerName :: !(Maybe Text), providerCatalogue :: !AgentLaunches
+  , providerRetry :: !(Maybe (Text,ProviderLaunch))
+  , connection :: Maybe AH.AgentDriver, connectionIdentity :: Maybe ProviderIdentity, providerFactory :: Maybe StartAgentProvider,
     currentTurn :: Maybe ProviderTurnId, activeTurn :: Maybe ProviderTurn, queuedDelivery :: Maybe AR.PrimaryDelivery, session :: Maybe Text, project :: FilePath
   , pending :: M.Map Int Phase, queuedPrompt :: Maybe (Text,Maybe AR.PrimaryControl), transcript :: !Transcript.PrimaryTranscript, nextRecord :: !Int
   , retainedPrimaryBody :: !(Maybe (BodyProvider,Maybe Text))
@@ -289,9 +293,6 @@ data ConversationState = ConversationState FilePath (IORef State) C.Consoles AR.
 conversationAgents :: ConversationState -> AR.AgentRuntime
 conversationAgents (ConversationState _ _ _ agents)=agents
 
-defaultLaunch :: ProviderLaunch
-defaultLaunch = ProviderLaunch "codex-acp" [] []
-
 withConversation :: Maybe StartAgentProvider -> Maybe ConversationPresenter -> Maybe (InputDeclaration PrimaryInputServices) -> Maybe (InputDeclaration ChildInputServices) -> C.Consoles -> (ConversationState -> IO a) -> IO a
 withConversation factory presenter primary child consoles action = getCurrentDirectory >>= \root -> withConversationAt factory presenter primary child consoles root action
 
@@ -317,17 +318,17 @@ withGuardedConversationAt warden factory presenter primary child consoles root a
   loading<-W.prepareSemanticTextWindow "Conversation" (styledText Comment "Preparing conversation…")
     (W.TextSemantics (W.CopyMessages W.UserBotAttribution) (Just root) V.empty V.empty W.ReadableWindow V.empty V.empty V.empty) >>= either (ioError . userError . T.unpack) pure
   directory<-getXdgDirectory XdgConfig "thc-edit"
-  loaded<-try (BS.readFile (directory </> "agents.json")) :: IO (Either IOException BS.ByteString)
-  let launch=either (const defaultLaunch) (either (const defaultLaunch) id . decodeLaunch) loaded
+  catalogue<-either (const defaultAgentLaunches) id <$> readAgentLaunches directory
+  let launch=selectedLaunch catalogue
   resumePath<-conversationSessionPath directory
   previous<-try (BS.readFile resumePath) :: IO (Either IOException BS.ByteString)
   let remembered=either (const Nothing) (\bytes -> decodeStrict' bytes >>= parseMaybe (withObject "session" $ \o -> do
-        (raw::Value)<-o .: "provider"; config<-either fail pure (decodeLaunch (BL.toStrict (encode raw)))
+        config<-o .: "provider" >>= parseLaunch
         (,,) config <$> o .: "cwd" <*> o .: "sessionId")) previous
   editors<-newIORef M.empty
   identity<-newUnique
   ref<-newIORef State
-    { conversationWarden=warden,sessionIdentity=identity,provider=launch,connection=Nothing,connectionIdentity=Nothing,providerFactory=factory,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,project=root
+    { conversationWarden=warden,sessionIdentity=identity,provider=launch,providerName=Just (selectedLaunchName catalogue),providerCatalogue=catalogue,providerRetry=Nothing,connection=Nothing,connectionIdentity=Nothing,providerFactory=factory,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,project=root
     , pending=M.empty,queuedPrompt=Nothing,transcript=Transcript.emptyPrimaryTranscript,nextRecord=0,retainedPrimaryBody=Nothing,reads=M.empty
     , approvals=[],presented=Nothing,deferredApproval=False,nextApproval=1,queuedQueries=[]
     , ownedTerminals=S.empty,terminalWaiters=M.empty,terminalPoll=Nothing,lastMessageAt=Nothing
@@ -365,22 +366,6 @@ closeConversation (ConversationState _ ref consoles agents) = do
   mapM_ (C.releaseConsole consoles) (S.toList (ownedTerminals s))
   mapM_ cancel (terminalPoll s)
   mapM_ AH.driverStop (connection s)
-
-launchValue :: ProviderLaunch -> Value
-launchValue launch=object ["executable" .= executable launch,"arguments" .= arguments launch,"environment" .= M.fromList (environment launch)]
-
-decodeLaunch :: BS.ByteString -> Either String ProviderLaunch
-decodeLaunch bytes=do
-  value<-eitherDecodeStrict' bytes
-  maybe (Left "Expected executable, arguments array and environment object.") Right (parseMaybe (withObject "agent" $ \o ->
-    ProviderLaunch <$> o .: "executable" <*> o .:? "arguments" .!= [] <*> (M.toList <$> (o .:? "environment" .!= M.empty))) value) >>= validateLaunch
-
-validateLaunch :: ProviderLaunch -> Either String ProviderLaunch
-validateLaunch launch
-  | null (executable launch) = Left "Enter an executable."
-  | any (elem '\0') (executable launch:arguments launch++concatMap (\(k,v)->[k,v]) (environment launch)) = Left "NUL bytes are not valid in process arguments."
-  | any (\(key,_) -> null key || '=' `elem` key) (environment launch) = Left "Invalid environment variable name."
-  | otherwise = Right launch
 
 -- | Consume conversation effects and delegate unrelated effects to the next interpreter.
 conversationEffects :: ConversationState -> (Desktop -> [Effect] -> IO (Bool,Desktop)) -> Desktop -> [Effect] -> IO (Bool,Desktop)
@@ -608,8 +593,17 @@ captureConversationOperation (ConversationState _ ref _ _) d=do
     _<-evaluate (T.length target+length root+length (executable launch)+sum (map length (arguments launch))+sum [length name+length value | (name,value)<-environment launch])
     copied<-traverse evaluate copy
     sid<-traverse evaluate (session s)
-    receipt<-evaluate (ConversationOperationReceipt (sessionIdentity s) identity (connectionIdentity s) sid root target copied)
-    captured<-evaluate (Session.ConversationOperationTarget receipt launch (not (primaryBusy s)))
+    catalog<-evaluate (namedLaunches (providerCatalogue s))
+    catalogueIdentity<-makeStableName catalog
+    let editing=case providerName s of
+          Just name | M.lookup name catalog==Just launch->Just name
+          _->Nothing
+        (name,prefill)=case providerRetry s of
+          Just (retryName,retryLaunch)->(Just retryName,retryLaunch)
+          Nothing->(editing,launch)
+    receipt<-evaluate (ConversationOperationReceipt (sessionIdentity s) identity (connectionIdentity s) sid root target copied
+      (providerName s) (AgentLaunchSnapshot catalogueIdentity catalog editing))
+    captured<-evaluate (Session.ConversationOperationTarget receipt prefill name (M.keys catalog) (not (isNothing (providerRetry s))) (not (primaryBusy s)))
     pure (Right captured)
 
 humanPreparation :: PromptPreparation -> Bool
@@ -617,24 +611,29 @@ humanPreparation PreparingHuman{}=True
 humanPreparation _=False
 
 operationOwnerCurrent :: ConversationSessionReceipt -> State -> IO Bool
-operationOwnerCurrent (ConversationOperationReceipt owner expectedLaunch expectedClient expectedSession _ _ _) s=do
+operationOwnerCurrent (ConversationOperationReceipt owner expectedLaunch expectedClient expectedSession _ _ _ expectedName _) s=do
   launch<-makeStableName =<< evaluate (provider s)
-  pure (not (questionsClosed s) && owner==sessionIdentity s && expectedLaunch==launch && expectedClient==connectionIdentity s && expectedSession==session s)
+  pure (not (questionsClosed s) && owner==sessionIdentity s && expectedLaunch==launch &&
+    expectedName==providerName s && expectedClient==connectionIdentity s && expectedSession==session s)
 operationOwnerCurrent _ _=pure False
 
 operationCurrent :: ConversationSessionReceipt -> State -> Desktop -> IO Bool
-operationCurrent receipt@(ConversationOperationReceipt _ _ _ _ _ target _) s d=do
+operationCurrent receipt@(ConversationOperationReceipt _ _ _ _ _ target _ _ _) s d=do
   current<-operationOwnerCurrent receipt s
   pure (current && target==conversationTarget d && dialog d==Nothing)
 operationCurrent _ _ _=pure False
 
-data HumanResult = HumanProvider !ProviderLaunch | HumanContext !FilePath !Document
+data HumanResult
+  = HumanProvider !AgentLaunches
+  | HumanProviderFailed !Text !(Maybe AgentLaunches) !(Maybe (Text,ProviderLaunch))
+  | HumanContext !FilePath !Document
 
 prepareHuman :: FilePath -> FilePath -> Session.ConversationRequest ConversationSessionReceipt -> IO (Either Text HumanResult)
 prepareHuman directory root request=case request of
-  Session.ConfigureConversation _ launch->case validateLaunch launch of
-    Left err->pure (Left (T.pack err))
-    Right checked->fmap (HumanProvider checked <$) (persist (directory </> "agents.json") (launchValue checked))
+  Session.ConfigureConversation (ConversationOperationReceipt _ _ _ _ _ _ _ _ (AgentLaunchSnapshot _ catalog editing)) selection->do
+    outcome<-updateAgentLaunches directory editing catalog selection
+    let retry=case selection of Session.SaveProvider name launch->Just (name,launch); _->Nothing
+    pure (Right (either (\(err,latest)->HumanProviderFailed err latest retry) HumanProvider outcome))
   Session.OpenConversationContext _ scope->do
     base<-B.resolveBuildRootFrom root
     path<-if scope==Session.GlobalContext then permissionConfigPath else projectConfigPath base
@@ -657,7 +656,7 @@ applyConversationOperation runtime@(ConversationState directory ref _ _) request
   let receipt=case request of Session.NewConversation r->r;Session.ResumeConversation r _->r;Session.OpenConversation r->r;Session.ConfigureConversation r _->r;Session.OpenConversationContext r _->r;Session.CopyRawConversation r->r
   current<-operationCurrent receipt s d
   if not current then pure d {status="Conversation operation expired; invoke it again."} else case request of
-    Session.OpenConversation (ConversationOperationReceipt _ _ _ _ _ target _)
+    Session.OpenConversation (ConversationOperationReceipt _ _ _ _ _ target _ _ _)
       | Just window<-find (\w->conversationTargetFor d w==Just target) (windows d)->do
           -- Opening an already installed view only restores its input focus;
           -- retain the original body and draft rather than refreshing history.
@@ -671,7 +670,7 @@ applyConversationOperation runtime@(ConversationState directory ref _ _) request
     Session.CopyRawConversation _->pure d {status="Conversation copy requires its presentation owner."}
     Session.ConfigureConversation{} | primaryBusy s->pure d {status="Cancel the current reply before changing agent configuration."}
     _ | not (isNothing (promptPreparation s))->pure d {status="Wait for the current preparation before changing conversation options."}
-      | ConversationOperationReceipt _ _ _ _ root _ _<-receipt->do
+      | ConversationOperationReceipt _ _ _ _ root _ _ _ _<-receipt->do
           -- This owner check admits the exact captured filesystem operation.
           -- The single preparation slot prevents another options operation from
           -- replacing it. Provider adoption follows this owner; only context
@@ -792,7 +791,7 @@ changeConversationSession runtime@(ConversationState _ ref _ agents)
         previousLaunch<-evaluate (provider retired)
         previousTimestamp<-traverse evaluate (lastMessageAt retired)
         closed<-newIORef False
-        prepared<-evaluate (ResumeAttempt previousLaunch (transcript retired) previousTimestamp closed)
+        prepared<-evaluate (ResumeAttempt previousLaunch (providerName retired) (transcript retired) previousTimestamp closed)
         pure (sid,prepared)) resume
       let previous=retired {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,
             queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),
@@ -845,10 +844,10 @@ start (ConversationState _ ref _ agents) requestedResume d=mask_ $ do
     Just acquire->do
       let resume=fst <$> requestedResume
           attempt=snd <$> requestedResume
-          (selectedLaunch,selectedDirectory)=case (resume,lastSession s) of
+          (candidateLaunch,selectedDirectory)=case (resume,lastSession s) of
             (Just wanted,Just (savedProvider,savedDirectory,savedId)) | wanted==savedId->(savedProvider,savedDirectory)
             _->(provider s,maybe (startingDirectory d) treeRoot (sideTree d))
-      launch<-evaluate (forceLaunch selectedLaunch)
+      launch<-evaluate (forceLaunch candidateLaunch)
       directory<-evaluate (force selectedDirectory)
       identity<-newProviderIdentity
       closedFlag<-traverse (evaluate . resumeProviderClosed) attempt
@@ -864,7 +863,8 @@ start (ConversationState _ ref _ agents) requestedResume d=mask_ $ do
               (AH.SpawnSpec "Primary" "Conversation" root AH.Shared AH.Fresh Nothing Nothing) Nothing resume
         acquired<-acquire PrimaryProvider identity launch endpoints "" (AR.primaryProviderHost agents identity root) request emit
         pure ((\driver->(root,driver)) <$> acquired)
-      writeIORef ref s {provider=launch,connectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt worker),
+      writeIORef ref s {provider=launch,providerName=if candidateLaunch==provider s then providerName s else Nothing,
+        connectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt worker),
         retainedPrimaryBody=maybe Nothing (const (retainedPrimaryBody s)) attempt}
       pure d {status="Connecting to agent provider...",agentSteering=False,agentReplying=True,agentContextUsage=Nothing,agentSettings=[]}
   where
@@ -1027,11 +1027,20 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
                   Nothing->let added=addDocument (documentFile doc) (documentBuffer doc) protected in
                     case activeWindow added >>= bufferId of Just bid->added {buffers=M.insert bid doc (buffers added)};Nothing->added
             pure opened {status="Edit [editor.agent] context; save to apply with the next query or steer."}
-          Right (HumanProvider launch)->do
-            cancelled<-performPrimary runtime "cancel" [] d
-            retired<-retireProviderResources runtime "Agent configuration changed."
-            writeIORef ref retired {provider=launch,connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),approvals=[],presented=Nothing,deferredApproval=False}
-            pure cancelled {status="Agent configuration saved."}
+          Right (HumanProviderFailed err catalogue retry)->do
+            modifyIORef' ref (\state->state {providerCatalogue=fromMaybe (providerCatalogue state) catalogue,providerRetry=retry})
+            pure d {status=err<>if isNothing retry then "" else " Open Agents to review the unsaved launch."}
+          Right (HumanProvider catalogue)->do
+            let launch=selectedLaunch catalogue
+                selected=Just (selectedLaunchName catalogue)
+                remember state=state {providerCatalogue=catalogue,providerName=selected,providerRetry=Nothing}
+            if provider latest==launch
+              then modifyIORef' ref remember >> pure d {status="Agent configuration saved."}
+              else do
+                cancelled<-performPrimary runtime "cancel" [] d
+                retired<-retireProviderResources runtime "Agent configuration changed."
+                writeIORef ref (remember retired) {provider=launch,connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),approvals=[],presented=Nothing,deferredApproval=False}
+                pure cancelled {agentSteering=False,agentSettings=[],agentContextUsage=Nothing,status="Agent configuration saved."}
     Just (Configuring control worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
       Just result->do
@@ -1495,7 +1504,7 @@ queueFileCapture ref owner binding request root path d=mask_ $ do
 
 checkTerminal :: FilePath -> ProviderTerminal -> IO (Either Text Terminal.TerminalConfig)
 checkTerminal root request=case validateLaunch (providerTerminalLaunch request) of
-  Left err->pure (Left (T.pack err))
+  Left err->pure (Left err)
   Right launch | length (arguments launch)>256 || length (environment launch)>256 ||
     length (executable launch)>32768 || any ((>65536).length) (arguments launch++concatMap (\(k,v)->[k,v]) (environment launch))->pure (Left "Terminal launch exceeds its bounds.")
   Right _ | not (isAbsolute cwd) || length cwd>32768 || '\0' `elem` cwd->pure (Left "Expected an absolute terminal directory.")
@@ -1525,7 +1534,7 @@ retireRequests ref = mask $ \restore -> do
       keepDrafts=s {queuedQueries=filter keepQuery (queuedQueries s)}
       retired=case promptPreparation s of
         Just (StartingClient (Just attempt) _)->keepDrafts
-          {provider=resumePreviousLaunch attempt,connectionIdentity=Nothing,
+          {provider=resumePreviousLaunch attempt,providerName=resumePreviousName attempt,connectionIdentity=Nothing,
            transcript=resumePreviousTranscript attempt,lastMessageAt=resumePreviousTimestamp attempt}
         _->keepDrafts
   forM_ (fst =<< activeInput) (void . Editor.abortEditorSubmission)

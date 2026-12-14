@@ -389,6 +389,20 @@ cancels its active helper and deletes only its own temporary copies. One helper
 may be active at a time; close its window before requesting another export.
 Helper success means its window closed, not confirmation that a drop succeeded.
 
+## ACP launches
+
+**Options > Agents…** manages named launches for the primary conversation.
+Launches and the selected default are saved for the user on the editor host
+in the private `thc-edit/agents.json` file under the user configuration
+directory (`$XDG_CONFIG_HOME` or `~/.config` on macOS and Linux).
+In an SSH session, that file is on the remote host. Newly started editors
+use the saved default. Other running editors keep their current launch.
+
+Each launch stores its own executable, argument list, and environment
+overrides. The editor runs the executable directly and applies the overrides
+to the provider process. For launch setup and switching, see
+[Configure a provider](conversations.md#configure-a-provider).
+
 ## Agent context
 
 Use `[editor.agent].context` in either file for guidance you want supplied to
