@@ -303,7 +303,7 @@ composerCodeChecks profile=do
       let press key mods=fst . handleEvent (V.EvKey key mods)
           typeText text desktop=foldl (\d c->press (V.KChar c) [] d) desktop (T.unpack text)
           paste text=fst . handleEvent (V.EvPaste (TE.encodeUtf8 text))
-          chat=selectConversationView "" "Primary" fixtures
+          chat=(selectConversationView "" "Primary" fixtures) {agentSteering=True}
           toChat source=selectConversationView "" "Primary" source {conversationViews=conversationViews chat,editorDrafts=editorDrafts chat,pluginWindows=M.union (pluginWindows chat) (pluginWindows source),windows=windows source++windows chat}
           block=typeText "> " chat
           code=typeText "x = 1" block
@@ -344,6 +344,12 @@ composerCodeChecks profile=do
         check "code status clicks keep query and steer ownership with compiled bindings"
           (clickHint QuerySubmit desktop==[editorEffect QuerySubmit extended] && clickHint SteerSubmit desktop==[editorEffect SteerSubmit extended] &&
            snd (handleEvent (V.EvKey V.KEnter [V.MCtrl]) desktop)==[editorEffect (if chosen==QuerySubmit then SteerSubmit else QuerySubmit) desktop])
+      let unavailableCode=extended {agentSteering=False}
+          (blockedCode,blockedEffects)=handleEvent (V.EvKey V.KEnter [V.MCtrl]) unavailableCode
+      check "unavailable code steering preserves the draft and leaves its Query button clickable"
+        (draftText blockedCode==draftText unavailableCode && null blockedEffects && status blockedCode==steeringUnavailable &&
+         any (\(label,action)->"Steer unavailable" `T.isInfixOf` label && action==Nothing) (statusHints unavailableCode) &&
+         clickHint QuerySubmit unavailableCode==[editorEffect QuerySubmit unavailableCode])
       forM_ [chat,extended] $ \desktop->do
         let quiet=desktop {keyBindings=maps,status=""}
             noted=quiet {status="Warden review limit reached for this task."}
@@ -2186,10 +2192,11 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
         (contents (composerBuffer multiline)=="λ\nnext" && clipboard copiedDraft=="λ\nnext" && conversationText multiline==conversationText cancelled)
       check "status newline works even with an empty draft"
         (contents (composerBuffer (fst (clickStatus "Newline" cancelled)))=="\n" && null (snd (clickStatus "Newline" cancelled)))
-      forM_ [False,True] $ \replying -> forM_ [False,True] $ \supported -> do
-        let visible=multiline {agentSteering=supported,agentReplying=replying}
-        check "steering shortcut stays visible while idle or replying"
-          ("Ctrl+Enter Steer" `T.isInfixOf` snapshot visible)
+      forM_ [False,True] $ \replying -> forM_ [False,True] $ \available -> do
+        let visible=multiline {agentSteering=available,agentReplying=replying}
+            label=if available then "Ctrl+Enter Steer" else "Ctrl+Enter Steer unavailable"
+        check "steering shortcut reflects eligibility regardless of the busy indicator"
+          (any (\(caption,action)->T.strip caption==label && (action/=Nothing)==available) (statusHints visible))
       let (options,_) = runCommand ChatInputOptions multiline
           optionsDialog=maybe (error "missing chat input settings") id (dialog options)
           selectedOptions=optionsDialog {fields=[Radio "Enter action" ["Query","Steer"] 1]}
@@ -2199,18 +2206,32 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
         (chatSubmit selectedInput==SteerSubmit && saveInput==[SaveChatSubmit SteerSubmit] && dialog selectedInput==Nothing &&
          chatSubmit cancelledInput==QuerySubmit && null cancelEffects && any (\(_,_,items)->any (\(MenuItem label _ command)->label=="Chat input..." && command==ChatInputOptions) items) menus)
       withEditorFixture "child-fixture" multiline $ \fixtures->do
-        forM_ [QuerySubmit,SteerSubmit] $ \submitChoice -> forM_ [False,True] $ \replying -> forM_ ["","child-fixture"] $ \target -> do
-          let chatConfigured=(if T.null target then selectConversationView "" "Primary" fixtures else selectConversationView target "Child" fixtures) {chatSubmit=submitChoice,agentReplying=replying,agentSteering=False,childAgentSteering=False}
+        forM_ [QuerySubmit,SteerSubmit] $ \submitChoice -> forM_ [False,True] $ \replying -> forM_ ["","child-fixture"] $ \target -> forM_ [False,True] $ \available -> do
+          let chatConfigured=(if T.null target then selectConversationView "" "Primary" fixtures else selectConversationView target "Child" fixtures)
+                {chatSubmit=submitChoice,agentReplying=replying,agentSteering=available,childAgentSteering=available,agentQueued=2}
               queryMods=if submitChoice==QuerySubmit then [] else [V.MCtrl]
               steerMods=if submitChoice==SteerSubmit then [] else [V.MCtrl]
               queryHint=(if submitChoice==QuerySubmit then "Enter " else "Ctrl+Enter ")<>(if replying then "Queue query" else "Query")
-              steerHint=(if submitChoice==SteerSubmit then "Enter " else "Ctrl+Enter ")<>"Steer"
+              steerHint=(if submitChoice==SteerSubmit then "Enter " else "Ctrl+Enter ")<>(if available then "Steer" else "Steer unavailable")
+              (steeredDraft,steerEffects)=handleEvent (V.EvKey V.KEnter steerMods) chatConfigured
           check "both shortcut labels follow the primary or child composer default"
             (queryHint `T.isInfixOf` snapshot chatConfigured && steerHint `T.isInfixOf` snapshot chatConfigured)
-          check "Enter and Ctrl+Enter invoke the advertised opposite actions"
+          check "Query remains reachable by shortcut and click when steering is unavailable"
             (snd (handleEvent (V.EvKey V.KEnter queryMods) chatConfigured)==[editorEffect QuerySubmit chatConfigured] &&
-             snd (handleEvent (V.EvKey V.KEnter steerMods) chatConfigured)==[editorEffect SteerSubmit chatConfigured] &&
-             snd (clickStatus (if replying then "Queue query" else "Query") chatConfigured)==[editorEffect QuerySubmit chatConfigured] && snd (clickStatus "Steer" chatConfigured)==[editorEffect SteerSubmit chatConfigured])
+             snd (clickStatus (if replying then "Queue query" else "Query") chatConfigured)==[editorEffect QuerySubmit chatConfigured])
+          if available then
+            check "available steering is clickable and invokes its configured shortcut"
+              (steerEffects==[editorEffect SteerSubmit chatConfigured] && snd (clickStatus "Steer" chatConfigured)==steerEffects)
+          else do
+            let narrow=chatConfigured {screenSize=(26,snd (screenSize chatConfigured))}
+                (direct, directEffects)=runCommand (SubmitChat SteerSubmit) chatConfigured
+            check "unavailable steering preserves draft and queue without emitting a submission"
+              (null steerEffects && null directEffects && status steeredDraft==steeringUnavailable && status direct==steeringUnavailable &&
+               contents (composerBuffer steeredDraft)==contents (composerBuffer chatConfigured) &&
+               composerSelection steeredDraft==composerSelection chatConfigured && agentQueued steeredDraft==2 &&
+               (steerHint,Nothing) `elem` [(T.strip label,action) | (label,action)<-statusHints chatConfigured])
+            check "Query remains a clickable action on a narrow display"
+              (any (\(_,_,action)->action==Right (V.EvKey V.KEnter queryMods)) (statusItemRects narrow))
           forM_ [[V.MShift],[V.MCtrl,V.MShift]] $ \mods -> do
             let (newline,effects)=handleEvent (V.EvKey V.KEnter mods) chatConfigured
             check "Shift+Enter always inserts newline without sending" (null effects && bufferLength (composerBuffer newline)==bufferLength (composerBuffer chatConfigured)+1)
@@ -2236,8 +2257,13 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
         (contents (composerBuffer preserved)=="stream" && agentQueued queued==1 && T.null (contents (composerBuffer queued)) && "Enter Queue query" `T.isInfixOf` snapshot queued)
       drained<-withHumanMenuAction runtime AgentCancel Nothing (clickStatus "Cancel") queued >>= done runtime
       check "Cancel stops current response then queued query runs" (agentQueued drained==0 && not (agentReplying drained) && "Enter Query" `T.isInfixOf` snapshot drained)
-      idleDefault<-applyEvent (V.EvKey V.KEnter []) ((pasteDraft "idle direction" drained) {chatSubmit=SteerSubmit,agentSteering=True})
-      check "default steering preserves idle draft and names Query" (contents (composerBuffer idleDefault)=="idle direction" && "Query" `T.isInfixOf` status idleDefault)
+      idleSettings<-agentSettingsReply runtime drained >>= id >>= either (error . T.unpack) pure
+      check "idle availability is separate from the advertised provider capability"
+        (not (agentSteering drained) && field "steering" idleSettings==Just True)
+      idleDefault<-applyEvent (V.EvKey V.KEnter []) ((pasteDraft "idle direction" drained) {chatSubmit=SteerSubmit})
+      check "default steering preserves the idle draft and displays the Query shortcut"
+        (contents (composerBuffer idleDefault)=="idle direction" && "Ctrl+Enter Query" `T.isInfixOf` snapshot idleDefault &&
+         "Enter Steer unavailable" `T.isInfixOf` snapshot idleDefault)
       steeringWait<-waitingPrompt runtime "steering active" drained
       check "negotiated steering is available while replying" (agentSteering steeringWait && "Ctrl+Enter Steer" `T.isInfixOf` snapshot steeringWait)
       refused<-applyEvent (V.EvKey V.KEnter [V.MCtrl]) (pasteDraft "direction" steeringWait {agentSteering=False})

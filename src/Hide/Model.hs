@@ -680,16 +680,15 @@ statusHintsRaw d
   | activeAutocomplete d, activeEditorMount d/=Nothing = [key " Enter Send hint" V.KEnter [],key "  Ctrl+Enter Send hint" V.KEnter [V.MCtrl],key "  Shift+Enter Newline" V.KEnter [V.MShift],key "  Tab Transcript / hint" (V.KChar '\t') []]
   | questionActive d = [key " Enter Answer" V.KEnter [],key "  Tab Choices" (V.KChar '\t') [],key "  Esc Cancel" V.KEsc []]
   | composerActive d, activeConversation d, composerInCode d =
-      [key " Enter Newline" V.KEnter []] ++
-      [("  "<>submitHint action,Just (Left (SubmitChat action))) | action<-[QuerySubmit,SteerSubmit]] ++
+      codeSubmitHints ++
       [key "  Esc Cancel" V.KEsc [] | agentReplying d] ++ statusNote
   | composerActive d,not (activeConversation d),Just mount<-activeEditorMount d =
       [key (" Enter "<>Editor.editorDefaultLabel (Editor.mountSpec mount)) V.KEnter [],
        key ("  Ctrl+Enter "<>Editor.editorAlternateLabel (Editor.mountSpec mount)) V.KEnter [V.MCtrl],
        key "  Shift+Enter Newline" V.KEnter [V.MShift]]
   | activeConversation d =
-      [key (" Enter "<>submitLabel False) V.KEnter [],key ("  Ctrl+Enter "<>submitLabel True) V.KEnter [V.MCtrl],
-       key "  Shift+Enter Newline" V.KEnter [V.MShift]] ++ [key "  Esc Cancel" V.KEsc [] | agentReplying d] ++ statusNote
+      proseSubmitHints ++ [key "  Shift+Enter Newline" V.KEnter [V.MShift]] ++
+      [key "  Esc Cancel" V.KEsc [] | agentReplying d] ++ statusNote
   | not (T.null (typeHint d)) = [(" "<>typeHint d,Nothing)]
   | not (T.null (status d)) = [command " F1" "Help" Help,(" | "<>status d,Nothing)]
   | Just _<-activePluginWindow d = [command " Ctrl+C" "Copy" Copy,command "  Alt+F3" "Close" Close,(" | Read-only plugin text",Nothing)]
@@ -705,8 +704,24 @@ statusHintsRaw d
         key label k mods=(label,Just (Right (V.EvKey k mods)))
         -- Conversation hints stay visible; the latest status follows them.
         statusNote=[(" | "<>status d,Nothing) | not (T.null (status d))]
-        submitHint action=(if action/=chatSubmit d then "Ctrl+Enter " else "")<>(if action==SteerSubmit then "Steer" else if agentReplying d then "Queue query" else "Query")
-        submitLabel opposite=if composerQuery opposite d then if agentReplying d then "Queue query" else "Query" else "Steer"
+        submitHint action=(if action/=chatSubmit d then "Ctrl+Enter " else "")<>submitLabel action
+        submitLabel SteerSubmit=if conversationSteering d then "Steer" else "Steer unavailable"
+        submitLabel QuerySubmit=if agentReplying d then "Queue query" else "Query"
+        codeSubmitHints
+          | conversationSteering d=[codeNewline,codeHint QuerySubmit,codeHint SteerSubmit]
+          | otherwise=[codeHint QuerySubmit,codeNewline,codeHint SteerSubmit]
+        codeNewline=key " Enter Newline" V.KEnter []
+        codeHint action=
+          let label="  "<>submitHint action
+          in if submitChatAvailable action d then (label,Just (Left (SubmitChat action))) else (keyLabel d label,Nothing)
+        proseSubmitHints
+          | conversationSteering d=[proseHint (chatSubmit d),proseHint (if chatSubmit d==QuerySubmit then SteerSubmit else QuerySubmit)]
+          -- Keep the available action visible first at narrow widths.
+          | otherwise=[proseHint QuerySubmit,proseHint SteerSubmit]
+        proseHint action=
+          let opposite=action/=chatSubmit d
+              label=(if opposite then "  Ctrl+Enter " else "  Enter ")<>submitLabel action
+          in if submitChatAvailable action d then key label V.KEnter [V.MCtrl | opposite] else (keyLabel d label,Nothing)
 
 statusItemRects :: Desktop -> [(Rect,Int,Either Command V.Event)]
 statusItemRects d = [(Rect x (snd (screenSize d)-1) (min (keyLabelWidth text) (limit-x)) 1,i,action)
@@ -1558,7 +1573,10 @@ runCommandCore cmd source = Bifunctor.first (clampHexScroll source) $ go cmd (so
     go (MessagesPage delta) d = (chooseProblem (problemsSelected d+delta*max 1 (problemsHeight d-2)) d,[])
     go (MessagesMove delta) d = (chooseProblem (problemsSelected d+delta) d,[])
     go FocusSource d = (d {problemsFocused=False,sideTree=fmap (\tree->tree {treeFocused=False}) (sideTree d)},[])
-    go (SubmitChat action) d = submitEditorSlot (if action==QuerySubmit then Editor.DefaultEditor else Editor.AlternateEditor) (setComposerInput (composerBuffer d) (composerSelection d) True d)
+    go (SubmitChat action) d
+      | not (submitChatAvailable action d)=(d {status=steeringUnavailable},[])
+      | otherwise=submitEditorSlot (if action==QuerySubmit then Editor.DefaultEditor else Editor.AlternateEditor)
+          (setComposerInput (composerBuffer d) (composerSelection d) True d)
     go CopyLocation d = case (activeWindow d,activeDocument d) of
       (Just w,Just doc) | Just file<-documentFile doc ->
         let (r,col)=bufferLineColumn (documentBuffer doc) (caret (selection w))
@@ -2542,12 +2560,20 @@ composerSubmit mods d
              | otherwise=Editor.DefaultEditor
 
 submitEditorSlot :: Editor.EditorSlot -> Desktop -> (Desktop,[Effect])
+submitEditorSlot Editor.AlternateEditor d | not (submitChatAvailable SteerSubmit d) =
+  (d {status=steeringUnavailable},[])
 submitEditorSlot slot d=case activeEditorMount d of
   Just mount->(d,[SubmitEditor mount slot Plugin.HumanMenu])
   Nothing->(d,[])
 
 composerQuery :: Bool -> Desktop -> Bool
 composerQuery opposite d=(chatSubmit d==QuerySubmit)/=opposite
+
+submitChatAvailable :: ChatSubmit -> Desktop -> Bool
+submitChatAvailable action d=action==QuerySubmit || not (activeConversation d) || conversationSteering d
+
+steeringUnavailable :: Text
+steeringUnavailable="Steering unavailable; use Query."
 
 windowContentRows :: Desktop -> Document -> Window -> Int
 windowContentRows d _ w = max 0 (height (bounds w)-2-reserved)

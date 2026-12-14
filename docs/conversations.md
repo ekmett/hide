@@ -92,9 +92,12 @@ calls to see the individual calls, then expand a call to inspect its details.
 | Tab | Tab | Browse replies with the keyboard |
 
 Choose **Options > Chat input** to make Enter **Query** or **Steer**;
-Ctrl+Enter (⌃Return or ⌘Return on Mac) always uses the other action. Both actions
-remain visible in the status bar, including when no reply is running. The setting also lives in the
-global or project configuration:
+Ctrl+Enter (⌃Return or ⌘Return on Mac) uses the other action. The status bar
+shows which shortcut sends or queues a query and when steering is unavailable.
+Steering requires a provider that supports it and an active reply that can
+accept a follow-up. If Enter is set to Steer and steering is unavailable, use
+Ctrl+Enter to send or queue the draft. Pressing Enter keeps the draft.
+You can also set the default in the global or project configuration:
 
 ```toml
 [editor.defaults]

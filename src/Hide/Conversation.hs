@@ -564,7 +564,7 @@ performPrimary runtime@(ConversationState _ ref consoles _) action values origin
       -- an admitted Hub receipt. Keep the barrier only after actual prompt IO.
       unless (any isPrompt (M.elems (pending retired))) $
         completeConversationDelivery runtime (Left "Agent prompt cancelled.")
-      pure (if keepDialog then d else dismissPermission d) {status="Cancellation requested."}
+      pure (if keepDialog then d else dismissPermission d) {status="Cancellation requested.",agentSteering=False}
     _ | Just suffix<-T.stripPrefix "approval:" action, Just token<-readMaybe (T.unpack suffix) -> decide runtime token values d
     _ -> pure d
 
@@ -821,6 +821,10 @@ isPrompt CancellingPrompt{}=True
 steeringPending :: State -> Bool
 steeringPending s=maybe False preparingSteer (promptPreparation s)
 
+primarySteeringAvailable :: State -> Bool
+primarySteeringAvailable s=AH.supportsSteering (agentCapabilities s) && Prompting `elem` M.elems (pending s)
+  && not (steeringPending s || M.member "" (agentControls s))
+
 busy :: State -> Bool
 busy s=not (M.null (pending s)) || not (isNothing (queuedPrompt s)) || not (isNothing (promptPreparation s))
 
@@ -931,7 +935,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
               lastSession=Just (provider s,root,sid)}
             saved<-persist (resumeRecordPath s) (object ["provider" .= launchValue (provider s),"cwd" .= root,"sessionId" .= sid])
             syncConversationAgent runtime
-            sendQueued runtime d {agentSettings=publicAgentSettings caps,agentSteering=AH.supportsSteering caps,
+            sendQueued runtime d {agentSettings=publicAgentSettings caps,agentSteering=False,
               status=either ("Session opened; could not save ID: "<>) (const "Conversation ready.") saved}
     Just (ContextPrompt steering text control worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
@@ -1132,7 +1136,8 @@ tickConversation runtime@(ConversationState _ ref _ _) original = do
     _ -> pure ()
   laidOut<-revealQuestion runtime advanced
   afterDismiss<-readIORef ref
-  let rendered=laidOut {agentReplying=primaryBusy afterDismiss,agentQueued=queryCount "" (queuedQueries afterDismiss)}
+  let rendered=laidOut {agentReplying=primaryBusy afterDismiss,agentSteering=primarySteeringAvailable afterDismiss,
+        agentQueued=queryCount "" (queuedQueries afterDismiss)}
   syncConversationAgent runtime
   visible<-refreshChildConversation runtime rendered
   shown<-present runtime visible
@@ -1308,7 +1313,7 @@ receiveProviderEvent runtime@(ConversationState _ ref _ agents) d owner event=do
     AH.ProviderCapabilities caps->do
       modifyIORef' ref (\state->state {agentCapabilities=caps})
       publishPrimaryEvent runtime event
-      pure d {agentSettings=publicAgentSettings caps,agentSteering=AH.supportsSteering caps,contextMenu=Nothing}
+      pure d {agentSettings=publicAgentSettings caps,agentSteering=primarySteeringAvailable (s {agentCapabilities=caps}),contextMenu=Nothing}
     AH.ProviderUsage used size->publishPrimaryEvent runtime event >> pure d {agentContextUsage=Just (used,size)}
     _->publishPrimaryEvent runtime event >> pure d
 
@@ -1956,7 +1961,7 @@ captureAgentSettings (ConversationState _ ref _ _) desktop=do
     { Settings.settingsExecutable=executable,Settings.settingsArgumentCount=argumentCount
     , Settings.settingsEnvironmentNames=environmentNames,Settings.settingsConnected=connected
     , Settings.settingsSelectedAgent=if T.null target then Nothing else Just target
-    , Settings.settingsReplying=primaryBusy state,Settings.settingsSteering=agentSteering desktop
+    , Settings.settingsReplying=primaryBusy state,Settings.settingsSteering=AH.supportsSteering (agentCapabilities state)
     , Settings.settingsContextUsage=agentContextUsage desktop,Settings.settingsOptions=map setting options
     , Settings.settingsContext=Null,Settings.settingsContextError=Nothing }
   (registry,command)<-evaluate (settingsCommands state)
@@ -2215,11 +2220,11 @@ performChild runtime@(ConversationState _ ref _ agents) action values d=do
     "send" | M.member target (agentControls state) -> pure d {status="Wait for the child operation before sending."}
     "send" -> send hub ident text Nothing
     "cancel" -> case M.lookup target (childCancels state) of
-      Just _ -> pure d {status="Cancellation requested."}
+      Just _ -> pure d {status="Cancellation requested.",childAgentSteering=False}
       Nothing -> do
         worker<-async (AH.cancelAgent hub AH.Human ident)
         modifyIORef' ref (\s->s {childCancels=M.insert target worker (childCancels s),queuedQueries=filter ((/=target).queryTarget) (queuedQueries s)})
-        pure d {status="Cancellation requested."}
+        pure d {status="Cancellation requested.",childAgentSteering=False}
     "toggle-activity" | [activityId]<-values -> do
       let next=toggleExpansion target (ActivityExpansion activityId) state
       writeIORef ref next
@@ -2277,7 +2282,8 @@ refreshChildConversation (ConversationState _ ref _ agents) d=do
     -- Controls can complete after the tick's initial projection. Publish their
     -- settled state together with draft adoption, not one UI tick afterward.
     current<-readIORef ref
-    pure original {agentReplying=primaryBusy current,agentQueued=queryCount "" (queuedQueries current)}
+    pure original {agentReplying=primaryBusy current,agentSteering=primarySteeringAvailable current,
+      agentQueued=queryCount "" (queuedQueries current)}
   else do
     let target=conversationTarget original
         hub=AR.agentHub agents
@@ -2285,15 +2291,18 @@ refreshChildConversation (ConversationState _ ref _ agents) d=do
     case selected of
       Left err -> pure original {status=err,agentReplying=False,agentQueued=0,childAgentSettings=[],childAgentSteering=False,childAgentContextUsage=Nothing}
       Right entry -> do
+        steeringTurn<-AH.agentSteeringTurn hub (AH.AgentId target)
         let signature=(target,entry)
             name=fromMaybe target (field "name" entry)
             busyChild=field "status" entry `elem` [Just ("running"::Text),Just "cancelling",Just "starting",Just "configuring"]
             live=field "status" entry `elem` [Just ("idle"::Text),Just "running",Just "cancelling",Just "configuring"]
             capabilities=fromMaybe Null (field "capabilities" entry)
             usage=do value<-field "contextUsage" entry; (,) <$> field "used" value <*> field "size" value
+            controlPending=M.member target (agentControls state) && target `notElem` controlsDone
+            cancelling=M.member target (childCancels state) && target `notElem` finished
             projected=original {childAgentSettings=if live then parseAgentSettings capabilities else [],
-              childAgentSteering=live && field "steering" capabilities==Just True,childAgentContextUsage=if live then usage else Nothing,
-              agentReplying=busyChild || M.member target (agentControls state) && target `notElem` controlsDone,agentQueued=fromMaybe 0 (field "queued" entry)+queryCount target (queuedQueries state),
+              childAgentSteering=not (isNothing steeringTurn || controlPending || cancelling),childAgentContextUsage=if live then usage else Nothing,
+              agentReplying=busyChild || controlPending,agentQueued=fromMaybe 0 (field "queued" entry)+queryCount target (queuedQueries state),
               conversationViews=M.adjust (\v->v {conversationName=name}) target (conversationViews original)}
         current<-readIORef ref
         -- Desktop and Hub checkpoints are independent. Keep a recovered view
@@ -2477,8 +2486,8 @@ submitConversationEditor runtime@(ConversationState _ ref _ _) mount slot origin
           if previous then pure d {status="Preparing the submitted draft..."}
           else if M.member target (agentControls state) && (slot/=Editor.DefaultEditor || maybe True ((/=Editor.DefaultEditor).Editor.submissionSlot) (fst =<< M.lookup target (agentControls state)))
             then pure d {status="A conversation input operation is already pending."}
-          else if slot==Editor.AlternateEditor && T.null target && (not (agentSteering d) || Prompting `notElem` M.elems (pending state) || steeringPending state)
-            then pure d {status="No active turn is available for steering; use Query."}
+          else if slot==Editor.AlternateEditor && (not (conversationSteering d) || T.null target && not (primarySteeringAvailable state))
+            then pure d {status=steeringUnavailable}
           else do
             context<-captureEditorContext runtime target
             captured<-Editor.captureDraftSubmission mount slot (composerBuffer d)
@@ -2521,7 +2530,7 @@ startPrimaryEditor runtime@(ConversationState _ _ _ agents) submitted (ChatEdito
               (if isNothing provider then Nothing else expected) text
             Editor.AlternateEditor->case (expected,turn) of
               (Just receipt,Just active)->AH.steerAgentAt (AR.agentHub agents) receipt active text
-              _->pure (Left "No active turn is available for steering; use Query.")
+              _->pure (Left steeringUnavailable)
     result<-Editor.invokeEditorAction editor services submitted
       `finally` modifyMVar_ liveCall (const (pure False))
     pure (either (Left . T.pack . show) (Right . ConversationInputAccepted) result)
@@ -2538,7 +2547,7 @@ startChildEditor runtime@(ConversationState _ _ _ agents) submitted (ChatEditorC
               Editor.DefaultEditor->fmap (fmap (const ())) (AH.sendAgentAt (AR.agentHub agents) AH.Human receipt (composerMarkdown text))
               Editor.AlternateEditor->case turn of
                 Just active->AH.steerAgentAt (AR.agentHub agents) receipt active (composerMarkdown text)
-                Nothing->pure (Left "No active turn is available for steering; use Query.")
+                Nothing->pure (Left steeringUnavailable)
     -- The captured Hub receipt performs atomic admission. Revocation shares the
     -- call gate, so an admitted provider call drains and escaped calls reject.
     result<-Editor.invokeEditorAction editor services submitted

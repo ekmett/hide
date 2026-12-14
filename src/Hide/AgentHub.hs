@@ -439,7 +439,9 @@ agentSteeringTurn (AgentHub _ _ ref) ident=do
   state<-readTVarIO ref
   pure $ if hubClosed state then Nothing else do
     entry<-M.lookup ident (hubEntries state)
-    entrySteerTurn entry
+    if entryPhase entry==Running && supportsSteering (entryCaps entry) && not (isJust (entryControl entry))
+      then entrySteerTurn entry
+      else Nothing
 
 steerAgent :: AgentHub -> AgentId -> Text -> IO (Either Text ())
 steerAgent hub ident=steerAgentChecked hub ident Nothing
