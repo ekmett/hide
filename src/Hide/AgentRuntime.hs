@@ -17,10 +17,10 @@
 module Hide.AgentRuntime
   ( AgentRuntime, AgentRequest(..), ProviderCall(..), primaryProviderHost, publishProviderEvent, retireProviderCalls, PrimaryDelivery, deliveryMessage, admitPrimaryDelivery, rejectPrimaryDelivery, completePrimaryDelivery, primaryDeliveryActive, acknowledgePrimaryDelivery, deliveryTurn, deliverySubmission, PrimaryControl(..), requestPrimaryQuery, primaryControlCurrent, rejectPrimaryControl, failPrimaryControl, withAgentRuntime, withAgentRuntimeUsing
   , agentHub, agentAccess, primaryAgent, beginPrimaryAcquisition, primaryServers, retirePrimaryAcquisition, drainAgentRequests
-  , syncPrimary, recordPrimaryEvent, failPendingPrimary, agentSession, agentSavedLaunchAvailable, agentDirectoryResources, checkpointAgents, activateAgentCheckpoint, runtimeNotice, requestAgentCreation, requestAgentReconnect
+  , PrimaryCancellation(..), primaryCancellationAction, syncPrimary, recordPrimaryEvent, failPendingPrimary, agentSession, agentSavedLaunchAvailable, agentDirectoryResources, checkpointAgents, activateAgentCheckpoint, runtimeNotice, requestAgentCreation, requestAgentReconnect
   ) where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (ThreadId, threadDelay)
 import Control.Concurrent.MVar
 import Control.Concurrent.Async (Async, async, cancel, poll, withAsync)
 import Control.Exception (IOException, bracket, finally, mask_, mask, onException, try, evaluate)
@@ -64,13 +64,16 @@ import Hide.Session
 -- Consumers must reject stale requests already resolved elsewhere.
 data AgentRequest = DeliverPrimary !PrimaryDelivery
   | ControlPrimary PrimaryControl
-  | CancelPrimary | EndPrimary
+  | CancelPrimary !PrimaryCancellation | EndPrimary
   | ProviderPermission AgentId ProviderPermission (MVar (Either Text (Maybe Text)))
   | forall a. NativeProviderRequest !ProviderIdentity !FilePath !(ProviderCall a) !(MVar (Either Text a))
   | ProviderEvent !ProviderIdentity !DriverEvent
   | ProviderContentEvent !ProviderIdentity !(Maybe ProviderTurnId) !ProviderContent
   | AgentReconnected AgentId (Either Text ())
   | AgentCreated (Either Text (AgentId,Int))
+
+data PrimaryCancellation = CancelPrimaryTurn !ProviderTurnId | CancelPrimaryPreparation !ThreadId
+  deriving (Eq)
 -- Fixed host requests decoded only by the provider adapter. Their typed result
 -- cells retain the original call lifetime through worker preparation/adoption.
 data ProviderCall a where
@@ -350,8 +353,8 @@ drainAgentRequests runtime = do
 -- | Publish primary capabilities and exact connection identity. A replacement
 -- client invalidates captured controls even if it reuses the same session key;
 -- capability refresh retains the existing provider lifetime and delivery receipt.
-syncPrimary :: AgentRuntime -> FilePath -> Maybe ProviderIdentity -> Text -> Capabilities -> Bool -> Maybe ProviderTurnId -> IO (Either Text ())
-syncPrimary runtime directory client key caps busy turn = do
+syncPrimary :: AgentRuntime -> FilePath -> Maybe ProviderIdentity -> Text -> Capabilities -> Bool -> Maybe ProviderTurnId -> Maybe PrimaryCancellation -> IO (Either Text ())
+syncPrimary runtime directory client key caps busy turn cancelTarget = do
   let connection=client
   previous <- readMVar (runtimeState runtime)
   let signature=(directory,connection,key,caps)
@@ -389,8 +392,12 @@ syncPrimary runtime directory client key caps busy turn = do
               pure (Right ())
   -- Busy state changes independently of session metadata, including while a
   -- malformed policy prevents a metadata update.
-  setExternalAgentBusy (agentHub runtime) (primaryAgent runtime) busy turn
+  setExternalAgentWork (agentHub runtime) (primaryAgent runtime) busy turn
+    (Just (primaryCancellationAction runtime directory connection key cancelTarget))
   pure result
+
+primaryCancellationAction :: AgentRuntime -> FilePath -> Maybe ProviderIdentity -> Text -> Maybe PrimaryCancellation -> IO ()
+primaryCancellationAction runtime=cancelPrimaryWork (runtimeState runtime)
 
 -- | Publish an already-scrubbed update from the exact live primary connection.
 -- The sink retains its Hub incarnation after this check, so concurrent provider
@@ -439,27 +446,23 @@ rejectPrimaryDelivery runtime delivery reason=withMVar (runtimeState runtime) $ 
 -- still update the matching external human turn's existing busy advertisement.
 completePrimaryDelivery :: AgentRuntime -> Maybe ProviderIdentity -> Maybe Text -> Bool -> Either Text ProviderTurnResult -> IO Bool
 completePrimaryDelivery runtime client session busy result=case (client,session) of
-  (Just current,Just key)->do
-    let owner=current
-    modifyMVar (runtimeState runtime) $ \state->
-      if closed state || not (primaryBinding state owner key) then pure (state,False) else do
-        -- This Hub operation is STM-only and cannot re-enter provider callbacks.
-        setExternalAgentBusy (agentHub runtime) (primaryAgent runtime) busy Nothing
-        case admittedPrimary state of
-          Just delivery | Just owner==deliveryProvider delivery && key==deliverySession delivery->do
-            settled<-settleDelivery result delivery
-            pure (state {admittedPrimary=Nothing},settled)
-          _->pure (state,False)
+  (Just owner,Just key)->modifyMVar (runtimeState runtime) $ \state->case primaryState state of
+    Just (directory,Just current,currentKey,_) | not (closed state),owner==current,key==currentKey->do
+      -- Retire the finished turn's cancellation together with its busy
+      -- advertisement, before the Hub can dispatch the next delivery.
+      let cancelWork=primaryCancellationAction runtime directory client key Nothing
+      setExternalAgentWork (agentHub runtime) (primaryAgent runtime) busy Nothing (Just cancelWork)
+      case admittedPrimary state of
+        Just delivery | Just owner==deliveryProvider delivery && key==deliverySession delivery->do
+          settled<-settleDelivery result delivery
+          pure (state {admittedPrimary=Nothing},settled)
+        _->pure (state,False)
+    _->pure (state,False)
   _->pure False
 
 -- | O(1). An admitted primary provider prompt, independent of window selection.
 primaryDeliveryActive :: AgentRuntime -> IO Bool
 primaryDeliveryActive runtime=maybe False (const True) . admittedPrimary <$> readMVar (runtimeState runtime)
-
-primaryBinding :: RuntimeState -> ProviderIdentity -> Text -> Bool
-primaryBinding state owner key=case primaryState state of
-  Just (_,Just expected,sid,_)->owner==expected && key==sid
-  _->False
 
 -- A Hub worker may retain an old driver across replacement before its IO begins.
 -- Preserve its issuance binding through admission instead of adopting a new client.
@@ -576,21 +579,8 @@ primaryDriver state access identity connection directory key caps = AgentDriver
         Right ()->pure (Right (ProviderTurn turn
           (ProviderReply (tryReadMVar cell) (restore (readMVar cell) `finally` retire) retire)
           (modifyMVar_ state $ \current->pure current
-            {requests=requests current++[CancelPrimary | admittedPrimary current==Just delivery && not (closed current)]})))
-  , driverCancel=modifyMVar_ state $ \s -> do
-      let current=driverBinding s directory connection key
-          belongs delivery=deliveryDirectory delivery==directory && deliveryProvider delivery==connection && deliverySession delivery==key
-      when current (mapM_ (rejectPrimaryControl "Agent control cancelled.") (primaryControl s))
-      -- Draining alone is not admission. Only a claimed provider prompt retains
-      -- the Hub reservation until its owner dispatches the terminal response.
-      forM_ (filter belongs (deliveries s)) $ \delivery->unless
-        (admittedPrimary s==Just delivery) (void (settleDelivery (Left "Agent prompt cancelled.") delivery))
-      -- Replacement retires old queued cancels under this same state lock and
-      -- invalidates the binding before replacing the Hub driver. A callback
-      -- captured by Hub before replacement cannot cancel the new UI client.
-      let keep (DeliverPrimary delivery)=not (belongs delivery)
-          keep _=True
-      pure s {requests=filter keep (requests s)++[CancelPrimary | current && not (closed s)]}
+            {requests=requests current++[CancelPrimary (CancelPrimaryTurn turn) | admittedPrimary current==Just delivery && not (closed current)]})))
+  , driverCancel=cancelPrimaryWork state directory connection key Nothing
   , driverStop=do
       ident<-identity
       modifyMVar_ state $ \current->do
@@ -598,6 +588,29 @@ primaryDriver state access identity connection directory key caps = AgentDriver
         pure current {primaryAcquisition=Nothing}
       failDeliveries state "Primary agent ended."
       enqueue state EndPrimary }
+
+cancelPrimaryWork :: MVar RuntimeState -> FilePath -> Maybe ProviderIdentity -> Text -> Maybe PrimaryCancellation -> IO ()
+cancelPrimaryWork state _ _ _ (Just work)=enqueue state (CancelPrimary work)
+cancelPrimaryWork state directory connection key Nothing=modifyMVar_ state $ \s -> do
+  let belongs delivery=deliveryDirectory delivery==directory && deliveryProvider delivery==connection && deliverySession delivery==key
+      keep (DeliverPrimary delivery)=not (belongs delivery)
+      keep _=True
+  if closed s || not (driverBinding s directory connection key) then pure s else do
+    -- Hub cancellation keeps its control reservation until the cancelled
+    -- worker returns. Resolve that binding's control even if its mailbox
+    -- request was already drained but the editor has not adopted it.
+    forM_ (primaryControl s) $ \control->case control of
+      ConfigurePrimary owner sid _ _ | Just owner==connection,sid==key->
+        rejectPrimaryControl "Agent control cancelled." control
+      SteerPrimary owner sid _ _ _ _ | Just owner==connection,sid==key->
+        rejectPrimaryControl "Agent control cancelled." control
+      _->pure ()
+    -- With no editor work published yet, only this driver's delivery receipt
+    -- can own the cancellation. Unadmitted requests never reach the editor.
+    forM_ (filter belongs (deliveries s)) $ \delivery->unless (admittedPrimary s==Just delivery) $
+      void (settleDelivery (Left "Agent prompt cancelled.") delivery)
+    let cancellations=[CancelPrimary (CancelPrimaryTurn (deliveryTurn delivery)) | Just delivery<-[admittedPrimary s],belongs delivery]
+    pure s {requests=filter keep (requests s)++cancellations}
 
 -- | Submit one already captured human query to the existing control mailbox.
 -- The caller owns its declaration worker and original input lifetime. A query
@@ -699,7 +712,6 @@ retireDeliveries retained reason s=do
   mapM_ (settleDelivery (Left reason)) (deliveries s)
   pure s {requests=filter keep (requests s),admittedPrimary=Nothing,primaryControl=case retained of Just control->Just control; Nothing->primaryControl s}
   where keep DeliverPrimary{}=False
-        keep CancelPrimary=False
         keep _=True
 
 enqueue :: MVar RuntimeState -> AgentRequest -> IO ()

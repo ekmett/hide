@@ -21,7 +21,7 @@ module Hide.AgentHub
   , Capabilities(..), ConfigChoice(..)
   , AgentConversationView(..), AgentConversationHistory(..), AgentHistoryRef, agentConversationView, agentHistoryOwnerCurrent
   , AgentDirectoryRow(..), agentDirectoryRows, agentDirectoryRow
-  , newAgentHub, newAgentHubWithLimits, closeAgentHub, spawnAgent, spawnAgentWithTask, reconnectAgent, registerAgent, updateExternalAgent, setExternalAgentBusy, cancelExternalAgentControls, renameAgent, renameAgentIfNamed
+  , newAgentHub, newAgentHubWithLimits, closeAgentHub, spawnAgent, spawnAgentWithTask, reconnectAgent, registerAgent, updateExternalAgent, setExternalAgentBusy, setExternalAgentWork, cancelExternalAgentControls, renameAgent, renameAgentIfNamed
   , configureAgent, agentSteeringTurn, steerAgent, steerAgentAt, listAgents, statusAgent, sendAgent, sendAgentAt, waitAgent, cancelAgent, endAgent
   , HistoryEvent(..), HistoryPage(..), historyAgent, searchAgentHistory, recordAgentEvent, snapshotHub, restoreHub, restoreHubWithLimits
   ) where
@@ -301,12 +301,20 @@ updateExternalAgent hub@(AgentHub readLimits _ ref) ident driver=mask $ \restore
       pure (Right (recordDriverEvent hub ident epoch))
 
 setExternalAgentBusy :: AgentHub -> AgentId -> Bool -> Maybe ProviderTurnId -> IO ()
-setExternalAgentBusy (AgentHub _ _ ref) ident busy turn=atomically $ modifyTVar' ref $ \state->state {hubEntries=M.adjust update ident (hubEntries state)}
+setExternalAgentBusy hub ident busy turn=setExternalAgentWork hub ident busy turn Nothing
+
+-- The cancellation action belongs to this published work. cancelAgent captures
+-- the driver in the same STM transaction that retires its Hub reservation.
+setExternalAgentWork :: AgentHub -> AgentId -> Bool -> Maybe ProviderTurnId -> Maybe (IO ()) -> IO ()
+setExternalAgentWork (AgentHub _ _ ref) ident busy turn cancelWork=atomically $ modifyTVar' ref $ \state->state {hubEntries=M.adjust update ident (hubEntries state)}
   where
     update entry
       | entryExternal entry && entryPhase entry `elem` [Idle,Running,Cancelling] =
-          let updated=entry {entryExternalBusy=busy,entrySteerTurn=turn}
-          in if entryCurrent entry==Nothing && entryPhase entry/=Cancelling
+          let driver=case (cancelWork,entryDriver entry) of
+                (Just cancel,Just current)->let next=current {driverCancel=cancel} in next `seq` Just next
+                _->entryDriver entry
+              updated=entry {entryExternalBusy=busy,entrySteerTurn=turn,entryDriver=driver}
+          in driver `seq` if entryCurrent entry==Nothing && entryPhase entry/=Cancelling
              then updated {entryPhase=restingPhase updated} else updated
       | otherwise=entry
 

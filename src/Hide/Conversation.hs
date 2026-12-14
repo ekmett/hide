@@ -28,6 +28,7 @@ import Hide.AgentLaunches
 import Prelude hiding (reads)
 import Control.DeepSeq (force)
 import qualified Hide.Plugin.AgentSettings as Settings
+import Control.Applicative ((<|>))
 import Control.Exception (IOException, bracket, try, onException, mask, mask_, evaluate, finally)
 #ifdef WITH_WINDOW
 import Control.Concurrent (forkIO)
@@ -35,7 +36,7 @@ import System.Process (createProcess, proc, waitForProcess)
 import System.Environment (getExecutablePath)
 #endif
 import Hide.Session (SessionRecord(..))
-import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, poll, wait)
+import Control.Concurrent.Async (Async, async, asyncThreadId, asyncWithUnmask, cancel, poll, wait)
 import Control.Concurrent.STM (atomically)
 import qualified Hide.Plugin.Menu as Plugin
 import Control.Concurrent.MVar (MVar, tryPutMVar, isEmptyMVar, newMVar, withMVar, modifyMVar_)
@@ -140,18 +141,18 @@ data HumanPreparation
   | PreparingContext !ConversationSessionReceipt
 
 data PromptPreparation
-  = StartingClient !(Maybe SessionAttempt) !(IORef StartupMetadata) !(Async (Either Text AcquiredPrimary))
-  | ContextPrompt !Bool !Text !(Maybe AR.PrimaryControl) !(Async (Either Text ([Text],Value)))
+  = StartingClient !(Maybe SessionAttempt) !(Maybe ProviderTurnId) !(IORef StartupMetadata) !(Async (Either Text AcquiredPrimary))
+  | ContextPrompt !Bool !ProviderTurnId !Text !(Maybe AR.PrimaryControl) !(Async (Either Text ([Text],Value)))
   | SendingPrompt !ProviderTurnId !ProviderSubmission !Text !Value !(Maybe AR.PrimaryControl) !(Async (Either Text ProviderTurn))
   | SteeringPrompt !ProviderSubmission !Text !Value !AR.PrimaryControl !(Async (Either Text ()))
   | PreparingHuman !HumanPreparation !(Async (Either Text HumanResult))
   | Configuring !AR.PrimaryControl !(Async (Either Text AH.Capabilities))
 preparationCancel :: PromptPreparation -> IO ()
-preparationCancel (StartingClient _ _ worker)=do
+preparationCancel (StartingClient _ _ _ worker)=do
   cancel worker
   completed<-poll worker
   case completed of Just (Right (Right (AcquiredPrimary _ driver _)))->AH.driverStop driver; _->pure ()
-preparationCancel (ContextPrompt _ _ _ worker)=cancel worker
+preparationCancel (ContextPrompt _ _ _ _ worker)=cancel worker
 preparationCancel (SendingPrompt _ submission _ _ _ worker)=do
   retireProviderSubmission submission
   cancel worker
@@ -286,7 +287,7 @@ data State = State
   , waitingQuestion :: Maybe QuestionTicket, questionResults :: M.Map Int QuestionResult, questionsClosed :: Bool, lastQuestion :: Maybe Int, lastQuestionInteraction :: Maybe (StableName ChatQuestion)
   , deliveredContext :: Maybe Value
   , agentCapabilities :: AH.Capabilities
-  , lastAgentSync :: Maybe (FilePath,Maybe (ProviderIdentity),Text,AH.Capabilities,Bool,Maybe ProviderTurnId)
+  , lastAgentSync :: Maybe (FilePath,Maybe (ProviderIdentity),Text,AH.Capabilities,Bool,Maybe ProviderTurnId,Maybe AR.PrimaryCancellation)
   , conversationPresenter :: Maybe ConversationPresenter, childRecords :: M.Map Text ChildTranscript
   , toolExpansions :: S.Set (Text,ToolExpansion)
   , agentControls :: M.Map Text (Maybe DraftReceipt,Async (Either Text AgentControlResult))
@@ -511,7 +512,7 @@ performPrimary runtime@(ConversationState _ ref consoles _) action values origin
       ensureEditorWithState True s "" "Primary" d
     ("send",_:prompt:selectionFlag:fileFlag:diagnosticFlag:_) | not (T.null (T.strip prompt)),not (primaryBusy s) ->
       submitPrimaryPrompt runtime s Nothing prompt (selectionFlag=="true",fileFlag=="true",diagnosticFlag=="true") d
-    ("cancel",_) | Just (StartingClient (Just attempt) _ _)<-promptPreparation s ->
+    ("cancel",_) | Just (StartingClient (Just attempt) _ _ _)<-promptPreparation s ->
       abandonSessionAttempt runtime (if isNothing (attemptResume attempt) then "New conversation cancelled." else "Session resume cancelled.") d
     ("cancel",_) -> do
       let agents=conversationAgents runtime
@@ -871,7 +872,7 @@ submitPrimaryPrompt runtime@(ConversationState _ ref _ _) s control prompt (sele
           full=prompt<>(if T.null context then "" else "\n\n"<>context)
           next=appendPrimary [PrimaryMessage UserSpeaker (composerMarkdown prompt)] s {queuedPrompt=Just (full,control),reads=sourceSnapshots d}
       writeIORef ref next
-      opened<-if isNothing (connection s) then start runtime Nothing d else sendQueued runtime d
+      opened<-if isNothing (connection s) then start runtime Nothing d else sendQueued runtime Nothing d
       latest<-readIORef ref
       paint True latest opened
 
@@ -909,6 +910,7 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
       launch<-evaluate (forceLaunch candidateLaunch)
       directory<-evaluate (force selectedDirectory)
       identity<-newProviderIdentity
+      initialTurn<-if isNothing attempt then Just <$> newProviderTurnId else pure Nothing
       metadata<-newIORef (StartupMetadata Nothing Nothing)
       closedFlag<-traverse (evaluate . attemptProviderClosed) attempt
       let emit event=do
@@ -935,7 +937,7 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
           Right driver->pure (Right (AcquiredPrimary root driver history))) `onException` retire) `onException` retire
       writeIORef ref s {provider=launch,providerName=if sameLaunch then providerName s else Nothing,
         providerSavedName=if sameLaunch then providerSavedName s else Nothing,
-        connectionIdentity=Just identity,latestConnectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt metadata worker),
+        connectionIdentity=Just identity,latestConnectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt initialTurn metadata worker),
         retainedPrimaryBody=maybe Nothing (const (retainedPrimaryBody s)) attempt}
       pure d {status="Connecting to agent provider...",agentSteering=False,agentReplying=True,agentContextUsage=Nothing,agentSettings=[]}
   where
@@ -979,15 +981,15 @@ restoreEmptyPrimaryDraft text d
   | otherwise=d
   where draft=M.lookup "" (conversationViews d) >>= (\view->M.lookup (conversationDraftRef view) (editorDrafts d))
 
-sendQueued :: ConversationState -> Desktop -> IO Desktop
-sendQueued (ConversationState _ ref _ _) d = do
+sendQueued :: ConversationState -> Maybe ProviderTurnId -> Desktop -> IO Desktop
+sendQueued (ConversationState _ ref _ _) initialTurn d = do
   s<-readIORef ref
   case (connection s,session s,queuedPrompt s) of
-    (Just _,Just _,Just (prompt,control)) -> beginPromptPreparation ref False prompt control d
+    (Just _,Just _,Just (prompt,control)) -> beginPromptPreparation ref initialTurn False prompt control d
     _ -> pure d
 
-beginPromptPreparation :: IORef State -> Bool -> Text -> Maybe AR.PrimaryControl -> Desktop -> IO Desktop
-beginPromptPreparation ref steering text control d = mask $ \restore -> do
+beginPromptPreparation :: IORef State -> Maybe ProviderTurnId -> Bool -> Text -> Maybe AR.PrimaryControl -> Desktop -> IO Desktop
+beginPromptPreparation ref initialTurn steering text control d = mask $ \restore -> do
   s<-readIORef ref
   if not (isNothing (promptPreparation s)) || not (null (retiringRequests s))
     then do
@@ -995,16 +997,17 @@ beginPromptPreparation ref steering text control d = mask $ \restore -> do
       when (not steering && not (isNothing control)) (modifyIORef' ref (\state->state {queuedPrompt=Nothing}))
       pure d {status="Waiting for the previous agent request to stop."}
     else do
+      turn<-maybe newProviderTurnId pure (initialTurn <|> (AR.deliveryTurn <$> queuedDelivery s))
       worker<-async (restore (preparePrompt s text))
-      modifyIORef' ref (\state -> state {promptPreparation=Just (ContextPrompt steering text control worker)})
+      modifyIORef' ref (\state -> state {promptPreparation=Just (ContextPrompt steering turn text control worker)})
       pure d {status="Preparing agent context...",agentReplying=True}
 
 pollPromptPreparation :: ConversationState -> Desktop -> IO Desktop
 pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
   s<-readIORef ref
   case promptPreparation s of
-    Nothing->if isNothing (queuedPrompt s) then pollQueuedPrimaryEditor runtime s d else sendQueued runtime d
-    Just (StartingClient attempt metadata worker)->poll worker >>= \ready->case ready of
+    Nothing->if isNothing (queuedPrompt s) then pollQueuedPrimaryEditor runtime s d else sendQueued runtime Nothing d
+    Just (StartingClient attempt initialTurn metadata worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
       Just result->case either (const (Left "Could not start the primary provider.")) id result of
         Left err | Just _<-attempt->sessionAttemptFailed runtime err d
@@ -1034,12 +1037,13 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
                 retainedPrimaryBody=Nothing,deliveredContext=Nothing,agentCapabilities=caps,lastAgentSync=Nothing,
                 lastSession=Just record}
               saveResumeRecord (resumeWriter s) record
-            syncConversationAgent runtime
-            forM_ usage $ \(used,size)->publishPrimaryEvent runtime (AH.ProviderUsage used size)
-            sendQueued runtime d {agentSettings=publicAgentSettings caps,agentSteering=False,
+            prepared<-sendQueued runtime initialTurn d {agentSettings=publicAgentSettings caps,agentSteering=False,
               agentContextUsage=usage,
               status="Conversation ready."}
-    Just (ContextPrompt steering text control worker)->poll worker >>= \ready->case ready of
+            syncConversationAgent runtime
+            forM_ usage $ \(used,size)->publishPrimaryEvent runtime (AH.ProviderUsage used size)
+            pure prepared
+    Just (ContextPrompt steering preparedTurn text control worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
       Just result->do
         modifyIORef' ref (\state->state {promptPreparation=Nothing})
@@ -1062,7 +1066,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
                 mapM_ (AR.rejectPrimaryControl err) expired
                 pure d {status=err}
             else do
-              turn<-maybe newProviderTurnId (pure . AR.deliveryTurn) (queuedDelivery s)
+              let turn=preparedTurn
               -- Prepared context changes text, never the original Hub author or seat.
               let original=maybe (AH.HubMessage 0 AH.Human query True) AR.deliveryMessage (queuedDelivery s)
               sending<-async (AH.driverDeliver driver turn (original {AH.messageText=query}) extra submission)
@@ -1260,7 +1264,7 @@ tickConversation runtime@(ConversationState _ ref _ _) original = do
           pure $ if live && either (const False) (const True) active
             then Just ("Human answer to ask_user question "<>T.pack (show ident)<>" (submitted explicitly):\n\n"<>answer) else Nothing
       writeIORef ref afterEvents {queuedQueries=before++rest,queuedPrompt=(\value->(value,Nothing)) <$> text,reads=sourceSnapshots updated}
-      maybe (pure updated) (const (sendQueued runtime updated)) text
+      maybe (pure updated) (const (sendQueued runtime Nothing updated)) text
     _ -> pure updated
   current<-readIORef ref
   -- Esc/Cancel of a permission dialog denies it; it must never leave the peer waiting.
@@ -1291,7 +1295,7 @@ primaryTranscriptOwner state=case retainedPrimaryBody state of
 
 displayedPrimaryTranscript :: State -> Transcript.PrimaryTranscript
 displayedPrimaryTranscript state=case promptPreparation state of
-  Just (StartingClient (Just attempt) _ _)->attemptPreviousTranscript attempt
+  Just (StartingClient (Just attempt) _ _ _)->attemptPreviousTranscript attempt
   _->transcript state
 
 -- Capture every received source root, including closed/inert views. Painting
@@ -1437,7 +1441,7 @@ receiveProviderEvent :: ConversationState -> Desktop -> ProviderIdentity -> AH.D
 receiveProviderEvent runtime@(ConversationState _ ref _ agents) d owner event=do
   s<-readIORef ref
   if connectionIdentity s/=Just owner then pure d else case event of
-    AH.ProviderClosed | Just (StartingClient (Just _) _ _)<-promptPreparation s->
+    AH.ProviderClosed | Just (StartingClient (Just _) _ _ _)<-promptPreparation s->
       -- The worker can still report an actionable startup error. A
       -- driver returned after this notification cannot be adopted.
       pure d
@@ -1451,7 +1455,7 @@ receiveProviderEvent runtime@(ConversationState _ ref _ agents) d owner event=do
          queuedQueries=childQueries (queuedQueries retired),
          ownedTerminals=S.empty,terminalWaiters=M.empty})
       pure updated {status="Agent disconnected.",agentSteering=False}
-    _ | Just (StartingClient _ metadata _)<-promptPreparation s->do
+    _ | Just (StartingClient _ _ metadata _)<-promptPreparation s->do
       case event of
         AH.ProviderCapabilities caps->modifyIORef' metadata $ \(StartupMetadata _ usage)->StartupMetadata (Just caps) usage
         AH.ProviderUsage used size->modifyIORef' metadata $ \(StartupMetadata caps _)->StartupMetadata caps (Just (used,size))
@@ -1652,7 +1656,7 @@ retireRequests :: IORef State -> IO State
 retireRequests ref = mask $ \restore -> do
   s<-readIORef ref
   case promptPreparation s of
-    Just (ContextPrompt _ _ control _)->mapM_ (AR.rejectPrimaryControl "Agent control cancelled.") control
+    Just (ContextPrompt _ _ _ control _)->mapM_ (AR.rejectPrimaryControl "Agent control cancelled.") control
     Just (SendingPrompt _ submission _ _ control _)->retireProviderSubmission submission >> mapM_ (AR.rejectPrimaryControl "Agent control cancelled.") control
     Just (SteeringPrompt submission _ _ control _)->retireProviderSubmission submission >> AR.rejectPrimaryControl "Agent control cancelled." control
     Just (Configuring control _)->AR.rejectPrimaryControl "Agent control cancelled." control
@@ -1664,7 +1668,7 @@ retireRequests ref = mask $ \restore -> do
       keepQuery _=True
       keepDrafts=s {queuedQueries=filter keepQuery (queuedQueries s)}
       retired=case promptPreparation s of
-        Just (StartingClient (Just attempt) _ _)->keepDrafts
+        Just (StartingClient (Just attempt) _ _ _)->keepDrafts
           {provider=attemptPreviousLaunch attempt,providerName=attemptPreviousName attempt,
            providerSavedName=attemptPreviousSavedName attempt,connectionIdentity=Nothing,
            transcript=attemptPreviousTranscript attempt,lastMessageAt=attemptPreviousTimestamp attempt}
@@ -2253,12 +2257,23 @@ syncConversationAgent runtime@(ConversationState _ ref _ _) = do
       caps=agentCapabilities s
       externallyBusy=busy s && not deliveryActive
       steeringTurn=if Prompting `elem` M.elems (pending s) then currentTurn s else Nothing
-      signature=(project s,owner,key,caps,externallyBusy,steeringTurn)
+      cancelTarget=primaryCancellation s
+      signature=(project s,owner,key,caps,externallyBusy,steeringTurn,cancelTarget)
   when (lastAgentSync s/=Just signature) $ do
-    result<-AR.syncPrimary (conversationAgents runtime) (project s) (connectionIdentity s) key caps externallyBusy steeringTurn
+    result<-AR.syncPrimary (conversationAgents runtime) (project s) (connectionIdentity s) key caps externallyBusy steeringTurn cancelTarget
     case result of
       Left _ -> pure () -- Invalid policy stays fail-closed and can be repaired live.
       Right () -> modifyIORef' ref (\state -> state {lastAgentSync=Just signature})
+
+primaryCancellation :: State -> Maybe AR.PrimaryCancellation
+primaryCancellation s=case currentTurn s of
+  Just turn->Just (AR.CancelPrimaryTurn turn)
+  Nothing->case promptPreparation s of
+    Just (StartingClient _ (Just turn) _ _)->Just (AR.CancelPrimaryTurn turn)
+    Just (StartingClient _ Nothing _ worker)->Just (AR.CancelPrimaryPreparation (asyncThreadId worker))
+    Just (ContextPrompt _ turn _ _ _)->Just (AR.CancelPrimaryTurn turn)
+    Just (Configuring _ worker)->Just (AR.CancelPrimaryPreparation (asyncThreadId worker))
+    _->Nothing
 
 denyChild :: Approval -> IO ()
 denyChild (ChildPermission _ _ reply)=void (tryPutMVar reply (Right Nothing))
@@ -2281,7 +2296,7 @@ drainConversationAgents runtime@(ConversationState _ ref _ agents) d=do
                   attribution=if AH.messageIsUserSeat msg then "Human message" else author<>" sent a peer message, not the human user seat"
               writeIORef ref (appendPrimary [PrimaryMessage (PeerSpeaker (AH.messageAuthor msg)) (AH.messageText msg)] s
                 {queuedPrompt=Just (attribution<>"\n\n"<>AH.messageText msg,Nothing),queuedDelivery=Just delivery,reads=sourceSnapshots desktop})
-              sendQueued runtime desktop
+              sendQueued runtime Nothing desktop
         _->AR.rejectPrimaryDelivery agents delivery "The main conversation is not ready; connect it and retry." >> pure desktop
     apply desktop (AR.ControlPrimary control)=do
       state<-readIORef ref
@@ -2318,9 +2333,11 @@ drainConversationAgents runtime@(ConversationState _ ref _ agents) d=do
               pure desktop {status="Updating conversation settings...",agentReplying=True}
         AR.SteerPrimary _ _ turn msg _ _
           | currentTurn state==Just turn,Prompting `elem` M.elems (pending state),not (steeringPending state)->
-              beginPromptPreparation ref True (AH.messageText msg) (Just control) desktop
+              beginPromptPreparation ref Nothing True (AH.messageText msg) (Just control) desktop
         _->AR.rejectPrimaryControl "The primary turn changed before control admission; draft kept." control >> pure desktop
-    apply desktop AR.CancelPrimary=performPrimary runtime "cancel" [] desktop
+    apply desktop (AR.CancelPrimary target)=do
+      s<-readIORef ref
+      if primaryCancellation s==Just target then performPrimary runtime "cancel" [] desktop else pure desktop
     apply desktop AR.EndPrimary=do
       cleared<-cancelQuestion runtime "Agent session ended." desktop
       (_,updated)<-retireProviderResources runtime "Agent session ended." cleared
@@ -2664,7 +2681,7 @@ showConversationFrame target desktop=case M.lookup target (conversationViews des
 
 preparingSteer :: PromptPreparation -> Bool
 preparingSteer StartingClient{}=False
-preparingSteer (ContextPrompt steering _ _ _)=steering
+preparingSteer (ContextPrompt steering _ _ _ _)=steering
 preparingSteer SteeringPrompt{}=True
 preparingSteer _=False
 

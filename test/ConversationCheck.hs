@@ -605,9 +605,10 @@ completionOrderChecks=withTextPresentation $ \presentation->
     delivered<-STM.newTQueueIO
     replies<-STM.newTVarIO []
     stopped<-newEmptyMVar
+    acquiredOwner<-newEmptyMVar
     let caps=AH.Capabilities False False False []
         stop=STM.atomically $ STM.readTVar replies >>= mapM_ (\cell->void (STM.tryPutTMVar cell (Left "Provider stopped.")))
-        acquire _ _ _ _ _ host _ emit=pure $ Right AH.AgentDriver
+        acquire _ identity _ _ _ host _ emit=void (tryPutMVar acquiredOwner identity) >> pure (Right AH.AgentDriver
           { AH.driverDirectory=root,AH.driverSessionKey="completion-order",AH.driverCapabilities=caps
           , AH.driverConfigure=const (pure (Right caps)),AH.driverCancel=stop
           , AH.driverStop=stop >> void (tryPutMVar stopped ())
@@ -640,7 +641,7 @@ completionOrderChecks=withTextPresentation $ \presentation->
                   receipt=Provider.ProviderTurn turn (Provider.ProviderReply pollReply (STM.atomically (STM.readTMVar cell)) retire) cancelTurn
               when (AH.messageText query=="early") (message "Final early text" >> finish)
               STM.atomically (STM.writeTQueue delivered (turn,publish,finish,firstPoll))
-              pure (Right receipt) }
+              pure (Right receipt) })
         send runtime text d=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d
           [AgentAction "send" ["0",text,"false","false","false"]]
         await runtime label predicate desktop=timeout 8000000 (loop desktop) >>= maybe (error ("Completion order: "++label)) pure
@@ -704,6 +705,26 @@ completionOrderChecks=withTextPresentation $ \presentation->
             polledTicket<-await runtime "Hub turn owned by Primary"
               (const ((==Just False) . fst <$> STM.readTVarIO observation)) startedTicket
             pure (ticket,finishTicket,polledTicket)
+      owner<-takeMVar acquiredOwner
+      providerRoot<-canonicalizePath root
+      let cancelA=AR.primaryCancellationAction agents providerRoot (Just owner) "completion-order"
+            (Just (AR.CancelPrimaryTurn omittedTurn))
+      ticketB<-AH.sendAgent hub AH.Human primary "successor to completed turn" >>= right
+      admittedB<-await runtime "successor is delivered" (const (not <$> STM.atomically (STM.isEmptyTQueue delivered))) settledOmission
+      (_,_,_,pollB)<-STM.atomically (STM.readTQueue delivered)
+      activeB<-await runtime "successor is active" (const ((==Just False) . fst <$> STM.readTVarIO pollB)) admittedB
+      cancelA
+      drainedStale<-tickPresented presentation runtime activeB
+      afterStale<-tickPresented presentation runtime drainedStale
+      stillRunning<-waitTicket ticketB 0
+      (_,completedB)<-STM.readTVarIO pollB
+      check "delayed cancellation for A does not cancel the queued successor"
+        (not completedB && field "status" stillRunning==Just ("running"::T.Text))
+      AH.cancelAgent hub AH.Human primary >>= right
+      afterCurrent<-await runtime "current successor cancellation settles" (idle runtime) afterStale
+      cancelledB<-waitTicket ticketB 1000
+      check "cancelling B still reaches its own delivery"
+        (field "status" cancelledB==Just ("cancelled"::T.Text))
       afterCancellations<-foldM (\d (viaHub,lateCancel)->do
         (ticket,finishTicket,active)<-startTicket "test cancellation" d
         when lateCancel finishTicket
@@ -720,7 +741,7 @@ completionOrderChecks=withTextPresentation $ \presentation->
         check "a late cancellation preserves success and an acknowledged cancel reports cancellation"
           (field "status" outcome==Just (if lateCancel then "completed" else "cancelled"::T.Text) &&
            status settledCancel==(if lateCancel then "Agent: end_turn" else "Agent: cancelled"))
-        pure settledCancel) settledOmission [(False,False),(False,True),(True,False),(True,True)]
+        pure settledCancel) afterCurrent [(False,False),(False,True),(True,False),(True,True)]
       (ignoredTicket,_,ignoring)<-startTicket "ignored cancel" afterCancellations
       AH.cancelAgent hub AH.Human primary >>= right
       timedOut<-await runtime "unacknowledged cancellation retires the provider"
