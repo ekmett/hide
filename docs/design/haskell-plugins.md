@@ -890,11 +890,11 @@ already consumed by the provider. Unknown steering ownership retires the
 connection rather than replaying the draft. Startup/context delivery advances
 only at the corresponding successful admission or steering acknowledgement.
 
-Primary and child model/effort changes and human steering use the same
-`AgentHub.configureAgentAt` and `steerAgentAt` reservation. The primary driver
-enters the existing session mailbox with its host-issued provider identity and
-private session key. Only an `injected` steering outcome consumes the submitted
-draft. Cancellation, rejection and uncertain ownership retain it. Primary Cancel
+Primary and child model/effort changes and human steering use the Hub control
+reservation. Steering captures the submitted turn and passes it through the
+Hub, the primary mailbox when applicable, and the driver's send admission.
+A driver returns success only after the provider confirms injection into that
+turn. Cancellation, rejection and uncertain ownership retain the draft. Primary Cancel
 retires queued input, questions and host requests synchronously before requesting
 provider cancellation. Cancelling turns refuse steering until their real terminal
 reply or provider retirement.

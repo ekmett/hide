@@ -195,7 +195,7 @@ checks=withInspector $ \inspector->withSystemOne $ \systemOne->bracket temporary
         ensure "selected rename range remains editable after refresh" (inputValue typed==Just ("N",Selection 1 1))
         -- Capture the target, then reorder metadata before applying the dialog.
         let caps=AH.Capabilities False False False []
-            driver=AH.AgentDriver root "private-peer-key" caps (const (pure (Right caps))) (\turn _ _ _->completedTurn turn (pure (Right Null))) (pure ()) (pure ()) (\_ _ _->pure (Left "unsupported"))
+            driver=AH.AgentDriver root "private-peer-key" caps (const (pure (Right caps))) (\turn _ _ _->completedTurn turn (pure (Right Null))) (pure ()) (pure ()) (\_ _ _ _->pure (Left "unsupported"))
         peer<-AH.registerAgent hub "A peer" root driver >>= right
         let primaryNamed name _=do
               current<-AH.statusAgent hub AH.Human primary >>= right

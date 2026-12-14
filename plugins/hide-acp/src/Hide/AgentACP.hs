@@ -247,8 +247,8 @@ configure runtime sid initialized settings=(withMVar (serial runtime) $ \_ -> sa
     either (\err->close runtime >> raise err) (const (pure ())) result
   readIORef (configuration runtime) >>= publicCapabilities runtime initialized) `onException` close runtime
 
-steer :: Runtime -> Text -> Bool -> HubMessage -> [Text] -> ProviderSubmission -> IO (Either Text Value)
-steer runtime sid supported message extra submission=steerBlocks runtime sid supported
+steer :: Runtime -> Text -> Bool -> ProviderTurnId -> HubMessage -> [Text] -> ProviderSubmission -> IO (Either Text ())
+steer runtime sid supported turn message extra submission=steerBlocks runtime sid supported turn
   (attributedMessage message:extra) submission
 
 attributedMessage :: HubMessage -> Text
@@ -313,27 +313,32 @@ beginTurn runtime sid turn blocks submission=safely $ mask $ \restore->do
       receipt=ProviderReply (atomically (tryReadTMVar reply)) (awaitTurnCell runtime reply) cancelExact
   pure (ProviderTurn turn receipt cancelExact)
 
-steerBlocks :: Runtime -> Text -> Bool -> [Text] -> ProviderSubmission -> IO (Either Text Value)
-steerBlocks runtime sid supported blocks submission=safely $ do
+steerBlocks :: Runtime -> Text -> Bool -> ProviderTurnId -> [Text] -> ProviderSubmission -> IO (Either Text ())
+steerBlocks runtime sid supported turn blocks submission=safely $ do
   unless supported (raise "The provider does not advertise steering support.")
   unless (not (null blocks) && length blocks<=8 && all (not . T.any (=='\0')) blocks) (raise "Invalid steering blocks.")
-  result<-withRequestPrepared runtime submission "_session/steering" (object ["sessionId" .= sid,
+  result<-withRequestPrepared runtime turn submission "_session/steering" (object ["sessionId" .= sid,
     "prompt" .= [object ["type" .= ("text"::Text),"text" .= text] | text<-blocks],
     "_meta" .= object ["steering" .= object ["idleBehavior" .= ("promptRequired"::Text)]]])
   case result >>= \value->maybe (Left "Unknown steering outcome.") Right (field "outcome" value::Maybe Text) of
-    Right "injected"->pure (object ["outcome" .= ("injected"::Text)])
+    Right "injected"->pure ()
     Right "promptRequired"->raise "The turn finished before steering; the draft was kept. Use Enter to send it."
     Right "failed"->raise "The provider rejected steering; the draft was kept."
     _->close runtime >> raise "Steering ownership could not be confirmed; the provider was stopped. The draft was kept; inspect history before resending."
 
-withRequestPrepared :: Runtime -> ProviderSubmission -> Text -> Value -> IO (Either Text Value)
-withRequestPrepared runtime submission method args=mask $ \restore->do
+withRequestPrepared :: Runtime -> ProviderTurnId -> ProviderSubmission -> Text -> Value -> IO (Either Text Value)
+withRequestPrepared runtime turn submission method args=mask $ \restore->do
   frame<-restore (A.prepareRequest (client runtime) method args)
   reply<-newEmptyTMVarIO
   registered<-modifyMVar (pending runtime) $ \requests->do
+    active<-readIORef (activeTurn runtime)
+    cancelling<-readTVarIO (cancelled runtime)
+    unless (fmap fst active==Just turn && not cancelling)
+      (raise "The original turn is no longer available for steering; the draft was kept.")
     sent<-A.requestPrepared frame $ do
       alive<-readTVar (live runtime)
-      if alive then claimProviderSubmission submission else pure False
+      stopped<-readTVar (cancelled runtime)
+      if alive && not stopped then claimProviderSubmission submission else pure False
     case sent of
       Left err->raise err
       Right value->pure (maybe requests (\ident->M.insert ident (method,reply) requests) value,value)

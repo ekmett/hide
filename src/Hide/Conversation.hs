@@ -99,7 +99,7 @@ data Phase = Prompting | CancellingPrompt deriving Eq
 -- names in ContentVersion retain no Buffer/Undo; selection/focus are independent.
 type DraftReceipt = Editor.DraftSubmission
 -- Immutable input context captured at the original human input turn.
-data ChatEditorContext = ChatEditorContext !Text !(StableName ProviderLaunch) !(Maybe ProviderReceipt) !(Maybe AH.AgentConfigRef)
+data ChatEditorContext = ChatEditorContext !Text !(StableName ProviderLaunch) !(Maybe ProviderReceipt) !(Maybe AH.AgentConfigRef) !(Maybe ProviderTurnId)
 -- Both input commands execute on the existing control worker. Their distinct
 -- services preserve primary context/connect ownership and child Hub admission.
 data ConversationEditor
@@ -124,7 +124,7 @@ data PromptPreparation
   = StartingClient !(Maybe ResumeAttempt) !(Async (Either Text (FilePath,AH.AgentDriver)))
   | ContextPrompt !Bool !Text !(Maybe AR.PrimaryControl) !(Async (Either Text ([Text],Value)))
   | SendingPrompt !ProviderTurnId !ProviderSubmission !Text !Value !(Maybe AR.PrimaryControl) !(Async (Either Text ProviderTurn))
-  | SteeringPrompt !ProviderSubmission !Text !Value !AR.PrimaryControl !(Async (Either Text Value))
+  | SteeringPrompt !ProviderSubmission !Text !Value !AR.PrimaryControl !(Async (Either Text ()))
   | PreparingHuman !ConversationSessionReceipt !(Async (Either Text HumanResult))
   | Configuring !AR.PrimaryControl !(Async (Either Text AH.Capabilities))
 preparationCancel :: PromptPreparation -> IO ()
@@ -262,7 +262,7 @@ data State = State
   , deliveredContext :: Maybe Value
   , directoryAgents :: [AH.AgentId]
   , agentCapabilities :: AH.Capabilities
-  , lastAgentSync :: Maybe (FilePath,Maybe (ProviderIdentity),Text,AH.Capabilities,Bool)
+  , lastAgentSync :: Maybe (FilePath,Maybe (ProviderIdentity),Text,AH.Capabilities,Bool,Maybe ProviderTurnId)
   , conversationPresenter :: Maybe ConversationPresenter, childRecords :: M.Map Text TranscriptSource, childRender :: Maybe (Text,Value)
   , toolExpansions :: S.Set (Text,ToolExpansion)
   , agentControls :: M.Map Text (Maybe DraftReceipt,Async (Either Text AgentControlResult))
@@ -925,16 +925,19 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
         case (connection s,prepared) of
           (Just driver,Right (query:extra,context)) | current && (not steering || Prompting `elem` M.elems (pending s))->mask_ $ do
             submission<-case (steering,control,queuedDelivery s) of
-              (True,Just (AR.SteerPrimary _ _ _ original _),_)->pure original
+              (True,Just (AR.SteerPrimary _ _ _ _ original _),_)->pure original
               (False,_,Just delivery)->pure (AR.deliverySubmission delivery)
               _->newProviderSubmission
             if steering then case control of
-              Just request->do
-                let original=case request of AR.SteerPrimary _ _ originalMessage _ _->originalMessage;_->AH.HubMessage 0 AH.Human query True
-                sending<-async (AH.driverSteer driver (original {AH.messageText=query}) extra submission)
+              Just request@(AR.SteerPrimary _ _ turn original _ _) | currentTurn s==Just turn->do
+                sending<-async (AH.driverSteer driver turn (original {AH.messageText=query}) extra submission)
                 modifyIORef' ref (\state->state {promptPreparation=Just (SteeringPrompt submission text context request sending)})
                 pure d {status="Steering request sent; draft kept until accepted."}
-              Nothing->retireProviderSubmission submission >> pure d
+              expired->do
+                retireProviderSubmission submission
+                let err="The original turn is no longer available for steering; the draft was kept."
+                mapM_ (AR.rejectPrimaryControl err) expired
+                pure d {status=err}
             else do
               turn<-maybe newProviderTurnId (pure . AR.deliveryTurn) (queuedDelivery s)
               -- Prepared context changes text, never the original Hub author or seat.
@@ -977,9 +980,9 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
         modifyIORef' ref (\state->state {promptPreparation=Nothing})
         case either (const (Left "Steering interrupted; draft kept.")) id result of
           Left err->AR.rejectPrimaryControl err control >> pure d {status=err}
-          Right value->do
+          Right ()->do
             modifyIORef' ref (\state->appendPrimary [PrimaryMessage UserSpeaker (composerMarkdown text)] state {deliveredContext=Just context})
-            case control of AR.SteerPrimary _ _ _ _ reply->void (tryPutMVar reply (Right value)); _->pure ()
+            case control of AR.SteerPrimary _ _ _ _ _ reply->void (tryPutMVar reply (Right ())); _->pure ()
             pure d {status="Follow-up added to the active turn."}
     Just (PreparingHuman receipt worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
@@ -1464,8 +1467,8 @@ retireRequests ref = mask $ \restore -> do
     _->pure ()
   mapM_ (AR.rejectPrimaryControl "Agent control cancelled.") (snd =<< queuedPrompt s)
   let activeInput=M.lookup "" (agentControls s)
-      queuedPrimary=[submitted | EditorQuery submitted (ChatEditorContext target _ _ _) _<-queuedQueries s,T.null target]
-      keepQuery (EditorQuery _ (ChatEditorContext target _ _ _) _)=not (T.null target)
+      queuedPrimary=[submitted | EditorQuery submitted (ChatEditorContext target _ _ _ _) _<-queuedQueries s,T.null target]
+      keepQuery (EditorQuery _ (ChatEditorContext target _ _ _ _) _)=not (T.null target)
       keepQuery _=True
       keepDrafts=s {queuedQueries=filter keepQuery (queuedQueries s)}
       retired=case promptPreparation s of
@@ -2048,9 +2051,10 @@ syncConversationAgent runtime@(ConversationState _ ref _ _) = do
   let key=fromMaybe "" (session s)
       caps=agentCapabilities s
       externallyBusy=busy s && not deliveryActive
-      signature=(project s,owner,key,caps,externallyBusy)
+      steeringTurn=if Prompting `elem` M.elems (pending s) then currentTurn s else Nothing
+      signature=(project s,owner,key,caps,externallyBusy,steeringTurn)
   when (lastAgentSync s/=Just signature) $ do
-    result<-AR.syncPrimary (conversationAgents runtime) (project s) (connectionIdentity s) key caps externallyBusy
+    result<-AR.syncPrimary (conversationAgents runtime) (project s) (connectionIdentity s) key caps externallyBusy steeringTurn
     case result of
       Left _ -> pure () -- Invalid policy stays fail-closed and can be repaired live.
       Right () -> modifyIORef' ref (\state -> state {lastAgentSync=Just signature})
@@ -2104,8 +2108,8 @@ drainConversationAgents runtime@(ConversationState _ ref _ agents) d=do
               worker<-async (AH.driverConfigure driver settings)
               modifyIORef' ref (\s->s {promptPreparation=Just (Configuring control worker)})
               pure desktop {status="Updating conversation settings...",agentReplying=True}
-        AR.SteerPrimary _ _ msg _ _
-          | Prompting `elem` M.elems (pending state),not (steeringPending state)->
+        AR.SteerPrimary _ _ turn msg _ _
+          | currentTurn state==Just turn,Prompting `elem` M.elems (pending state),not (steeringPending state)->
               beginPromptPreparation ref True (AH.messageText msg) (Just control) desktop
         _->AR.rejectPrimaryControl "The primary turn changed before control admission; draft kept." control >> pure desktop
     apply desktop AR.CancelPrimary=performPrimary runtime "cancel" [] desktop
@@ -2402,17 +2406,20 @@ captureEditorContext :: ConversationState -> Text -> IO (Either Text ChatEditorC
 captureEditorContext (ConversationState _ ref _ agents) target=do
   state<-readIORef ref
   launch<-makeStableName =<< evaluate (provider state)
+  let hub=AR.agentHub agents
+      ident=if T.null target then AR.primaryAgent agents else AH.AgentId target
+  steerTurn<-AH.agentSteeringTurn hub ident
   if T.null target then do
     receipt<-case (connectionIdentity state,session state) of
       (Just identity,Just sid)->pure (Just (ProviderReceipt identity sid))
       _->pure Nothing
     captured<-AH.agentConfiguration (AR.agentHub agents) (AR.primaryAgent agents)
-    pure (Right (ChatEditorContext target launch receipt (either (const Nothing) (Just . fst) captured)))
+    pure (Right (ChatEditorContext target launch receipt (either (const Nothing) (Just . fst) captured) steerTurn))
   else do
     captured<-AH.agentConfiguration (AR.agentHub agents) (AH.AgentId target)
     pure $ case captured of
       Left err->Left err
-      Right (receipt,_)->Right (ChatEditorContext target launch Nothing (Just receipt))
+      Right (receipt,_)->Right (ChatEditorContext target launch Nothing (Just receipt) steerTurn)
 
 submitConversationEditor :: ConversationState -> Editor.EditorMount -> Editor.EditorSlot -> Plugin.MenuOrigin -> Desktop -> IO Desktop
 submitConversationEditor runtime@(ConversationState _ ref _ _) mount slot origin d
@@ -2455,7 +2462,7 @@ submitConversationEditor runtime@(ConversationState _ ref _ _) mount slot origin
                 | otherwise->pure d {status="Conversation input expired."}
 
 queryTarget :: QueuedQuery -> Text
-queryTarget (EditorQuery _ (ChatEditorContext target _ _ _) _)=target
+queryTarget (EditorQuery _ (ChatEditorContext target _ _ _ _) _)=target
 queryTarget _=""
 
 queryCount :: Text -> [QueuedQuery] -> Int
@@ -2465,7 +2472,7 @@ childQueries :: [QueuedQuery] -> [QueuedQuery]
 childQueries=filter (not.T.null.queryTarget)
 
 startPrimaryEditor :: ConversationState -> DraftReceipt -> ChatEditorContext -> Editor.PreparedEditor PrimaryInputServices Editor.EditorUpdate -> Desktop -> IO Desktop
-startPrimaryEditor runtime@(ConversationState _ _ _ agents) submitted (ChatEditorContext _ launch provider expected) editor=
+startPrimaryEditor runtime@(ConversationState _ _ _ agents) submitted (ChatEditorContext _ launch provider expected turn) editor=
   startAgentControl runtime (AR.primaryAgent agents) (Just submitted) $ do
     slot<-evaluate (Editor.submissionSlot submitted)
     identity<-evaluate (Editor.submissionIdentity submitted)
@@ -2474,15 +2481,15 @@ startPrimaryEditor runtime@(ConversationState _ _ _ agents) submitted (ChatEdito
           if not activeCall then pure (Left "Primary input invocation expired.") else case slot of
             Editor.DefaultEditor->AR.requestPrimaryQuery agents identity launch (fmap (\(ProviderReceipt owner sid)->(owner,sid)) provider)
               (if isNothing provider then Nothing else expected) text
-            Editor.AlternateEditor->case expected of
-              Nothing->pure (Left "Primary target expired; draft kept.")
-              Just receipt->fmap (fmap (const ())) (AH.steerAgentAt (AR.agentHub agents) receipt text)
+            Editor.AlternateEditor->case (expected,turn) of
+              (Just receipt,Just active)->AH.steerAgentAt (AR.agentHub agents) receipt active text
+              _->pure (Left "No active turn is available for steering; use Query.")
     result<-Editor.invokeEditorAction editor services submitted
       `finally` modifyMVar_ liveCall (const (pure False))
     pure (either (Left . T.pack . show) (Right . ConversationInputAccepted) result)
 
 startChildEditor :: ConversationState -> DraftReceipt -> ChatEditorContext -> Editor.PreparedEditor ChildInputServices Editor.EditorUpdate -> Desktop -> IO Desktop
-startChildEditor runtime@(ConversationState _ _ _ agents) submitted (ChatEditorContext target _ _ expected) editor=
+startChildEditor runtime@(ConversationState _ _ _ agents) submitted (ChatEditorContext target _ _ expected turn) editor=
   startAgentControl runtime (AH.AgentId target) (Just submitted) $ do
     slot<-evaluate (Editor.submissionSlot submitted)
     liveCall<-newMVar True
@@ -2491,7 +2498,9 @@ startChildEditor runtime@(ConversationState _ _ _ agents) submitted (ChatEditorC
             Nothing->pure (Left "Child target expired.")
             Just receipt->case slot of
               Editor.DefaultEditor->fmap (fmap (const ())) (AH.sendAgentAt (AR.agentHub agents) AH.Human receipt (composerMarkdown text))
-              Editor.AlternateEditor->fmap (fmap (const ())) (AH.steerAgentAt (AR.agentHub agents) receipt (composerMarkdown text))
+              Editor.AlternateEditor->case turn of
+                Just active->AH.steerAgentAt (AR.agentHub agents) receipt active (composerMarkdown text)
+                Nothing->pure (Left "No active turn is available for steering; use Query.")
     -- The captured Hub receipt performs atomic admission. Revocation shares the
     -- call gate, so an admitted provider call drains and escaped calls reject.
     result<-Editor.invokeEditorAction editor services submitted
@@ -2503,7 +2512,7 @@ startChildEditor runtime@(ConversationState _ _ _ agents) submitted (ChatEditorC
 pollQueuedChildEditor :: ConversationState -> Desktop -> IO Desktop
 pollQueuedChildEditor runtime@(ConversationState _ ref _ _) d=mask_ $ do
   state<-readIORef ref
-  case [(submitted,context,editor) | EditorQuery submitted context@(ChatEditorContext target _ _ _) (ChildEditor editor)<-queuedQueries state,
+  case [(submitted,context,editor) | EditorQuery submitted context@(ChatEditorContext target _ _ _ _) (ChildEditor editor)<-queuedQueries state,
         not (T.null target),M.notMember target (agentControls state),M.notMember target (childCancels state)] of
     (submitted,context,editor):_->do
       modifyIORef' ref (\s->s {queuedQueries=filter (not.isQueuedEditor submitted) (queuedQueries s)})
@@ -2516,7 +2525,7 @@ pollQueuedChildEditor runtime@(ConversationState _ ref _ _) d=mask_ $ do
 pollQueuedPrimaryEditor :: ConversationState -> State -> Desktop -> IO Desktop
 pollQueuedPrimaryEditor runtime state d
   | M.member "" (agentControls state)=pure d
-  | otherwise=case [(submitted,captured,editor) | EditorQuery submitted captured@(ChatEditorContext target _ _ _) (PrimaryEditor editor)<-queuedQueries state,T.null target] of
+  | otherwise=case [(submitted,captured,editor) | EditorQuery submitted captured@(ChatEditorContext target _ _ _ _) (PrimaryEditor editor)<-queuedQueries state,T.null target] of
       (submitted,captured,editor):_->startPrimaryEditor runtime submitted captured editor d
       []->pure d
 

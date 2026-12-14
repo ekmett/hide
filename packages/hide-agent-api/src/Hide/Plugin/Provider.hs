@@ -10,7 +10,7 @@
 module Hide.Plugin.Provider
   ( ProviderLaunch(..), ProviderIdentity, newProviderIdentity
   , ProviderTurnId, newProviderTurnId
-  , ProviderSubmission, newProviderSubmission, retireProviderSubmission, claimProviderSubmission
+  , ProviderSubmission, newProviderSubmission, retireProviderSubmission, retireProviderSubmissionSTM, claimProviderSubmission
   , ProviderReply(..), ProviderTurn(..)
   ) where
 
@@ -43,7 +43,10 @@ newProviderSubmission :: IO ProviderSubmission
 newProviderSubmission=ProviderSubmission <$> newTVarIO True
 -- | Idempotent monotone retirement. It does not undo an already committed send.
 retireProviderSubmission :: ProviderSubmission -> IO ()
-retireProviderSubmission (ProviderSubmission cell)=atomically (writeTVar cell False)
+retireProviderSubmission=atomically . retireProviderSubmissionSTM
+-- | Retire in the transaction that revokes the owning control.
+retireProviderSubmissionSTM :: ProviderSubmission -> STM ()
+retireProviderSubmissionSTM (ProviderSubmission cell)=writeTVar cell False
 -- | /O(1)/. Consume once, atomically with the bounded prepared enqueue.
 -- @claim >> claim@ yields @True@ then @False@; retirement always yields @False@.
 claimProviderSubmission :: ProviderSubmission -> STM Bool

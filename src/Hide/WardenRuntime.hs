@@ -426,12 +426,12 @@ wardenProviderFactory (WardenRuntime _ loadRules cell _) acquire kind identity l
                       Right active->pure (Right active
                         { providerTurnReply=captureReply cell kind identity revisionSent turn (providerTurnReply active)
                         , cancelProviderTurn=invalidateTurn turn >> cancelProviderTurn active })
-            , driverSteer= \message extra submission->mask $ \unmask->do
+            , driverSteer= \turn message extra submission->mask $ \unmask->do
                 revised<-revise (unmask (loadRules (spawnDirectory (startSpec request)))) Nothing message
                 case revised of
                   Left err->pure (Left err)
                   Right revisionSent->do
-                    sent<-unmask (driverSteer driver message extra submission) `onException` invalidateAt (Just revisionSent)
+                    sent<-unmask (driverSteer driver turn message extra submission) `onException` invalidateAt (Just revisionSent)
                     case sent of Left err->invalidateAt (Just revisionSent) >> pure (Left err); Right value->pure (Right value)
             , driverCancel=invalidateAt Nothing >> driverCancel driver
             , driverStop=retire >> driverStop driver })

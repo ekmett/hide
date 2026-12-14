@@ -153,7 +153,8 @@ checks=bracket temporary removePathForcibly $ \root -> do
     configEvents<-readIORef events
     check "dynamic capability labels and values cannot expose private references or MCP credentials"
       (any ((=="capabilities").fst) configEvents && not (bearer `T.isInfixOf` T.pack (show configEvents)) && not ("private-child-key" `T.isInfixOf` T.pack (show configEvents)))
-    unsupportedSteer<-steer running (prompt "not sent")
+    unsupportedTurn<-newProviderTurnId
+    unsupportedSteer<-steer running unsupportedTurn (prompt "not sent")
     check "unadvertised steering is rejected before RPC" (case unsupportedSteer of Left _->True; _->False)
     large<-deliver running (prompt "large") >>= right "large output"
     check "large provider output is bounded" (maybe False ((<=131072).T.length) (field "text" large) && field "truncated" large==Just True)
@@ -232,11 +233,13 @@ checks=bracket temporary removePathForcibly $ \root -> do
       maybe (error "send admission waited for the reply") (right "pending prompt admission") admitted
     check "send admission does not imply a completed reply" . maybe True (const False) =<< pollProviderReply (providerTurnReply active)
     cancelProviderTurn earlier
+    staleSteer<-steer running (providerTurnId earlier) (HubMessage 4 Human "stale request" True)
+    check "steering for a previous turn cannot affect its successor" (case staleSteer of Left _->True; _->False)
     retiredSteer<-newProviderSubmission
     retireProviderSubmission retiredSteer
-    refusedSteer<-driverSteer running (HubMessage 4 Human "not sent" True) [] retiredSteer
+    refusedSteer<-driverSteer running (providerTurnId active) (HubMessage 4 Human "not sent" True) [] retiredSteer
     check "retired steering is refused before send" (case refusedSteer of Left _->True; _->False)
-    _<-steer running (HubMessage 5 Human "accepted" True) >>= right "next-turn steering after retired submission"
+    _<-steer running (providerTurnId active) (HubMessage 5 Human "accepted" True) >>= right "next-turn steering after retired submission"
     finished<-timeout 2000000 (awaitProviderReply (providerTurnReply active)) >>= maybe (error "active turn lost after old cancellation") (right "active turn completion")
     check "old-turn cancellation and uncommitted steering leave the active prompt intact" (field "stopReason" finished==Just ("end_turn"::T.Text))
     entered<-newEmptyMVar
@@ -321,25 +324,32 @@ checks=bracket temporary removePathForcibly $ \root -> do
         (not ("Do not replay context" `T.isInfixOf` T.pack (show delivered)) && not ("agent_rename" `T.isInfixOf` T.pack (show delivered)))
   changed<-startChild launch {A.environment=[("RESUME","load"),("CHANGED","yes")]++A.environment launch} [] "" denyPermission resumed emit
   check "load rejects a replacement session identity" (case changed of Left _->True; _->False)
-  stubborn<-startChild launch {A.environment=("IGNORE_CANCEL","yes"):A.environment launch} [] "" denyPermission request emit >>= right "unresponsive provider"
+  stubborn<-startChild launch {A.environment=[("IGNORE_CANCEL","yes"),("STEER","yes")]++A.environment launch} [] "" denyPermission request emit >>= right "unresponsive provider"
   bracket (pure stubborn) driverStop $ \running -> bracket newProviderSubmission retireProviderSubmission $ \submission -> do
     -- Cancellation must follow this turn's send admission; shared logs can still
     -- contain an earlier provider's stalled prompt.
     turn<-newProviderTurnId
     pending<-timeout 2000000 (driverDeliver running turn (prompt "stall") [] submission)
       >>= maybe (error "unresponsive fixture prompt missing") (right "unresponsive prompt admission")
+    beforeCancellation<-length <$> logs
     driverCancel running
+    refused<-steer running turn (prompt "cancelled steering")
+    check "a still-live provider turn cannot be steered after cancellation" (case refused of Left _->True; _->False)
     stopped<-timeout 4000000 (awaitProviderReply (providerTurnReply pending))
     check "unresponsive cancellation closes driver within bound" (case stopped of Just (Left _)->True; _->False)
     closed<-deliver running (prompt "ordinary")
     check "unresponsive provider cannot receive subsequent prompts" (case closed of Left _->True; _->False)
+    afterCancellation<-drop beforeCancellation <$> logs
+    check "cancelled steering never enters the transport"
+      (all ((/=Just ("_session/steering"::T.Text)).field "method") afterCancellation)
   forM_ ["accepted","idle-race","legacy"] $ \mode->do
     writeFile logPath ""
     steering<-startChild launch {A.environment=("STEER","yes"):A.environment launch} [] "" denyPermission request emit >>= right "steering provider"
-    bracket (pure steering) driverStop $ \running->withAsync (deliver running (prompt "stall")) $ \turn->do
+    turnId<-newProviderTurnId
+    bracket (pure steering) driverStop $ \running->withAsync (deliverAt running turnId (prompt "stall")) $ \turn->do
       let awaitPrompt=do entries<-logs; if any ((==Just ("session/prompt"::T.Text)).field "method") entries then pure () else threadDelay 1000 >> awaitPrompt
       _<-timeout 2000000 awaitPrompt >>= maybe (error "steer prompt missing") pure
-      result<-steer running (HubMessage 0 Human mode False)
+      result<-steer running turnId (HubMessage 0 Human mode False)
       entries<-logs
       let requests=[value | entry<-entries,field "method" entry==Just ("_session/steering"::T.Text),Just value<-[field "params" entry::Maybe Value]]
       check "steer opts into host-owned idle handling and preserves human-peer attribution" (case requests of
@@ -355,10 +365,11 @@ checks=bracket temporary removePathForcibly $ \root -> do
         check "legacy detached-turn response retires the provider" (case closed of Left _->True; _->False)
   writeFile logPath ""
   interrupted<-startChild launch {A.environment=("STEER","yes"):A.environment launch} [] "" denyPermission request emit >>= right "cancelled steering provider"
-  bracket (pure interrupted) driverStop $ \running->withAsync (deliver running (prompt "stall")) $ \turn->do
+  turnId<-newProviderTurnId
+  bracket (pure interrupted) driverStop $ \running->withAsync (deliverAt running turnId (prompt "stall")) $ \turn->do
     let awaitMethod method=do entries<-logs; if any ((==Just (method::T.Text)).field "method") entries then pure () else threadDelay 1000 >> awaitMethod method
     _<-timeout 2000000 (awaitMethod "session/prompt") >>= maybe (error "cancel-steer prompt missing") pure
-    withAsync (steer running (HubMessage 0 Human "withhold" False)) $ \pending->do
+    withAsync (steer running turnId (HubMessage 0 Human "withhold" False)) $ \pending->do
       _<-timeout 2000000 (awaitMethod "_session/steering") >>= maybe (error "cancel-steer request missing") pure
       cancel pending
     _<-timeout 4000000 (wait turn) >>= maybe (error "cancel-steer left provider alive") pure
@@ -400,14 +411,18 @@ denyPermission _=pure (ProviderReply (pure (Just (Right Nothing))) (pure (Right 
 -- Existing cases assert terminal outcomes; keep their submission lifetime until
 -- that result. Tests below the driver also check prepared admission separately.
 deliver :: AgentDriver -> HubMessage -> IO (Either T.Text Value)
-deliver driver message=bracket newProviderSubmission retireProviderSubmission $ \submission->do
+deliver driver message=do
   turn<-newProviderTurnId
+  deliverAt driver turn message
+
+deliverAt :: AgentDriver -> ProviderTurnId -> HubMessage -> IO (Either T.Text Value)
+deliverAt driver turn message=bracket newProviderSubmission retireProviderSubmission $ \submission->do
   admitted<-driverDeliver driver turn message [] submission
   either (pure . Left) (awaitProviderReply . providerTurnReply) admitted
 
-steer :: AgentDriver -> HubMessage -> IO (Either T.Text Value)
-steer driver message=bracket newProviderSubmission retireProviderSubmission $ \submission->
-  driverSteer driver message [] submission
+steer :: AgentDriver -> ProviderTurnId -> HubMessage -> IO (Either T.Text ())
+steer driver turn message=bracket newProviderSubmission retireProviderSubmission $ \submission->
+  driverSteer driver turn message [] submission
 
 fixture :: String
 fixture=unlines

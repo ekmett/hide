@@ -13,7 +13,7 @@ import Control.Concurrent
 import Control.Concurrent.Async (withAsync, cancel, wait, waitCatch)
 import Control.Concurrent.STM
 import Control.Exception (bracket, finally, evaluate, SomeAsyncException, fromException)
-import Control.Monad (unless,void,forM_)
+import Control.Monad (unless,void,forM_,when)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
 import qualified Data.Aeson.KeyMap as KM
@@ -78,7 +78,7 @@ checks=do
         (\turn message _ _->completedTurn turn $ do atomically (modifyTVar' deliveries (++[(ident,message)])); atomically (readTVar gate >>= check); pure (Right (String (messageText message))))
         (atomically (writeTVar gate True))
         (atomically (modifyTVar' stops (+1) >> writeTVar gate True))
-        (\_ _ _ ->pure (Left "Unsupported steering"))
+        (\_ _ _ _ ->pure (Left "Unsupported steering"))
       launch request emit=emit (ProviderUpdate "provider" (object ["connected" .= True])) >> pure (Right (driver (startAgent request)))
       spec name=SpawnSpec name "Test task" directory Shared Fresh Nothing Nothing
       ensure label value=unless value (error label)
@@ -267,12 +267,12 @@ checks=do
     ticket<-sendAgent hub Human owner "After reconnect" >>= right
     done<-waitAgent hub Human owner ticket 1000 >>= right
     ensure "external reconnect retains ID and switches delivery callback" (case field "result" done >>= field "newDriver" of Just True->True; _->False)
-    setExternalAgentBusy hub owner True
+    setExternalAgentBusy hub owner True Nothing
     queuedWhileBusy<-sendAgent hub Human owner "Wait for the human conversation" >>= right
     busyResult<-waitAgent hub Human owner queuedWhileBusy 30 >>= right
     ensure "external conversation retains the prompt seat while busy"
       (field "status" busyResult==Just ("running"::T.Text))
-    setExternalAgentBusy hub owner False
+    setExternalAgentBusy hub owner False Nothing
     releasedResult<-waitAgent hub Human owner queuedWhileBusy 1000 >>= right
     ensure "queued message runs when external conversation releases the prompt seat"
       (field "status" releasedResult==Just ("completed"::T.Text))
@@ -312,7 +312,7 @@ checks=do
       ident<-registerAgent hub "Human prompt race" directory externalDriver >>= right
       current<-sendAgent hub Human ident "First delivery" >>= right
       takeMVar deliveryStarted
-      setExternalAgentBusy hub ident True
+      setExternalAgentBusy hub ident True Nothing
       if cancelCurrent then void (cancelAgent hub Human ident >>= right) else putMVar releaseDelivery ()
       completed<-waitAgent hub Human ident current 1000 >>= right
       ensure "in-flight external delivery settles" (field "status" completed==Just (if cancelCurrent then "cancelled" else "completed"::T.Text))
@@ -326,7 +326,7 @@ checks=do
       pending<-waitAgent hub Human ident queued 30 >>= right
       ensure "human busy update during delivery survives finish and cancel" (field "status" pending==Just ("running"::T.Text))
       ensure "next external delivery cannot overlap the human prompt" . (==1) =<< readTVarIO delivered
-      setExternalAgentBusy hub ident False
+      setExternalAgentBusy hub ident False Nothing
       released<-waitAgent hub Human ident queued 1000 >>= right
       ensure "external delivery resumes only after human busy clears" (field "status" released==Just ("completed"::T.Text))
   -- Provider cancellation is a barrier, including when no prompt was running.
@@ -377,6 +377,8 @@ controlChecks directory=do
   configuring<-newEmptyMVar
   prompting<-newEmptyMVar
   callback<-newEmptyMVar
+  steerEntered<-newEmptyMVar
+  releaseSteer<-newEmptyMVar
   steers<-newIORef []
   let initial=Capabilities False True True [ConfigChoice "model" "model" "a" [("a","A"),("b","B")]]
       updated=initial {configChoices=[ConfigChoice "model" "model" "b" [("a","A"),("b","B")]]}
@@ -385,7 +387,10 @@ controlChecks directory=do
           putMVar configuring (); atomically (readTVar configGate >>= check . not); pure (Right updated))
         (\turn _ _ _->completedTurn turn $ do putMVar prompting (); atomically (readTVar promptGate >>= check . not); pure (Right Null))
         (atomically (writeTVar promptGate False)) (atomically (writeTVar promptGate False))
-        (\message _ _->modifyIORef' steers (++[message]) >> pure (Right (object ["outcome" .= ("injected"::T.Text)])))
+        (\_ message _ submission->do
+          when (messageText message=="held correction") (putMVar steerEntered () >> readMVar releaseSteer)
+          admitted<-atomically (claimProviderSubmission submission)
+          if admitted then modifyIORef' steers (++[message]) >> pure (Right ()) else pure (Left "Steering retired."))
       launch _ emit=putMVar callback emit >> pure (Right driver)
       right=either (error.T.unpack) pure
       ensure label condition=unless condition (error label)
@@ -465,18 +470,33 @@ controlChecks directory=do
     ensure "primary configuration uses the same hub control operation" (configuredPrimary==Right ())
     waitSignal configuring
     (primaryReceipt,_)<-agentConfiguration hub parent >>= right
-    setExternalAgentBusy hub parent True
-    _<-steerAgentAt hub primaryReceipt "primary human correction" >>= right
+    primaryTurn<-newProviderTurnId
+    setExternalAgentBusy hub parent True (Just primaryTurn)
+    _<-steerAgentAt hub primaryReceipt primaryTurn "primary human correction" >>= right
     primarySteers<-readIORef steers
     ensure "external primary steering retains the human user seat" (case reverse primarySteers of m:_->messageAuthor m==Human && messageIsUserSeat m; _->False)
-    _<-cancelAgent hub Human parent >>= right
-    expiredSteer<-steerAgentAt hub primaryReceipt "expired correction"
+    successor<-newProviderTurnId
+    setExternalAgentBusy hub parent True (Just successor)
+    staleSteer<-steerAgentAt hub primaryReceipt primaryTurn "stale correction"
+    afterStale<-readIORef steers
+    ensure "an editor submission for a completed turn cannot reach the successor"
+      (left staleSteer && afterStale==primarySteers)
+    _<-steerAgentAt hub primaryReceipt successor "current correction" >>= right
+    withAsync (steerAgentAt hub primaryReceipt successor "held correction") $ \steering->do
+      waitSignal steerEntered
+      _<-cancelAgent hub Human parent >>= right
+      putMVar releaseSteer ()
+      rejected<-wait steering
+      afterCancellation<-readIORef steers
+      ensure "cancelling a Hub control retires its send before a held driver can claim it"
+        (left rejected && all ((/="held correction").messageText) afterCancellation)
+    expiredSteer<-steerAgentAt hub primaryReceipt successor "expired correction"
     ensure "primary cancellation retires captured steering" (left expiredSteer)
     (beforeOwnerCancel,_)<-agentConfiguration hub parent >>= right
     cancelExternalAgentControls hub parent
     ownerReceiptCurrent<-agentConfigurationCurrent hub beforeOwnerCancel
     ensure "owner-native primary cancellation retires captured controls" (not ownerReceiptCurrent)
-    setExternalAgentBusy hub parent False
+    setExternalAgentBusy hub parent False Nothing
     idlePrimary<-steerAgent hub parent "keep draft"
     ensure "idle primary steering does not create a new prompt" (left idlePrimary)
 

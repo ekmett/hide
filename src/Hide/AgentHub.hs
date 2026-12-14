@@ -20,7 +20,7 @@ module Hide.AgentHub
   , AgentDriver(..), DriverEvent(..), StartProvider, StartRequest(..), PrivateSource(..), HubMessage(..)
   , Capabilities(..), ConfigChoice(..)
   , newAgentHub, newAgentHubWithLimits, closeAgentHub, spawnAgent, spawnAgentWithTask, reconnectAgent, registerAgent, updateExternalAgent, setExternalAgentBusy, cancelExternalAgentControls, renameAgent
-  , configureAgent, steerAgent, steerAgentAt, listAgents, statusAgent, sendAgent, sendAgentAt, waitAgent, cancelAgent, endAgent
+  , configureAgent, agentSteeringTurn, steerAgent, steerAgentAt, listAgents, statusAgent, sendAgent, sendAgentAt, waitAgent, cancelAgent, endAgent
   , HistoryEvent(..), HistoryPage(..), historyAgent, searchAgentHistory, recordAgentEvent, snapshotHub, restoreHub, restoreHubWithLimits
   ) where
 
@@ -34,7 +34,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl)
 import Data.Foldable (toList)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe,isJust)
 import qualified Data.Sequence as Q
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -65,7 +65,8 @@ data Entry = Entry
   , entryResults :: M.Map Int (Either Text Value), entryNextTicket :: Int
   , entryHistory :: Q.Seq HistoryEvent, entryHistoryBytes :: Int, entryNextEvent :: Int
   , entryDropped :: Int, entryExternal :: Bool, entryCancelPending :: Bool, entryExternalBusy :: Bool
-  , entryControl :: Maybe (Int,Text), entryUsage :: Maybe (Integer,Integer), entryEpoch :: Int, entryCapsVersion :: Int, entryCancelVersion :: !Int }
+  , entryControl :: Maybe (Int,Text,Maybe ProviderSubmission), entryUsage :: Maybe (Integer,Integer), entryEpoch :: Int, entryCapsVersion :: Int, entryCancelVersion :: !Int
+  , entrySteerTurn :: !(Maybe ProviderTurnId) }
 data HubState = HubState { hubEntries :: M.Map AgentId Entry, hubNextId :: Int, hubClosed :: Bool, hubLastLimits :: HubLimits }
 data AgentHub = AgentHub (FilePath -> IO (Either Text HubLimits)) StartProvider (TVar HubState)
 
@@ -121,7 +122,7 @@ reserve (AgentHub _ _ ref) limits actor raw external=do
     Right (spec,source)->do
       let ident=AgentId ("agent-"<>T.pack (show (hubNextId state)))
           entry=appendEvent "created" actor (object ["name" .= spawnName spec,"task" .= spawnTask spec])
-            (Entry ident (case actor of Human->Nothing; Agent parent->Just parent) spec Starting Nothing Nothing emptyCaps Q.empty Nothing M.empty 1 Q.empty 0 1 0 external False False Nothing Nothing 1 0 0)
+            (Entry ident (case actor of Human->Nothing; Agent parent->Just parent) spec Starting Nothing Nothing emptyCaps Q.empty Nothing M.empty 1 Q.empty 0 1 0 external False False Nothing Nothing 1 0 0 Nothing)
       writeTVar ref $! state {hubEntries=M.insert ident entry (hubEntries state),hubNextId=hubNextId state+1,hubLastLimits=limits}
       pure (Right (entry,source))
   where
@@ -253,7 +254,8 @@ updateExternalAgent hub@(AgentHub readLimits _ ref) ident driver=mask $ \restore
         Just entry | entryExternal entry && (active entry || entryPhase entry==Recovered),not (hubClosed state)->do
           let reviving=entryPhase entry==Recovered
           if reviving && length (filter active (M.elems (hubEntries state)))>=totalActiveAgents limits then pure (Left "Total active-agent limit reached.") else do
-            let next=appendEvent "provider_updated" Human Null entry {entryDriver=Just driver,entryKey=if T.null (driverSessionKey driver) then Nothing else Just (driverSessionKey driver),entryCaps=driverCapabilities driver,entryCapsVersion=0,entryEpoch=entryEpoch entry+1,entryControl=Nothing,entryUsage=Nothing,entrySpec=(entrySpec entry) {spawnDirectory=driverDirectory driver},entryPhase=if reviving then Idle else entryPhase entry}
+            retireControlSubmission entry
+            let next=appendEvent "provider_updated" Human Null entry {entryDriver=Just driver,entryKey=if T.null (driverSessionKey driver) then Nothing else Just (driverSessionKey driver),entryCaps=driverCapabilities driver,entryCapsVersion=0,entryEpoch=entryEpoch entry+1,entryControl=Nothing,entryUsage=Nothing,entrySteerTurn=Nothing,entrySpec=(entrySpec entry) {spawnDirectory=driverDirectory driver},entryPhase=if reviving then Idle else entryPhase entry}
             writeTVar ref $! state {hubEntries=M.insert ident next (hubEntries state),hubLastLimits=limits}
             pure (Right (reviving,entryEpoch next))
         _->pure (Left "Unknown or ended external agent.")
@@ -263,12 +265,12 @@ updateExternalAgent hub@(AgentHub readLimits _ ref) ident driver=mask $ \restore
       if reviving then void (forkIOWithUnmask (\unmask->unmask (worker hub ident))) else pure ()
       pure (Right (recordDriverEvent hub ident epoch))
 
-setExternalAgentBusy :: AgentHub -> AgentId -> Bool -> IO ()
-setExternalAgentBusy (AgentHub _ _ ref) ident busy=atomically $ modifyTVar' ref $ \state->state {hubEntries=M.adjust update ident (hubEntries state)}
+setExternalAgentBusy :: AgentHub -> AgentId -> Bool -> Maybe ProviderTurnId -> IO ()
+setExternalAgentBusy (AgentHub _ _ ref) ident busy turn=atomically $ modifyTVar' ref $ \state->state {hubEntries=M.adjust update ident (hubEntries state)}
   where
     update entry
       | entryExternal entry && entryPhase entry `elem` [Idle,Running,Cancelling] =
-          let updated=entry {entryExternalBusy=busy}
+          let updated=entry {entryExternalBusy=busy,entrySteerTurn=turn}
           in if entryCurrent entry==Nothing && entryPhase entry/=Cancelling
              then updated {entryPhase=restingPhase updated} else updated
       | otherwise=entry
@@ -277,12 +279,24 @@ setExternalAgentBusy (AgentHub _ _ ref) ident busy=atomically $ modifyTVar' ref 
 -- Retire captured controls first; this grants no authority and does not cancel
 -- unrelated hub deliveries or manufacture a later UI cancellation callback.
 cancelExternalAgentControls :: AgentHub -> AgentId -> IO ()
-cancelExternalAgentControls (AgentHub _ _ ref) ident=atomically $ modifyTVar' ref $ \state->state
-  {hubEntries=M.adjust (\entry->if entryExternal entry && active entry then retireControls entry else entry) ident (hubEntries state)}
+cancelExternalAgentControls (AgentHub _ _ ref) ident=atomically $ do
+  state<-readTVar ref
+  forM_ (M.lookup ident (hubEntries state)) $ \entry->
+    if entryExternal entry && active entry then do
+      retired<-retireControls entry
+      writeTVar ref $! state {hubEntries=M.insert ident retired (hubEntries state)}
+    else pure ()
 
-retireControls :: Entry -> Entry
-retireControls entry=entry {entryCancelVersion=entryCancelVersion entry+1,
-  entryControl=fmap (\(token,_)->(token,"cancelled")) (entryControl entry)}
+retireControlSubmission :: Entry -> STM ()
+retireControlSubmission entry=case entryControl entry of
+  Just (_,_,Just submission)->retireProviderSubmissionSTM submission
+  _->pure ()
+
+retireControls :: Entry -> STM Entry
+retireControls entry=do
+  retireControlSubmission entry
+  pure entry {entryCancelVersion=entryCancelVersion entry+1,entrySteerTurn=Nothing,
+    entryControl=fmap (\(token,_,_)->(token,"cancelled",Nothing)) (entryControl entry)}
 
 -- The host's prompt seat outlives individual hub deliveries and cancellations.
 restingPhase :: Entry -> Phase
@@ -320,6 +334,7 @@ failStart (AgentHub _ _ ref) ident reason=atomically $ modifyTVar' ref $ \state-
 -- limits even when startup is slow or concurrent; provider IO never holds it.
 worker :: AgentHub -> AgentId -> IO ()
 worker hub@(AgentHub _ _ ref) ident = do
+  turn<-newProviderTurnId
   next <- atomically $ do
     state <- readTVar ref
     case M.lookup ident (hubEntries state) of
@@ -328,19 +343,19 @@ worker hub@(AgentHub _ _ ref) ident = do
         | not (active entry) -> pure Nothing
         | entryPhase entry == Cancelling -> retry
         -- The primary conversation owns its prompt until its host releases it.
-        | entryExternalBusy entry || entryControl entry/=Nothing -> retry
+        | entryExternalBusy entry || isJust (entryControl entry) -> retry
         | otherwise -> case Q.viewl (entryQueue entry) of
             Q.EmptyL -> retry
             message Q.:< rest -> do
               let updated = appendEvent "message_started" (messageAuthor message)
                     (object ["ticket" .= messageTicket message])
-                    entry {entryQueue = rest, entryCurrent = Just message, entryPhase = Running}
+                    entry {entryQueue = rest, entryCurrent = Just message, entryPhase = Running,
+                      entrySteerTurn=if entryExternal entry then Nothing else Just turn}
               writeTVar ref $! state {hubEntries = M.insert ident updated (hubEntries state)}
               pure ((message,) <$> entryDriver entry)
   case next of
     Nothing -> pure ()
     Just (message, driver) -> do
-      turn<-newProviderTurnId
       submission<-newProviderSubmission
       result<-safeCall (do
         admitted<-driverDeliver driver turn message [] submission
@@ -358,7 +373,7 @@ worker hub@(AgentHub _ _ ref) ident = do
       | otherwise=let completed=if entryPhase entry==Cancelling then Left "Agent prompt cancelled." else fmap boundedValue result
                       results=M.insert (messageTicket message) (either (Left . boundedError) Right completed) (entryResults entry)
                   in appendEvent "message_finished" (Agent ident) (ticketValue (messageTicket message) completed)
-                    entry {entryPhase=if entryCancelPending entry then Cancelling else restingPhase entry,entryCurrent=Nothing,entryResults=trimResults results}
+                    entry {entryPhase=if entryCancelPending entry then Cancelling else restingPhase entry,entryCurrent=Nothing,entrySteerTurn=Nothing,entryResults=trimResults results}
 
 -- These operations are host-only: agent tools cannot change their controlling
 -- user's settings or manufacture a human steering message.
@@ -372,7 +387,7 @@ configureAgentAt hub receipt=configureAgentChecked hub (agentConfigAgent receipt
 
 configureAgentChecked :: AgentHub -> AgentId -> Maybe AgentConfigRef -> Text -> Text -> IO (Either Text ())
 configureAgentChecked hub ident expected option value=fmap (fmap (const ())) $
-  agentControl hub ident "configuration" validate (\_ driver->driverConfigure driver [(option,value)]) commit
+  agentControl hub ident "configuration" Nothing validate (\_ driver->driverConfigure driver [(option,value)]) commit
   where
     validate entry=do
       unless (maybe True (==configurationRef entry) expected) (Left "Agent setting expired; reopen its choices.")
@@ -410,47 +425,59 @@ agentControlPending :: AgentHub -> AgentId -> IO Bool
 agentControlPending (AgentHub _ _ ref) ident=do
   state<-readTVarIO ref
   pure $ case M.lookup ident (hubEntries state) of
-    Just entry | active entry,not (hubClosed state),Just (_,kind)<-entryControl entry->kind/="cancelled"
+    Just entry | active entry,not (hubClosed state),Just (_,kind,_)<-entryControl entry->kind/="cancelled"
     _->False
 
-steerAgent :: AgentHub -> AgentId -> Text -> IO (Either Text Value)
+-- | Capture only the eligible turn, without choice or transcript payloads.
+agentSteeringTurn :: AgentHub -> AgentId -> IO (Maybe ProviderTurnId)
+agentSteeringTurn (AgentHub _ _ ref) ident=do
+  state<-readTVarIO ref
+  pure $ if hubClosed state then Nothing else do
+    entry<-M.lookup ident (hubEntries state)
+    entrySteerTurn entry
+
+steerAgent :: AgentHub -> AgentId -> Text -> IO (Either Text ())
 steerAgent hub ident=steerAgentChecked hub ident Nothing
 
 -- | The captured editor target must still be the same incarnation/configuration
 -- at the ordinary control reservation. It grants no new actor authority.
-steerAgentAt :: AgentHub -> AgentConfigRef -> Text -> IO (Either Text Value)
-steerAgentAt hub receipt=steerAgentChecked hub (agentConfigAgent receipt) (Just receipt)
+steerAgentAt :: AgentHub -> AgentConfigRef -> ProviderTurnId -> Text -> IO (Either Text ())
+steerAgentAt hub receipt turn=steerAgentChecked hub (agentConfigAgent receipt) (Just (receipt,turn))
 
-steerAgentChecked :: AgentHub -> AgentId -> Maybe AgentConfigRef -> Text -> IO (Either Text Value)
-steerAgentChecked hub ident expected text=agentControl hub ident "steering" validate
-  (\entry driver->do
-    submission<-newProviderSubmission
-    driverSteer driver (HubMessage 0 Human text (entryParent entry==Nothing)) [] submission `finally` retireProviderSubmission submission)
-  (\_ entry->appendEvent "steered" Human (object ["text" .= text,"userSeat" .= (entryParent entry==Nothing)]) entry)
+steerAgentChecked :: AgentHub -> AgentId -> Maybe (AgentConfigRef,ProviderTurnId) -> Text -> IO (Either Text ())
+steerAgentChecked hub ident expected text=do
+  submission<-newProviderSubmission
+  agentControl hub ident "steering" (Just submission) validate
+    (\entry driver->case entrySteerTurn entry of
+      Nothing->pure (Left "The agent has no active turn; use Enter to queue this message.")
+      Just turn->driverSteer driver turn (HubMessage 0 Human text (entryParent entry==Nothing)) [] submission)
+    (\_ entry->appendEvent "steered" Human (object ["text" .= text,"userSeat" .= (entryParent entry==Nothing)]) entry)
+    `finally` retireProviderSubmission submission
   where
     validate entry=do
-      unless (maybe True (==configurationRef entry) expected) (Left "Agent target expired; submit to its current editor.")
+      unless (maybe True (\(receipt,turn)->configurationRef entry==receipt && entrySteerTurn entry==Just turn) expected)
+        (Left "The original turn is no longer available for steering; the draft was kept.")
       unless (not (T.null (T.strip text)) && T.length text<=65536 && not (T.any (=='\0') text))
         (Left "Steering requires 1–65536 characters without NUL.")
       unless (supportsSteering (entryCaps entry)) (Left "This agent provider does not advertise steering support.")
-      unless (entryPhase entry==Running && (entryCurrent entry/=Nothing || entryExternalBusy entry)) (Left "The agent has no active turn; use Enter to queue this message.")
+      unless (entryPhase entry==Running && isJust (entrySteerTurn entry)) (Left "The agent has no active turn; use Enter to queue this message.")
 
-agentControl :: AgentHub -> AgentId -> Text -> (Entry -> Either Text ())
+agentControl :: AgentHub -> AgentId -> Text -> Maybe ProviderSubmission -> (Entry -> Either Text ())
   -> (Entry -> AgentDriver -> IO (Either Text a)) -> (a -> Entry -> Entry) -> IO (Either Text a)
-agentControl (AgentHub _ _ ref) ident kind validate action commit=mask $ \restore->do
+agentControl (AgentHub _ _ ref) ident kind submission validate action commit=mask $ \restore->do
   reserved<-atomically $ do
     state<-readTVar ref
     case do
       entry<-maybe (Left "Unknown agent.") Right (M.lookup ident (hubEntries state))
       unless (active entry && not (hubClosed state)) (Left "Select a connected agent.")
-      unless (entryControl entry==Nothing && entryPhase entry/=Cancelling) (Left "An agent operation is already pending.")
+      unless (not (isJust (entryControl entry)) && entryPhase entry/=Cancelling) (Left "An agent operation is already pending.")
       validate entry
       driver<-maybe (Left "Agent provider is disconnected.") Right (entryDriver entry)
       pure (entry,driver) of
         Left err->pure (Left err)
         Right (entry,driver)->do
           let token=entryNextEvent entry
-              next=appendEvent (kind<>"_requested") Human Null entry {entryControl=Just (token,kind)}
+              next=appendEvent (kind<>"_requested") Human Null entry {entryControl=Just (token,kind,submission)}
           writeTVar ref $! state {hubEntries=M.insert ident next (hubEntries state)}
           pure (Right (token,entry,driver))
   case reserved of
@@ -458,14 +485,14 @@ agentControl (AgentHub _ _ ref) ident kind validate action commit=mask $ \restor
     Right (token,original,driver)->do
       let epoch=entryEpoch original
           release=atomically $ modifyTVar' ref $ \state->state {hubEntries=M.adjust
-            (\entry->if entryEpoch entry==epoch && fmap fst (entryControl entry)==Just token
+            (\entry->if entryEpoch entry==epoch && fmap (\(owner,_,_)->owner) (entryControl entry)==Just token
               then entry {entryControl=Nothing} else entry) ident (hubEntries state)}
       (do
         result<-restore (safeCall (action original driver))
         atomically $ do
           state<-readTVar ref
           case M.lookup ident (hubEntries state) of
-            Just entry | active entry,entryEpoch entry==epoch,entryControl entry==Just (token,kind)->do
+            Just entry | active entry,entryEpoch entry==epoch,Just (owner,operation,_)<-entryControl entry,owner==token,operation==kind->do
               let apply value=let changed=commit value entry in if kind=="configuration" && entryCapsVersion entry/=entryCapsVersion original then changed {entryCaps=entryCaps entry} else changed
                   next=either (\err->appendEvent (kind<>"_failed") Human (String (boundedError err)) entry) apply result
               writeTVar ref $! state {hubEntries=M.insert ident next (hubEntries state)}
@@ -554,7 +581,8 @@ cancelAgent (AgentHub _ _ ref) actor ident = mask $ \restore -> do
       Right entry
         | entryPhase entry == Cancelling -> pure (Right Nothing)
         | otherwise -> do
-            let next = cancelPending "Agent prompt cancelled." (retireControls entry)
+            retired<-retireControls entry
+            let next = cancelPending "Agent prompt cancelled." retired
                   {entryPhase = Cancelling, entryCancelPending = True}
             writeTVar ref $! state
               {hubEntries = M.insert ident (appendEvent "cancelled" actor Null next) (hubEntries state)}
@@ -588,8 +616,9 @@ endAgent (AgentHub _ _ ref) actor ident=do
       Right ()->do
         let ending entry=entryId entry==ident || controls (Agent ident) (entryId entry) state
             drivers=[driver | entry<-M.elems (hubEntries state),ending entry,Just driver<-[entryDriver entry]]
-            stop entry | ending entry=appendEvent "ended" actor Null (cancelPending "Agent session ended." entry) {entryPhase=Ended,entryCurrent=Nothing,entryDriver=Nothing,entryControl=Nothing,entryUsage=Nothing}
+            stop entry | ending entry=appendEvent "ended" actor Null (cancelPending "Agent session ended." entry) {entryPhase=Ended,entryCurrent=Nothing,entrySteerTurn=Nothing,entryDriver=Nothing,entryControl=Nothing,entryUsage=Nothing}
                        | otherwise=entry
+        forM_ (filter ending (M.elems (hubEntries state))) retireControlSubmission
         writeTVar ref $! state {hubEntries=M.map stop (hubEntries state)}
         pure (Right drivers)
   case result of Left err->pure (Left err); Right drivers->mapM_ stopQuiet drivers >> pure (Right ())
@@ -634,7 +663,7 @@ entrySummary entry=AgentSummary (entryId entry) (spawnName (entrySpec entry)) (e
   where available category=active entry && any ((==category).configCategory) (configChoices (entryCaps entry))
 
 entryStatus :: Entry -> Text
-entryStatus entry=maybe (T.toLower (T.pack (show (entryPhase entry)))) (\(_,kind)->if kind=="configuration" then "configuring" else if kind=="cancelled" then "cancelling" else "running") (entryControl entry)
+entryStatus entry=maybe (T.toLower (T.pack (show (entryPhase entry)))) (\(_,kind,_)->if kind=="configuration" then "configuring" else if kind=="cancelled" then "cancelling" else "running") (entryControl entry)
 
 listAgents :: AgentHub -> Actor -> IO (Either Text Value)
 listAgents (AgentHub _ _ ref) actor=atomically $ do
@@ -679,10 +708,14 @@ capabilitiesParser=withObject "capabilities" $ \o->do
 
 -- Lifecycle is a typed host event, never inferred from provider display text.
 recordDriverEvent :: AgentHub -> AgentId -> Int -> DriverEvent -> IO ()
-recordDriverEvent (AgentHub _ _ ref) ident epoch event=atomically $ modifyTVar' ref $ \state->state
-  {hubEntries=M.adjust update ident (hubEntries state)}
+recordDriverEvent (AgentHub _ _ ref) ident epoch event=atomically $ do
+  state<-readTVar ref
+  forM_ (M.lookup ident (hubEntries state)) $ \entry->
+    if active entry && entryEpoch entry==epoch then do
+      case event of ProviderClosed->retireControlSubmission entry; _->pure ()
+      writeTVar ref $! state {hubEntries=M.insert ident (update entry) (hubEntries state)}
+    else pure ()
   where
-    update entry | not (active entry) || entryEpoch entry/=epoch=entry
     update entry=case event of
       ProviderUpdate kind detail -> appendEvent (T.take 128 kind) (Agent ident) detail entry
       ProviderCapabilities caps -> appendEvent "configuration" (Agent ident) (capabilitiesValue caps) entry {entryCaps=caps,entryCapsVersion=entryCapsVersion entry+1}
@@ -690,7 +723,7 @@ recordDriverEvent (AgentHub _ _ ref) ident epoch event=atomically $ modifyTVar' 
                              | otherwise -> entry
       ProviderClosed -> appendEvent "provider_closed" (Agent ident) Null
         (cancelPending "Agent provider disconnected." entry)
-          {entryPhase=Failed,entryCurrent=Nothing,entryCancelPending=False,entryControl=Nothing,entryUsage=Nothing}
+          {entryPhase=Failed,entryCurrent=Nothing,entrySteerTurn=Nothing,entryCancelPending=False,entryControl=Nothing,entryUsage=Nothing}
 
 recordAgentEvent :: AgentHub -> AgentId -> Text -> Value -> IO ()
 recordAgentEvent (AgentHub _ _ ref) ident kind value=atomically $ modifyTVar' ref $ \state->state {hubEntries=M.adjust
@@ -797,7 +830,7 @@ restoreHub limits launcher value=case parseEither persisted value of
       unless (ticket>0 && ticket<=1000000000 && index>0 && index<=1000000000 && dropped>=0 && dropped<index) (fail "Counters")
       history<-o .: "history" >>= mapM eventParser
       unless (length history<=1024 && sum (map eventSize history)<=4*1024*1024 && strictlyIncreasing [n | HistoryEvent n _ _ _<-history] && all (\(HistoryEvent n _ _ _)->n>0 && n<index) history) (fail "History")
-      pure (Entry ident parent checked (if ended then Ended else Recovered) Nothing key caps Q.empty Nothing M.empty ticket (Q.fromList history) (sum (map eventSize history)) index dropped external False False Nothing Nothing 0 0 0)
+      pure (Entry ident parent checked (if ended then Ended else Recovered) Nothing key caps Q.empty Nothing M.empty ticket (Q.fromList history) (sum (map eventSize history)) index dropped external False False Nothing Nothing 0 0 0 Nothing)
     eventParser=withObject "event" $ \o->HistoryEvent <$> o .: "index" <*> (o .: "kind" >>= shortText) <*> (o .: "author" >>= actorParser) <*> o .: "detail"
     actorParser=withObject "actor" $ \o->do
       kind<-o .: "kind"::Parser Text

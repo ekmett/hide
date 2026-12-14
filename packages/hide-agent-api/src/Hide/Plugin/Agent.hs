@@ -75,7 +75,7 @@ data AgentDriver = AgentDriver
   , driverConfigure :: [(Text,Text)] -> IO (Either Text Capabilities)
   , driverDeliver :: ProviderTurnId -> HubMessage -> [Text] -> ProviderSubmission -> IO (Either Text ProviderTurn)
   , driverCancel :: IO (), driverStop :: IO ()
-  , driverSteer :: HubMessage -> [Text] -> ProviderSubmission -> IO (Either Text Value) }
+  , driverSteer :: ProviderTurnId -> HubMessage -> [Text] -> ProviderSubmission -> IO (Either Text ()) }
 -- Deliver returns only after the original submission commits; its returned turn
 -- owns terminal completion and exact cancellation. The Hub's worker awaits that
 -- result; Primary's host acknowledges its captured draft at send admission.
@@ -84,7 +84,8 @@ data AgentDriver = AgentDriver
 -- afterwards. On transport disconnect publish ProviderClosed before settling
 -- outstanding replies. An ordinary failed prompt can leave the driver open.
 -- Extra text blocks preserve mutable editor context/skill attribution separately
--- from the authenticated message. Steering uses the same one-shot send boundary.
+-- from the authenticated message. Steering uses the same one-shot send boundary
+-- and returns success only after confirmed injection into the specified turn.
 -- | Bounded, redacted public projection or a typed lifecycle/configuration event.
 data DriverEvent = ProviderUpdate Text Value | ProviderCapabilities Capabilities | ProviderUsage Integer Integer | ProviderClosed
   deriving (Eq,Show)

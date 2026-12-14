@@ -43,7 +43,7 @@ checks=Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTool
           atomically (modifyTVar' delivered (++[message]))
           atomically (readTVar gate >>= check)
           pure (Right (String (messageText message))))
-        (atomically (writeTVar gate True)) (atomically (writeTVar gate True)) (\_ _ _->pure (Left "unsupported"))
+        (atomically (writeTVar gate True)) (atomically (writeTVar gate True)) (\_ _ _ _->pure (Left "unsupported"))
       launcher request _=modifyIORef' launched (++[request]) >> pure (Right (driver (startAgent request)))
       right=either (error . T.unpack) pure
       isLeft (Left _)=True; isLeft _=False

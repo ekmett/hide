@@ -622,10 +622,8 @@ agentDetachCheck=do
           waiting<-AH.waitAgent hub AH.Human primary ticket 0 >>= right
           assert "detaching does not cancel the original prompt"
             (parseMaybe (withObject "ticket" (.:"status")) waiting==Just ("running"::T.Text))
-          accepted<-bounded "Detached agent did not accept steering"
+          bounded "Detached agent did not accept steering"
             (AH.steerAgent hub primary "Finish the retained request" >>= right)
-          assert "steering reaches the running provider while detached"
-            (parseMaybe (withObject "steering" (.:"outcome")) accepted==Just ("injected"::T.Text))
           completed<-AH.waitAgent hub AH.Human primary ticket 5000 >>= right
           assert "the original ACP request completes while detached"
             (parseMaybe (withObject "ticket" (.:"status")) completed==Just ("completed"::T.Text) &&

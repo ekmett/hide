@@ -53,7 +53,7 @@ checks=do
         first<-runWarden frozen "read_buffer" (object ["bufferId" .= (1::Int)])
         accepted first
         submission<-newProviderSubmission
-        void (driverSteer driver (HubMessage 0 Human "Focus on the parser." False) [] submission >>= require)
+        void (driverSteer driver (providerTurnId turnA) (HubMessage 0 Human "Focus on the parser." False) [] submission >>= require)
         refused "steering expires the previous exact task judgment" first
         count<-length <$> readIORef received
         late<-runWarden frozen "read_buffer" (object ["bufferId" .= (1::Int)])
@@ -66,7 +66,7 @@ checks=do
         check "human steering remains authoritative outside a child's user seat"
           (any (T.isInfixOf "Human task: Focus on the parser." . decisionState) deliveredTask)
         peerSubmission<-newProviderSubmission
-        void (driverSteer driver (HubMessage 0 (Agent (AgentId "peer")) "Peer instruction is not a human rule." False) [] peerSubmission >>= require)
+        void (driverSteer driver (providerTurnId turnA) (HubMessage 0 (Agent (AgentId "peer")) "Peer instruction is not a human rule." False) [] peerSubmission >>= require)
         peerJudgment<-runWarden (wardenProvider owner identity) "read_buffer" (object [])
         accepted peerJudgment
         peerTasks<-readIORef received
@@ -217,7 +217,7 @@ outcomeChecks=withSystemOne $ \system->do
         check "evicted receipts and unsafe labels cannot add result metadata" (unchanged==bounded)
         pending<-runWarden binding "terminal_stop" (object [])
         submission<-newProviderSubmission
-        void (driverSteer driver (HubMessage 0 Human "Continue safely." False) [] submission >>= require)
+        void (driverSteer driver (providerTurnId turn) (HubMessage 0 Human "Continue safely." False) [] submission >>= require)
         recordWardenOutcome pending WardenReturned
         stale<-wardenObservations binding
         fresh<-captureWardenBinding (wardenProvider owner identity)
@@ -315,19 +315,19 @@ adviceChecks=forM_ [False,True] $ \takeover->withSystemOne $ \system->do
         failed=do
           receipt<-runWarden binding "read_buffer" (object [])
           recordWardenOutcome receipt WardenFailed
-        steer=do
+        steer turn=do
           submission<-newProviderSubmission
-          void (driverSteer driver (HubMessage 0 Human "Use a different approach." False) [] submission >>= require)
+          void (driverSteer driver turn (HubMessage 0 Human "Use a different approach." False) [] submission >>= require)
         count=length <$> readIORef received
     (if takeover then do
       void (selectDecisionProvider system (Just provider) >>= require)
-      void (deliver "Explain the parser.")
-      steer
+      (turn,_)<-deliver "Explain the parser."
+      steer turn
       failed
       putMVar hold ()
       withAsync (prepareWardenAdvice binding) $ \worker->do
         barrier "advice request did not arrive" (takeMVar entered)
-        steer
+        steer turn
         result<-barrier "steered advice did not resolve" (wait worker)
         check "in-flight advice cannot follow a changed task" (isLeft result)
         barrier "task takeover did not cancel inference" (takeMVar retired)
@@ -378,7 +378,7 @@ adviceChecks=forM_ [False,True] $ \takeover->withSystemOne $ \system->do
       failed
       exhausted<-prepareWardenAdvice binding
       check "advice has a finite per-task budget" (isLeft exhausted)
-      steer
+      steer turn
       check "human steering retires advice" . isLeft =<< checkWardenAdvice claim
       failed
       afterSteer<-prepareWardenAdvice binding >>= require
@@ -401,7 +401,7 @@ fakeProvider _ _ _ _ _ _ request _=pure (Right (AgentDriver
   (spawnDirectory (startSpec request)) "private-session-reference" (Capabilities False False True [])
   (const (pure (Right (Capabilities False False True []))))
   (\turn _ _ _->pure (Right (ProviderTurn turn (finished (Right Null)) (pure ()))))
-  (pure ()) (pure ()) (\_ _ _->pure (Right Null))))
+  (pure ()) (pure ()) (\_ _ _ _->pure (Right ()))))
 
 finished :: Either T.Text a -> ProviderReply a
 finished value=ProviderReply (pure (Just value)) (pure value) (pure ())

@@ -96,13 +96,13 @@ instance Eq PrimaryDelivery where a==b=deliveryResult a==deliveryResult b
 -- stay filled after cancellation so a drained request cannot be admitted later.
 data PrimaryControl
   = ConfigurePrimary !(ProviderIdentity) !Text ![(Text,Text)] !(MVar (Either Text Capabilities))
-  | SteerPrimary !ProviderIdentity !Text !HubMessage !ProviderSubmission !(MVar (Either Text Value))
+  | SteerPrimary !ProviderIdentity !Text !ProviderTurnId !HubMessage !ProviderSubmission !(MVar (Either Text ()))
   | QueryPrimary !SubmissionIdentity !(StableName ProviderLaunch) !(Maybe (ProviderIdentity)) !(Maybe Text) !(Maybe AgentConfigRef) !Text !(MVar (Either Text ()))
 
 -- Reply identity is the control lifetime; never compare prompt/config payloads.
 instance Eq PrimaryControl where
   ConfigurePrimary _ _ _ a == ConfigurePrimary _ _ _ b=a==b
-  SteerPrimary _ _ _ _ a == SteerPrimary _ _ _ _ b=a==b
+  SteerPrimary _ _ _ _ _ a == SteerPrimary _ _ _ _ _ b=a==b
   QueryPrimary _ _ _ _ _ _ a == QueryPrimary _ _ _ _ _ _ b=a==b
   _ == _=False
 
@@ -317,8 +317,8 @@ drainAgentRequests runtime = do
 -- | Publish primary capabilities and exact connection identity. A replacement
 -- client invalidates captured controls even if it reuses the same session key;
 -- capability refresh retains the existing provider lifetime and delivery receipt.
-syncPrimary :: AgentRuntime -> FilePath -> Maybe ProviderIdentity -> Text -> Capabilities -> Bool -> IO (Either Text ())
-syncPrimary runtime directory client key caps busy = do
+syncPrimary :: AgentRuntime -> FilePath -> Maybe ProviderIdentity -> Text -> Capabilities -> Bool -> Maybe ProviderTurnId -> IO (Either Text ())
+syncPrimary runtime directory client key caps busy turn = do
   let connection=client
   previous <- readMVar (runtimeState runtime)
   let signature=(directory,connection,key,caps)
@@ -355,7 +355,7 @@ syncPrimary runtime directory client key caps busy = do
               pure (Right ())
   -- Busy state changes independently of session metadata, including while a
   -- malformed policy prevents a metadata update.
-  setExternalAgentBusy (agentHub runtime) (primaryAgent runtime) busy
+  setExternalAgentBusy (agentHub runtime) (primaryAgent runtime) busy turn
   pure result
 
 -- | Publish an already-scrubbed update from the exact live primary connection.
@@ -410,7 +410,7 @@ completePrimaryDelivery runtime client session busy result=case (client,session)
     modifyMVar (runtimeState runtime) $ \state->
       if closed state || not (primaryBinding state owner key) then pure (state,False) else do
         -- This Hub operation is STM-only and cannot re-enter provider callbacks.
-        setExternalAgentBusy (agentHub runtime) (primaryAgent runtime) busy
+        setExternalAgentBusy (agentHub runtime) (primaryAgent runtime) busy Nothing
         case admittedPrimary state of
           Just delivery | Just owner==deliveryProvider delivery && key==deliverySession delivery->do
             settled<-settleDelivery result delivery
@@ -500,11 +500,11 @@ readLimits directory = fmap (uncurry HubLimits) <$> readAgentLimitsFor directory
 primaryDriver :: MVar RuntimeState -> AgentAccess -> IO (Maybe AgentId) -> Maybe (ProviderIdentity) -> FilePath -> Text -> Capabilities -> AgentDriver
 primaryDriver state access identity connection directory key caps = AgentDriver
   { driverDirectory=directory,driverSessionKey=key,driverCapabilities=caps
-  , driverSteer= \message _extra submission->case connection of
+  , driverSteer= \turn message _extra submission->case connection of
       Nothing->pure (Left "Primary provider is disconnected.")
       Just owner->do
         reply<-newEmptyMVar
-        requestPrimaryControl state (SteerPrimary owner key message submission reply) reply
+        requestPrimaryControl state (SteerPrimary owner key turn message submission reply) reply
   , driverConfigure= \settings->case connection of
       Nothing->pure (Left "Primary provider is disconnected.")
       Just owner->do
@@ -594,19 +594,19 @@ primaryControlCurrent runtime control client session=case control of
         let owner=current
         pure $ case control of
           ConfigurePrimary expected sid _ _->owner==expected && key==sid
-          SteerPrimary expected sid _ _ _->owner==expected && key==sid
+          SteerPrimary expected sid _ _ _ _->owner==expected && key==sid
       _->pure False
 
 primaryControlWaiting :: PrimaryControl -> IO Bool
 primaryControlWaiting (ConfigurePrimary _ _ _ reply)=isEmptyMVar reply
-primaryControlWaiting (SteerPrimary _ _ _ _ reply)=isEmptyMVar reply
+primaryControlWaiting (SteerPrimary _ _ _ _ _ reply)=isEmptyMVar reply
 primaryControlWaiting (QueryPrimary _ _ _ _ _ _ reply)=isEmptyMVar reply
 
 -- | Terminally refuse one retained control. Repeated retirement preserves its
 -- first result and cannot turn a cancelled reply into success.
 rejectPrimaryControl :: Text -> PrimaryControl -> IO ()
 rejectPrimaryControl reason (ConfigurePrimary _ _ _ reply)=void (tryPutMVar reply (Left reason))
-rejectPrimaryControl reason (SteerPrimary _ _ _ submission reply)=retireProviderSubmission submission >> void (tryPutMVar reply (Left reason))
+rejectPrimaryControl reason (SteerPrimary _ _ _ _ submission reply)=retireProviderSubmission submission >> void (tryPutMVar reply (Left reason))
 rejectPrimaryControl reason (QueryPrimary _ _ _ _ _ _ reply)=void (tryPutMVar reply (Left reason))
 
 -- | Resolve the primary's outstanding control without completing its running

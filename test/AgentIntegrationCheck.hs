@@ -124,7 +124,7 @@ checks=bracket temporary removePathForcibly $ \root ->
       let hub=AR.agentHub (conversationAgents conversation)
           caps=AH.Capabilities False False False []
       child<-AH.registerAgent hub "Unprepared" root
-        (AH.AgentDriver root "" caps (\_->pure (Right caps)) (\turn _ _ _->completedTurn turn (pure (Right Null))) (pure ()) (pure ()) (\_ _ _->pure (Left "unsupported"))) >>= right
+        (AH.AgentDriver root "" caps (\_->pure (Right caps)) (\turn _ _ _->completedTurn turn (pure (Right Null))) (pure ()) (pure ()) (\_ _ _ _->pure (Left "unsupported"))) >>= right
       (_,shown)<-conversationEffects conversation (\d _->pure (False,d)) (initialDesktop (80,25)) [AgentSidebarAction (ShowAgent child)]
       captured<-tickConversation conversation shown
       ensure "owner captures child source without running its presenter"
@@ -209,7 +209,7 @@ checks=bracket temporary removePathForcibly $ \root ->
       peerCancels<-newIORef (0::Int)
       peerConfigurations<-newIORef (0::Int)
       peer<-AH.registerAgent hub "Peer" root (AH.AgentDriver root "private-peer-key" (AH.Capabilities False False False [])
-        (\_ ->modifyIORef' peerConfigurations (+1) >> pure (Right (AH.Capabilities False False False []))) (\turn _ _ _->completedTurn turn (pure (Right Null))) (modifyIORef' peerCancels (+1)) (pure ()) (\_ _ _->pure (Left "unsupported"))) >>= right
+        (\_ ->modifyIORef' peerConfigurations (+1) >> pure (Right (AH.Capabilities False False False []))) (\turn _ _ _->completedTurn turn (pure (Right Null))) (modifyIORef' peerCancels (+1)) (pure ()) (\_ _ _ _->pure (Left "unsupported"))) >>= right
       -- Completion belongs to the exact Hub delivery, independently of the
       -- last displayed record or whether its prepared body has been adopted.
       let primaryResult request expected desktop=do
@@ -480,7 +480,7 @@ checks=bracket temporary removePathForcibly $ \root ->
     rememberSession recoveryRecord
     let recoveredPath=root </> "newer-child.checkpoint"
         fakeDriver=AH.AgentDriver root "private-recovery-child" (AH.Capabilities False False False [])
-          (\_ ->pure (Right (AH.Capabilities False False False []))) (\turn _ _ _->completedTurn turn (pure (Right Null))) (pure ()) (pure ()) (\_ _ _->pure (Left "unsupported"))
+          (\_ ->pure (Right (AH.Capabilities False False False []))) (\turn _ _ _->completedTurn turn (pure (Right Null))) (pure ()) (pure ()) (\_ _ _ _->pure (Left "unsupported"))
     recoveredChild<-environment "THC_EDIT_SESSION" (Just (sessionId recoveryRecord)) $ C.withConsoles $ \consoles -> withConversationAt (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \conversation -> withTextPresentation $ \presentation->do
       let agents=conversationAgents conversation
           hub=AR.agentHub agents

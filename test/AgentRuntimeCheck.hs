@@ -70,7 +70,7 @@ checks = Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTo
       primaryDeliveryChecks runtime project (ACP.ProviderLaunch "python3" [script] [("PROBE_LOG",logPath)])
       let choices=Capabilities False False True [ConfigChoice "model" "model" "small" [("small","Small"),("large","Large")]]
       newProviderIdentity >>= \client->do
-        _<-syncPrimary runtime project (Just client) "private-primary" choices False >>= right
+        _<-syncPrimary runtime project (Just client) "private-primary" choices False Nothing >>= right
         (captured,_)<-agentConfiguration hub primary >>= right
         withAsync (configureAgentAt hub captured "model" "large") $ \setting->do
           pending<-waitRequests runtime
@@ -79,13 +79,13 @@ checks = Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTo
             _->error "Expected primary configuration request"
           assert "primary control admits its exact connection" =<< primaryControlCurrent runtime control (Just client) (Just "private-primary")
           let refreshed=choices {configChoices=[ConfigChoice "model" "model" "large" [("small","Small"),("large","Large")]]}
-          _<-syncPrimary runtime project (Just client) "private-primary" refreshed False >>= right
+          _<-syncPrimary runtime project (Just client) "private-primary" refreshed False Nothing >>= right
           assert "capability refresh preserves an admitted primary control" =<< primaryControlCurrent runtime control (Just client) (Just "private-primary")
           recordPrimaryEvent runtime client "private-primary" (ProviderUsage 12 100)
           newProviderIdentity >>= \replacement->do
             current<-primaryControlCurrent runtime control (Just replacement) (Just "private-primary")
             assert "same-key replacement cannot consume old primary control" (not current)
-            _<-syncPrimary runtime project (Just replacement) "private-primary" choices False >>= right
+            _<-syncPrimary runtime project (Just replacement) "private-primary" choices False Nothing >>= right
             stale<-agentConfigurationCurrent hub captured
             assert "same-key replacement retires the hub control receipt" (not stale)
             recordPrimaryEvent runtime replacement "private-primary" (ProviderUsage 24 100)
@@ -97,7 +97,7 @@ checks = Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTo
             assert "connection replacement terminally resolves retained control" (not waiting)
           rejectPrimaryControl "Primary provider changed." control
           assert "retired primary configuration resolves without success" . either (const True) (const False) =<< wait setting
-        _<-syncPrimary runtime project (Just client) "private-primary" choices False >>= right
+        _<-syncPrimary runtime project (Just client) "private-primary" choices False Nothing >>= right
         withAsync (configureAgent hub primary "model" "large") $ \setting->do
           pending<-waitRequests runtime
           control<-case [request | ControlPrimary request<-pending] of
@@ -115,7 +115,7 @@ checks = Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTo
           assert "control published after cancellation cannot acquire a new admission" (not admittedLate)
         _<-drainAgentRequests runtime
         pure ()
-      _<-syncPrimary runtime project Nothing "private-primary" (Capabilities True True False []) False >>= right
+      _<-syncPrimary runtime project Nothing "private-primary" (Capabilities True True False []) False Nothing >>= right
       noGit <- Tool.callTool tools (agentServices hub (Agent primary) project) "agent_spawn" (object ["name" .= ("No Git default"::T.Text),"task" .= ("Independent work"::T.Text)])
       assert "omitted workspace refuses non-Git without shared fallback" (either (const True) (const False) noGit)
       assert "failed isolated default starts no editor" . null =<< readIORef opened
@@ -147,12 +147,12 @@ checks = Tool.withTools [] [tool | Plugin.CoordinationTool tool<-Plugin.pluginTo
       assert "ending child retains editor mapping" . maybe False ((==session).sessionId) =<< agentSession runtime child
       let otherProject = root </> "other-project"
       createDirectory otherProject
-      _ <- syncPrimary runtime otherProject Nothing "private-primary" (Capabilities True True False []) False >>= right
+      _ <- syncPrimary runtime otherProject Nothing "private-primary" (Capabilities True True False []) False Nothing >>= right
       assert "primary editor mapping follows changed project" . maybe False ((==otherProject).sessionDirectory) =<< agentSession runtime primary
       moved <- spawnAgent hub (Agent primary) spec {spawnName="moved",spawnDirectory=otherProject} >>= right
       assert "shared child follows trusted current project" . maybe False (\r -> sessionDirectory r==otherProject && sessionId r==session) =<< agentSession runtime moved
       _ <- endAgent hub Human moved >>= right
-      _ <- syncPrimary runtime project Nothing "private-primary" (Capabilities True True False []) False >>= right
+      _ <- syncPrimary runtime project Nothing "private-primary" (Capabilities True True False []) False Nothing >>= right
       callProcess "git" ["-C",project,"init","-q","-b","main"]
       writeFile (project </> "source.txt") "committed\n"
       callProcess "git" ["-C",project,"add","source.txt"]
@@ -196,7 +196,7 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
         pure (ticket,delivery)
       isCancel CancelPrimary=True
       isCancel _=False
-  _<-syncPrimary runtime project (Just client) key caps False >>= right
+  _<-syncPrimary runtime project (Just client) key caps False Nothing >>= right
   (ticket,delivery)<-request "inspect"
   admitted<-admitPrimaryDelivery runtime delivery client key
   assert "admission preserves Hub ticket, author and user-seat attribution" $ case admitted of
@@ -204,13 +204,13 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
     _->False
   assert "runtime owns admitted delivery" =<< primaryDeliveryActive runtime
   withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Unexpected editor startup")) (const (error "Unexpected editor reconnect")) project (pure launch) $ \other->do
-    _<-syncPrimary other project (Just client) key caps False >>= right
+    _<-syncPrimary other project (Just client) key caps False Nothing >>= right
     foreignAdmission<-admitPrimaryDelivery other delivery client key
     assert "foreign runtime cannot admit an owned receipt" (maybe True (const False) foreignAdmission)
     rejectPrimaryDelivery other delivery "Foreign rejection."
   foreignResult<-waitAgent hub Human primary ticket 0 >>= right
   assert "foreign admission/rejection cannot mutate owner reply" (field "status" foreignResult==Just ("running"::T.Text))
-  _<-syncPrimary runtime project (Just client) key caps {supportsSteering=True} False >>= right
+  _<-syncPrimary runtime project (Just client) key caps {supportsSteering=True} False Nothing >>= right
   duplicate<-admitPrimaryDelivery runtime delivery client key
   assert "capability refresh preserves exactly one admission" (maybe True (const False) duplicate)
   rejectPrimaryDelivery runtime delivery "Late duplicate rejection."
@@ -244,7 +244,7 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
   queued<-sendAgent hub Human primary "next turn" >>= right
   held<-statusAgent hub Human primary >>= right
   assert "external human busy state precedes reply release" (field "queued" held==Just (1::Int) && (field "currentTicket" held::Maybe (Maybe Int))==Just Nothing)
-  _<-syncPrimary runtime project (Just client) key caps False >>= right
+  _<-syncPrimary runtime project (Just client) key caps False Nothing >>= right
   queuedEntries<-waitRequests runtime
   nextDelivery<-case [receipt | DeliverPrimary receipt<-queuedEntries] of
     [receipt]->pure receipt
@@ -259,7 +259,7 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
   (oldTicket,oldDelivery)<-request "old provider"
   _<-admitPrimaryDelivery runtime oldDelivery client key >>= maybe (error "Expected old-provider admission") pure
   newProviderIdentity >>= \replacement->do
-    _<-syncPrimary runtime project (Just replacement) key caps False >>= right
+    _<-syncPrimary runtime project (Just replacement) key caps False Nothing >>= right
     oldResult<-waitAgent hub Human primary oldTicket 2000 >>= right
     assert "same-key provider replacement resolves old delivery" (field "status" oldResult==Just ("failed"::T.Text))
     late<-admitPrimaryDelivery runtime oldDelivery replacement key
@@ -276,7 +276,7 @@ primaryDeliveryChecks runtime project launch=newProviderIdentity >>= \client->do
     idle
     (_,beforeCancel)<-request "cancel before replacement"
     _<-cancelAgent hub Human primary >>= right
-    _<-syncPrimary runtime project (Just client) key caps False >>= right
+    _<-syncPrimary runtime project (Just client) key caps False Nothing >>= right
     retired<-drainAgentRequests runtime
     assert "provider replacement clears old queued UI cancellation" (not (any isCancel retired))
     before<-admitPrimaryDelivery runtime beforeCancel client key
@@ -291,7 +291,7 @@ primaryShutdownCheck root=do
   withEnvironment [("XDG_CONFIG_HOME",root </> "config"),("XDG_DATA_HOME",root </> "data"),("THC_EDIT_SESSION",replicate 48 'b')] $
     newProviderIdentity >>= \client->do
       (stopped,receipt,ticket)<-withAgentRuntimeUsing (Plugin.pluginAgentProvider Hide.AgentUI.plugin) (const (error "Unexpected editor startup")) (const (error "Unexpected editor reconnect")) project (pure launch) $ \runtime->do
-        _<-syncPrimary runtime project (Just client) key (Capabilities False False False []) False >>= right
+        _<-syncPrimary runtime project (Just client) key (Capabilities False False False []) False Nothing >>= right
         number<-sendAgent (agentHub runtime) Human (primaryAgent runtime) "scope exit" >>= right
         entries<-waitRequests runtime
         delivery<-case [request | DeliverPrimary request<-entries] of
@@ -391,7 +391,7 @@ persistenceChecks root = do
       activateAgentCheckpoint runtime
       let hub = agentHub runtime
       token <- primaryServers runtime >>= endpointToken
-      _ <- syncPrimary runtime project Nothing "primary-private" (Capabilities False True False []) False >>= right
+      _ <- syncPrimary runtime project Nothing "primary-private" (Capabilities False True False []) False Nothing >>= right
       child <- spawnAgent hub Human spec >>= right
       workspace <- agentSession runtime child >>= maybe (error "Missing recoverable workspace") pure
       ticket <- sendAgent hub Human child "permission" >>= right

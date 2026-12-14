@@ -593,15 +593,19 @@ draftReceiptChecks=withTextPresentation $ \presentation->
     bracket (lookupEnv "THC_CANCEL_GATE" <* setEnv "THC_CANCEL_GATE" gate) (restoreDraftEnvironment "THC_CANCEL_GATE") $ \_->
       C.withConsoles $ \consoles->withConversationAt (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \runtime->do
         configured<-configure runtime base
-        active<-promptStarted runtime "wait" configured
+        received<-promptStarted runtime "wait" configured
+        let agents=conversationAgents runtime
+        active<-await runtime "steering turn advertised"
+          (const (maybe False (const True) <$> AH.agentSteeringTurn (AR.agentHub agents) (AR.primaryAgent agents))) received
+        turn<-AH.agentSteeringTurn (AR.agentHub agents) (AR.primaryAgent agents)
+          >>= maybe (error "Primary steering turn is missing") pure
         before<-readMessages (root </> "messages.jsonl")
         createNamedPipe gate 0o600
         withHeldRead server gate "cancelled" $ \opened release writer->do
           cancelling<-send runtime "cancel" [] active >>= await runtime "cancellation reached provider" (const (not <$> isEmptyMVar opened))
           refused<-submit runtime SteerSubmit (draftBuffer (newBuffer "after cancel") cancelling)
-          let agents=conversationAgents runtime
           (receipt,_)<-AH.agentConfiguration (AR.agentHub agents) (AR.primaryAgent agents) >>= either (error.T.unpack) pure
-          withAsync (AH.steerAgentAt (AR.agentHub agents) receipt "late direct steering") $ \request->do
+          withAsync (AH.steerAgentAt (AR.agentHub agents) receipt turn "late direct steering") $ \request->do
             pending<-await runtime "cancelled turn refuses direct control" (const (maybe False (const True) <$> poll request)) refused
             outcome<-wait request
             check "fresh direct steering cannot enter a cancelling primary turn" (either (const True) (const False) outcome)
@@ -682,7 +686,7 @@ completionOrderChecks=withTextPresentation $ \presentation->
         acquire _ _ _ _ _ host _ emit=pure $ Right AH.AgentDriver
           { AH.driverDirectory=root,AH.driverSessionKey="completion-order",AH.driverCapabilities=caps
           , AH.driverConfigure=const (pure (Right caps)),AH.driverCancel=stop,AH.driverStop=stop
-          , AH.driverSteer= \_ _ _->pure (Left "No steering in this provider.")
+          , AH.driverSteer= \_ _ _ _->pure (Left "No steering in this provider.")
           , AH.driverDeliver= \turn query _ submission->do
               admitted<-STM.atomically (Provider.claimProviderSubmission submission)
               unless admitted (error "Completion submission was already retired")
@@ -778,7 +782,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
                   completedTurn turn $ do
                     content<-maybe (error "Resume fixture is missing its content callback") pure (ProviderAgent.providerContent host)
                     content (Just turn) (ProviderAgent.ProviderMessage "Agent" "Original transcript text")
-                    pure (Right Null)) (pure ()) (pure ()) (\_ _ _->pure (Left "No steering"))
+                    pure (Right Null)) (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))
           case startId of
             Nothing->pure (Right driver)
             Just sid->do
@@ -2436,7 +2440,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
       let hub=AR.agentHub (conversationAgents runtime)
           caps=AH.Capabilities False False False []
           driver=AH.AgentDriver root "layout-fixture" caps (const (pure (Right caps)))
-            (\turn _ _ _->completedTurn turn (pure (Right Null))) (pure ()) (pure ()) (\_ _ _->pure (Right Null))
+            (\turn _ _ _->completedTurn turn (pure (Right Null))) (pure ()) (pure ()) (\_ _ _ _->pure (Right ()))
       child<-AH.registerAgent hub "Layout child" root driver >>= either (error . T.unpack) pure
       ticket<-AH.sendAgent hub AH.Human child (T.unwords (replicate 90 "child-user")) >>= either (error . T.unpack) pure
       _<-AH.waitAgent hub AH.Human child ticket 2000 >>= either (error . T.unpack) pure
