@@ -8,10 +8,10 @@
 -- Stability   : experimental
 -- Portability : OverloadedStrings
 
-module ProtocolCheck (checks) where
+module ProtocolCheck (checks, streamerDialogClipboardChecks) where
 import AllocationProfile (AllocationProfile, withinBudget)
 import EditorFixture (withEditorFixture)
-import ConversationCheck (withConversationMenusFixture)
+import ConversationFixture (withConversationMenusFixture)
 import Control.Exception (SomeException, bracket, try, evaluate, displayException)
 import Control.DeepSeq (force)
 import GHC.Conc (getAllocationCounter)
@@ -39,13 +39,56 @@ import Hide.Files (FileState(..))
 import Hide.Buffer
 import Hide.Render (snapshotHtml)
 import qualified Hide.Plugin.Window as PW
+import qualified Hide.Plugin.Command as Command
+import qualified Hide.Plugin.Form as Form
 import Hide.TextPresentation (prepareTextPresentations)
 import Hide.Syntax (Style(..))
 import Hide.Unicode (Script(..))
 import Hide.RemoteWindow (RemoteCell(..),RemoteFrame(..),parseRemoteFrame)
 
+streamerDialogClipboardChecks :: IO ()
+streamerDialogClipboardChecks=Command.withRegistry $ \registry->do
+  let check label ok=unless ok (error label)
+      codec=Command.Codec Null Right id
+  command<-Command.registerCommand registry (Command.CommandDef "test.private-copy" "Private copy" codec codec
+    (\() value->pure (Right value))) >>= either (error . show) pure
+  prepared<-Form.prepareForm Form.PrivateForm (Form.InputFormSpec "Agent launch" "Executable" "" "Save")
+    (Form.formAction registry command (const Null) (\_ _->pure ())) >>= either (error . show) pure
+  let reference=Form.formReference prepared
+      private=prompt "Agent launch" (PluginInputForm reference) [SelectedInput "Executable" "private-launch" (Selection 0 14)]
+        (initialDesktop (80,25)) {browserFrontend=True,streamerMode=True,nativeMac=True,videoMode=Just 3,clipboard="previous"}
+      fieldState desktop=case dialog desktop of
+        Just dg->case drop (focus dg) (fields dg) of
+          SelectedInput _ value range:_->Just (range,T.length value)
+          TextArea _ _ buffer range _ _:_->Just (range,bufferLength buffer)
+          _->Nothing
+        Nothing->Nothing
+      unchanged desktop input=let (next,effects)=applyInput input desktop in
+        null effects && fieldState next==fieldState desktop && clipboard next==clipboard desktop && clipboardExport next==clipboardExport desktop
+      shortcuts=either (error . show) id (Commands.configuredBindings [] (M.singleton "macos" (M.singleton "dialog"
+        (M.fromList [("hide.edit.copy",["Cmd+Shift+J"]),("hide.edit.cut",["Cmd+Shift+K"])]))))
+      mapped=private {keyBindings=shortcuts}
+      privateArea=prompt "Agent launch" (PluginInputForm reference)
+        [TextArea "Notes" True (newBuffer "private notes") (Selection 0 13) 0 0] private
+      frameSelection desktop=parseMaybe (withObject "metadata" (.: "selection")) (object (frameMetadata "/" desktop))::Maybe T.Text
+      (copied,copyEffects)=applyInput (BrowserCommand Copy) private {streamerMode=False}
+  check "Streamer drops explicit and legacy keyboard Copy and Cut in private inputs"
+    (all (unchanged private) [BrowserCommand Copy,BrowserCommand Cut,MenuCommand Copy,MenuCommand Cut,
+      Key "c" [V.MMeta],Key "x" [V.MMeta]])
+  check "Streamer drops remapped Copy and Cut in private inputs"
+    (all (unchanged mapped) [Key "j" [V.MMeta,V.MShift],Key "k" [V.MMeta,V.MShift]])
+  check "Streamer keeps private text-area selections off the browser frame and clipboard"
+    (frameSelection privateArea==Just "" && frameSelection privateArea {streamerMode=False}==Just "private notes" &&
+      all (unchanged privateArea) [BrowserCommand Copy,BrowserCommand Cut,Key "c" [V.MMeta],Key "x" [V.MMeta]])
+  check "owner Copy still exports private selection outside Streamer mode"
+    (clipboard copied=="private-launch" && copyEffects==[WriteBrowserClipboard "private-launch"])
+  let publicArea=prompt "Notes" Information [TextArea "Notes" True (newBuffer "visible notes") (Selection 0 13) 0 0] private
+  check "Streamer still exports ordinary visible selections"
+    (frameSelection publicArea==Just "visible notes" && snd (applyInput (BrowserCommand Copy) publicArea)==[WriteBrowserClipboard "visible notes"])
+
 checks :: AllocationProfile -> IO ()
 checks profile = withEditorFixture "" (initialDesktop (80,25)) $ \primary->do
+  streamerDialogClipboardChecks
   let check name ok=unless ok (error name)
       rejects name action=do
         result<-try action :: IO (Either SomeException ())

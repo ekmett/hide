@@ -160,7 +160,21 @@ parseInput = withObject "browser event" $ \o -> do
 
 -- | Ordinary human input is a pure model transition.
 applyInput :: WebInput -> Desktop -> (Desktop,[Effect])
-applyInput = applyInputUnchecked
+applyInput input d
+  | maskedDialogSelection d
+  , fst (clipboardExport next)/=fst (clipboardExport d) || any clipboardWrite effects=(d,[])
+  | otherwise=result
+  where
+    result@(next,effects)=applyInputUnchecked input d
+    -- The model's clipboard serial covers both mapped and fallback shortcuts,
+    -- including Cut's field edit. Only inspect the intent, never its text.
+    clipboardWrite WriteBrowserClipboard{}=True
+    clipboardWrite _=False
+
+maskedDialogSelection :: Desktop -> Bool
+maskedDialogSelection d=streamerMode d && case dialog d of
+  Just dg | field:_<-drop (focus dg) (fields dg)->privateDialogField d dg field
+  _->False
 
 -- | Apply host-attributed agent input with policy refusals. The host brackets
 -- the whole batch with beginGuestInput/endGuestInput under desktop serialization.
@@ -308,7 +322,7 @@ protocolBrowserCommands = [(name,cmd) | cmd<-[Quit,Model.Paste,Download,Copy,Cut
 editableDialogField :: Desktop -> Maybe Field
 editableDialogField d=case dialog d of
   Just dg | field@TextArea{}:_<-drop (focus dg) (fields dg),editableArea field,
-    not (streamerMode d && privateDialogField d dg field) -> Just field
+    not (maskedDialogSelection d) -> Just field
   _ -> Nothing
 
 -- | Connection-local residency records only immutable identities and sent offsets.
