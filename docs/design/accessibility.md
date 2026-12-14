@@ -371,15 +371,17 @@ test/atspi-menu.sh /tmp/hide-atspi-menu
 
 The client requires Python GI/AT-SPI, Xvfb, `gdbus` and `dbus-run-session`. Its
 settings and display belong to the test, not an existing desktop session.
-The NixOS installed-package check also launches the actual Haskell editor on a
-software Vulkan driver, inspects its File menu independently, closes/reopens it
-through normal SDL keyboard input, and checks retained-reference retirement and
-clean session exit. This package-level check is separate from the C provider
-fixture and requires CI qualification.
+The **NixOS / installed editor** CI job runs `nix flake check`, which executes
+both AT-SPI clients in `nix/check.nix`. The default client checks the SDL C
+fixture's menu and Help snapshots. The `HIDE_ATSPI_EDITOR=1` client launches the
+installed Haskell editor on a software Vulkan driver. It inspects the File menu,
+then opens F1 Help and checks that Tab updates the selected link description on
+the retained excerpt. F10 retires the Help element, and Escape restores the
+excerpt and selected link. The client also checks clean session exit.
 
-The locally exercised C path establishes X11 menu inspection at scale one, not Orca usability or complete
-Linux accessibility. Wayland global positioning, high-DPI geometry, source text,
-dialog/sidebar adapters, editing and assistive actions remain unqualified.
+The fixtures exercise X11 at scale one. Orca usability, Wayland global
+positioning, high-DPI geometry, source text, dialog/sidebar adapters, editing
+and assistive actions require separate qualification.
 
 For the browser, prefer actual buttons, inputs and lists to an ARIA label on the
 canvas. A visually unobtrusive semantic layer must remain in the accessibility
@@ -483,6 +485,22 @@ cc -std=c11 -DWITH_ACCESSKIT cbits/accessibility-menu.c \
 /tmp/hide-native-menu-snapshot
 ```
 
-The Linux AT-SPI fixture also checks Help discovery, selection changes, absence
-of actions and retirement when a menu opens. Native Help behavior in AT-SPI,
-UI Automation, and screen readers still requires platform verification.
+The Linux C and installed-editor fixtures check Help through AT-SPI. Exercise
+F1 Help in the installed Linux editor with Orca to check spoken feedback.
+
+Windows UIA verification runs separately from CI. Build the SDL fixture in
+`test/native-accessibility-windows.c` with `WITH_ACCESSKIT`, the pinned AccessKit
+C bindings, and `cbits/accessibility-menu.c`, `cbits/accessibility-accesskit.c`
+and `cbits/accessibility-windows.c`. Compile `test/uia-property.c` with a modern
+Windows SDK and place it beside the fixture executable as `Inspect.exe`.
+Compile `test/uia-menu-client.cs` with the .NET UI Automation client assemblies
+and pass the fixture's absolute executable path as its first argument. The
+client starts and stops the fixture. It checks read-only UIA Text, the selected
+link description, stable identity on selection changes, and retirement under
+an overlay.
+
+For the complete Windows editor path, use a graphical build compiled with
+`-faccesskit` and open F1 Help. Inspect the excerpt in Accessibility Insights, check that Tab
+and Shift+Tab update the selected link description, and confirm that opening a
+menu withdraws the Help element. Use Narrator to check spoken feedback and
+keyboard navigation in the actual frontend.

@@ -12,17 +12,17 @@ import time
 import gi
 
 gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi
+from gi.repository import Atspi, GLib
 
 
-def await_value(label, predicate):
+def await_value(label, predicate, diagnostics=None):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         value = predicate()
         if value:
             return value
         time.sleep(.02)
-    raise AssertionError(label)
+    raise AssertionError(f"{label}: {diagnostics()}" if diagnostics else label)
 
 
 def roots():
@@ -37,6 +37,32 @@ def roots():
 
 def children(node):
     return [node.get_child_at_index(i) for i in range(node.get_child_count())]
+
+
+def defunct(node):
+    return node.get_state_set().contains(Atspi.StateType.DEFUNCT)
+
+
+def help_excerpt(root):
+    return next((node for node in children(root) if node.get_role() == Atspi.Role.LABEL
+                 and "Editor guide" in (node.get_name() or "")), None)
+
+
+def help_diagnostics(root, retained=None):
+    def describe(node):
+        try:
+            return (node.get_role_name(), (node.get_name() or "")[:160],
+                    (node.get_description() or "")[:160], defunct(node))
+        except GLib.Error as error:
+            return str(error)[:160]
+
+    try:
+        observed = [describe(root.get_child_at_index(i))
+                    for i in range(min(root.get_child_count(), 8))]
+    except GLib.Error as error:
+        observed = str(error)[:160]
+    previous = describe(retained) if retained is not None else None
+    return f"children={observed!r}, retained={previous!r}"
 
 
 executable = str(Path(sys.argv[1]).resolve())
@@ -92,12 +118,49 @@ with tempfile.TemporaryDirectory(prefix="hide-atspi-editor-") as directory:
             await_value("Haskell menu reopen not published", lambda: root.get_child_count() > 0)
             assert menu.get_state_set().contains(Atspi.StateType.DEFUNCT)
             key("Escape")
+            await_value("Haskell menu did not close before opening Help", lambda: root.get_child_count() == 0)
+
+            key("F1")
+            excerpt = await_value("installed editor Help excerpt missing", lambda: help_excerpt(root),
+                                  lambda: help_diagnostics(root))
+            assert "Install hide" in excerpt.get_name(), help_diagnostics(root, excerpt)
+            assert not excerpt.get_state_set().contains(Atspi.StateType.EDITABLE), help_diagnostics(root, excerpt)
+            action = excerpt.get_action_iface()
+            assert action is None or action.get_n_actions() == 0, help_diagnostics(root, excerpt)
+
+            second_link = "Selected link: Open, edit and save your first file"
+            key("Tab")
+            await_value("first Tab did not update the retained Help excerpt", lambda:
+                        "Selected link: Install hide" in (excerpt.get_description() or "") and not defunct(excerpt),
+                        lambda: help_diagnostics(root, excerpt))
+            key("Tab")
+            await_value("second Tab did not update the same Help excerpt", lambda:
+                        second_link in (excerpt.get_description() or "") and not defunct(excerpt),
+                        lambda: help_diagnostics(root, excerpt))
+
+            key("F10")
+            overlay = await_value("painted menu did not cover Help", lambda: next(
+                (node for node in children(root) if node.get_role() == Atspi.Role.MENU), None),
+                lambda: help_diagnostics(root, excerpt))
+            await_value("painted menu did not retire the Help excerpt", lambda:
+                        help_excerpt(root) is None and defunct(excerpt),
+                        lambda: help_diagnostics(root, excerpt))
+            key("Escape")
+
+            def restored_help():
+                node = help_excerpt(root)
+                if node is not None and second_link in (node.get_description() or "") and defunct(overlay):
+                    return node
+
+            restored = await_value("closing the menu did not restore the selected Help link", restored_help,
+                                   lambda: help_diagnostics(root, excerpt))
+            assert defunct(excerpt) and not defunct(restored), help_diagnostics(root, excerpt)
             # Quit destroys the window on key press, before xdotool could send
             # its releases. This display belongs to the test and is retired below.
             subprocess.run(["xdotool", "keydown", "--window", window, "alt+x"], check=True, timeout=5)
             assert frontend.wait(timeout=8) == 0
             assert daemon.wait(timeout=8) == 0
-            print("Installed Haskell editor menu discovery, read-only state and retirement passed")
+            print("Installed Haskell editor menu and Help discovery, live link selection and retirement passed")
         except BaseException:
             log.flush()
             log.seek(0)
