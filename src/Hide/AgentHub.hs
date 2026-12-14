@@ -19,6 +19,7 @@ module Hide.AgentHub
   ( AgentHub, AgentId(..), AgentSummary(..), agentSummaries, agentSummary, AgentConfigRef, agentConfigAgent, agentConfiguration, agentConfigurationCurrent, agentControlPending, configureAgentAt, Actor(..), HubLimits(..), SpawnSpec(..), Context(..), Workspace(..)
   , AgentDriver(..), DriverEvent(..), StartProvider, StartRequest(..), PrivateSource(..), HubMessage(..)
   , Capabilities(..), ConfigChoice(..)
+  , AgentConversationView(..), AgentConversationHistory(..), agentConversationView
   , newAgentHub, newAgentHubWithLimits, closeAgentHub, spawnAgent, spawnAgentWithTask, reconnectAgent, registerAgent, updateExternalAgent, setExternalAgentBusy, cancelExternalAgentControls, renameAgent
   , configureAgent, agentSteeringTurn, steerAgent, steerAgentAt, listAgents, statusAgent, sendAgent, sendAgentAt, waitAgent, cancelAgent, endAgent
   , HistoryEvent(..), HistoryPage(..), historyAgent, searchAgentHistory, recordAgentEvent, snapshotHub, restoreHub, restoreHubWithLimits
@@ -54,6 +55,27 @@ data AgentConfigRef = AgentConfigRef !AgentId !Int !Int !Int deriving (Eq,Show)
 -- | Exact agent captured by a configuration dialog.
 agentConfigAgent :: AgentConfigRef -> AgentId
 agentConfigAgent (AgentConfigRef ident _ _ _)=ident
+
+-- | Changes to this small key require a new history source. Usage, queued
+-- counts and the current turn can change without affecting that source.
+data AgentConversationHistory = AgentConversationHistory
+  { conversationHistoryOwner :: !AgentConfigRef
+  , conversationHistoryName :: !Text
+  , conversationHistoryParent :: !(Maybe Text)
+  , conversationHistoryStatus :: !Text
+  , conversationHistoryNext :: !Int
+  } deriving Eq
+
+data AgentConversationView = AgentConversationView
+  { agentViewHistory :: !AgentConversationHistory
+  , agentViewChoices :: ![ConfigChoice]
+  , agentViewUsage :: !(Maybe (Integer,Integer))
+  , agentViewQueued :: !Int
+  , agentViewCanSteer :: !Bool
+  , agentViewBusy :: !Bool
+  , agentViewLive :: !Bool
+  , agentViewHistorical :: !Bool
+  }
 
 data Phase = Starting | Idle | Running | Cancelling | Ended | Failed | Recovered deriving (Eq,Show)
 -- History/queue limits must release their old roots during publication. In
@@ -437,11 +459,13 @@ agentControlPending (AgentHub _ _ ref) ident=do
 agentSteeringTurn :: AgentHub -> AgentId -> IO (Maybe ProviderTurnId)
 agentSteeringTurn (AgentHub _ _ ref) ident=do
   state<-readTVarIO ref
-  pure $ if hubClosed state then Nothing else do
-    entry<-M.lookup ident (hubEntries state)
-    if entryPhase entry==Running && supportsSteering (entryCaps entry) && not (isJust (entryControl entry))
-      then entrySteerTurn entry
-      else Nothing
+  pure (M.lookup ident (hubEntries state) >>= eligibleSteeringTurn state)
+
+eligibleSteeringTurn :: HubState -> Entry -> Maybe ProviderTurnId
+eligibleSteeringTurn state entry
+  | not (hubClosed state),entryPhase entry==Running,supportsSteering (entryCaps entry),
+    not (isJust (entryControl entry))=entrySteerTurn entry
+  | otherwise=Nothing
 
 steerAgent :: AgentHub -> AgentId -> Text -> IO (Either Text ())
 steerAgent hub ident=steerAgentChecked hub ident Nothing
@@ -673,6 +697,25 @@ entrySummary entry=AgentSummary (entryId entry) (spawnName (entrySpec entry)) (e
 entryStatus :: Entry -> Text
 entryStatus entry=maybe (T.toLower (T.pack (show (entryPhase entry)))) (\(_,kind,_)->if kind=="configuration" then "configuring" else if kind=="cancelled" then "cancelling" else "running") (entryControl entry)
 
+-- | Snapshot display data without encoding the task, workspace or capabilities
+-- to JSON. Authorization is the same as the public status read.
+agentConversationView :: AgentHub -> Actor -> AgentId -> IO (Either Text AgentConversationView)
+agentConversationView (AgentHub _ _ ref) actor ident=do
+  state<-readTVarIO ref
+  pure $ do
+    validActor actor state
+    entry<-maybe (Left "Unknown agent.") Right (M.lookup ident (hubEntries state))
+    let phase=entryPhase entry
+        live=phase `elem` [Idle,Running,Cancelling]
+        history=AgentConversationHistory (configurationRef entry) (spawnName (entrySpec entry))
+          (entryParentName state entry) (entryStatus entry) (entryNextEvent entry)
+    pure AgentConversationView
+      { agentViewHistory=history,agentViewChoices=configChoices (entryCaps entry)
+      , agentViewUsage=if live then entryUsage entry else Nothing,agentViewQueued=Q.length (entryQueue entry)
+      , agentViewCanSteer=isJust (eligibleSteeringTurn state entry)
+      , agentViewBusy=phase `elem` [Starting,Running,Cancelling] || isJust (entryControl entry)
+      , agentViewLive=live,agentViewHistorical=phase `elem` [Recovered,Ended] }
+
 listAgents :: AgentHub -> Actor -> IO (Either Text Value)
 listAgents (AgentHub _ _ ref) actor=atomically $ do
   state<-readTVar ref
@@ -684,11 +727,14 @@ statusAgent (AgentHub _ _ ref) actor ident=atomically $ do
   pure $ validActor actor state >> maybe (Left "Unknown agent.") (Right . entryValue state) (M.lookup ident (hubEntries state))
 entryValue :: HubState -> Entry -> Value
 entryValue state entry=object ["id" .= agentIdText (entryId entry),"name" .= spawnName spec,"task" .= T.take 2048 (spawnTask spec),"taskTruncated" .= (T.length (spawnTask spec)>2048),
-  "parentId" .= fmap agentIdText (entryParent entry),"parentName" .= (entryParent entry >>= (fmap (spawnName.entrySpec) . (`M.lookup` hubEntries state))),
+  "parentId" .= fmap agentIdText (entryParent entry),"parentName" .= entryParentName state entry,
   "workspace" .= workspaceValue (spawnWorkspace spec),"status" .= entryStatus entry,"cwd" .= spawnDirectory spec,"queued" .= Q.length (entryQueue entry),
   "currentTicket" .= fmap messageTicket (entryCurrent entry),"contextUsage" .= fmap (\(used,size)->object ["used" .= used,"size" .= size]) (entryUsage entry),"capabilities" .= capabilitiesValue (entryCaps entry),
   "reconnectable" .= (entryPhase entry==Recovered && not (entryExternal entry) && entryKey entry/=Nothing && supportsResume (entryCaps entry)),"historyDropped" .= entryDropped entry,"nextEvent" .= entryNextEvent entry,"humanSeat" .= (entryParent entry==Nothing)]
   where spec=entrySpec entry
+
+entryParentName :: HubState -> Entry -> Maybe Text
+entryParentName state entry=spawnName . entrySpec <$> (entryParent entry >>= (`M.lookup` hubEntries state))
 workspaceValue :: Workspace -> Value
 workspaceValue Shared=object ["mode" .= ("shared"::Text)]
 workspaceValue (Worktree ref branch name)=object ["mode" .= ("worktree"::Text),"ref" .= ref,"branch" .= branch,"name" .= name]

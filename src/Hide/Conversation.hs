@@ -248,6 +248,8 @@ data QuestionResult = QuestionResult !AH.AgentId !(Maybe ProviderReceipt) !Value
 
 data SettingsCapture = SettingsCapture !Bool !FilePath !Settings.SettingsSnapshot
 
+data ChildTranscript = ChildTranscript !AH.AgentConversationHistory !Int !TranscriptSource
+
 data State = State
   { conversationWarden :: Maybe WardenRuntime
   , sessionIdentity :: !Unique
@@ -267,7 +269,7 @@ data State = State
   , directoryAgents :: [AH.AgentId]
   , agentCapabilities :: AH.Capabilities
   , lastAgentSync :: Maybe (FilePath,Maybe (ProviderIdentity),Text,AH.Capabilities,Bool,Maybe ProviderTurnId)
-  , conversationPresenter :: Maybe ConversationPresenter, childRecords :: M.Map Text TranscriptSource, childRender :: Maybe (Text,Value)
+  , conversationPresenter :: Maybe ConversationPresenter, childRecords :: M.Map Text ChildTranscript
   , toolExpansions :: S.Set (Text,ToolExpansion)
   , agentControls :: M.Map Text (Maybe DraftReceipt,Async (Either Text AgentControlResult))
   , childCancels :: M.Map Text (Async (Either Text ()))
@@ -330,7 +332,7 @@ withGuardedConversationAt warden factory presenter primary child consoles root a
     , ownedTerminals=S.empty,terminalWaiters=M.empty,terminalPoll=Nothing,lastMessageAt=Nothing
     , lastSession=remembered,waitingQuestion=Nothing,questionResults=M.empty,questionsClosed=False,lastQuestion=Nothing,lastQuestionInteraction=Nothing
     , deliveredContext=Nothing,fileCaptures=[],retiringRequests=[],promptPreparation=Nothing,settingsCommands=(settingsRegistry,settingsRead),resumeRecordPath=resumePath,directoryAgents=[]
-    , conversationPresenter=preparedPresenter,agentCapabilities=AH.Capabilities False False False [],lastAgentSync=Nothing,childRecords=M.empty,childRender=Nothing,childCancels=M.empty,agentControls=M.empty,toolExpansions=S.empty,primaryInput=registeredPrimaryInput,childInput=registeredChildInput,conversationEditors=editors,bodyScope=scope,loadingBody=loading }
+    , conversationPresenter=preparedPresenter,agentCapabilities=AH.Capabilities False False False [],lastAgentSync=Nothing,childRecords=M.empty,childCancels=M.empty,agentControls=M.empty,toolExpansions=S.empty,primaryInput=registeredPrimaryInput,childInput=registeredChildInput,conversationEditors=editors,bodyScope=scope,loadingBody=loading }
   AR.withAgentRuntime factory root (provider <$> readIORef ref) $ \agents ->
     bracket (pure (ConversationState directory ref consoles agents)) closeConversation $ \runtime->do
       -- Publish the acquired initial owner before any menu can capture its
@@ -1172,13 +1174,13 @@ captureConversationSources (ConversationState _ ref _ agents) desktop=do
       | T.null target,not (isNothing (conversationPresenter state)),not (isNothing (connection state)) || Transcript.primaryTranscriptStarted (displayedPrimaryTranscript state) || not (isNothing (chatQuestion desktop)) || not (isNothing (conversationSource view))=do
           source<-captureConversationSource target primary (TranscriptPrimary (displayedPrimaryTranscript state)) (conversationSource view)
           pure view {conversationSource=Just source}
-      | not (T.null target),Just records<-M.lookup target (childRecords state)=do
+      | not (T.null target),Just (ChildTranscript history _ records)<-M.lookup target (childRecords state)=do
           receipt<-AH.agentConfiguration (AR.agentHub agents) (AH.AgentId target)
           case receipt of
-            Right (owner,_)->do
+            Right (owner,_) | owner==AH.conversationHistoryOwner history->do
               source<-captureConversationSource target (ChildBodyProvider owner) records (conversationSource view)
               pure view {conversationSource=Just source}
-            Left _->pure view
+            _->pure view
       | otherwise=pure view
 
 -- Capture only immutable roots and small presentation/lifetime receipts. Every
@@ -1193,13 +1195,19 @@ conversationBodyRequests (ConversationState _ ref _ agents) desktop=do
     Just reference->do
       live<-W.windowRefCurrent reference
       let question=if T.null target then chatQuestion desktop else Nothing
-          records=if T.null target then TranscriptPrimary (displayedPrimaryTranscript state) else M.findWithDefault (TranscriptRecords []) target (childRecords state)
+          child=M.lookup target (childRecords state)
+          records=if T.null target then TranscriptPrimary (displayedPrimaryTranscript state) else
+            case child of Just (ChildTranscript _ _ source)->source; Nothing->TranscriptRecords []
           owns=if T.null target then not (isNothing (conversationPresenter state)) && (not (isNothing (connection state)) || Transcript.primaryTranscriptStarted (displayedPrimaryTranscript state) || not (isNothing question) || not (isNothing (lastQuestion state))) else M.member target (childRecords state)
           visible=any ((==PluginContent reference).windowContent) (windows desktop)
           recovered=case conversationLogical view of
             Just logical | RecoveredBodyProvider{}<-logicalBodyProvider logical,not owns->Just logical
             _->Nothing
-      captured<-if T.null target then pure (Just primary) else fmap (either (const Nothing) (Just . ChildBodyProvider . fst)) (AH.agentConfiguration (AR.agentHub agents) (AH.AgentId target))
+      captured<-if T.null target then pure (Just primary) else do
+        receipt<-AH.agentConfiguration (AR.agentHub agents) (AH.AgentId target)
+        pure $ case (child,receipt) of
+          (Just (ChildTranscript history _ _),Right (owner,_)) | owner==AH.conversationHistoryOwner history->Just (ChildBodyProvider owner)
+          _->Nothing
       schema<-traverse (\q->evaluate (QuestionSchema (questionToken q) (questionText q) (questionChoices q))) question
       -- Retain the pending question lifetime until a question-free body is
       -- adopted, even if cancellation races its first preparation.
@@ -1860,9 +1868,12 @@ paintView target opening state desktop
       _->view
 
 publicAgentSettings :: AH.Capabilities -> [AgentSetting]
-publicAgentSettings caps=[AgentSetting (AH.configId choice)
+publicAgentSettings=map agentSetting . AH.configChoices
+
+agentSetting :: AH.ConfigChoice -> AgentSetting
+agentSetting choice=AgentSetting (AH.configId choice)
   (if AH.configCategory choice=="model" then "Model" else "Reasoning effort")
-  (AH.configCategory choice) (AH.configCurrent choice) (AH.configValues choice) | choice<-AH.configChoices caps]
+  (AH.configCategory choice) (AH.configCurrent choice) (AH.configValues choice)
 
 draftCurrent :: DraftReceipt -> Desktop -> IO Bool
 draftCurrent submitted d=maybe (pure False) (versionCurrent (Editor.submissionVersion submitted).editorDraftBuffer)
@@ -1871,22 +1882,6 @@ draftCurrent submitted d=maybe (pure False) (versionCurrent (Editor.submissionVe
 clearSubmittedDraft :: Maybe DraftReceipt -> Desktop -> IO Desktop
 clearSubmittedDraft Nothing d=pure d
 clearSubmittedDraft (Just submitted) d=applyEditorUpdate submitted (Editor.clearEditorDraft submitted) d
-
-parseAgentSettings :: Value -> [AgentSetting]
-parseAgentSettings value=mapMaybe parseOption (fromMaybe [] (field "configOptions" value))
-  where
-    parseOption option=do
-      ident<-field "id" option
-      name<-field "name" option
-      category<-field "category" option
-      if category `notElem` ["model","thought_level"] then Nothing else do
-        current<-field "currentValue" option
-        choices<-field "options" option :: Maybe [Value]
-        let values=concatMap choice choices
-        if null values then Nothing else Just (AgentSetting ident name category current values)
-    choice option=case (field "value" option,field "name" option) of
-      (Just choiceId,Just name) -> [(choiceId,name)]
-      _ -> concatMap choice (fromMaybe [] (field "options" option))
 
 field :: FromJSON a => Text -> Value -> Maybe a
 field name=parseMaybe (withObject "object" (.: K.fromText name))
@@ -2193,20 +2188,19 @@ showAgentDirectory (ConversationState _ ref _ agents) d=do
 
 showAgentHistory :: ConversationState -> AH.AgentId -> Desktop -> IO Desktop
 showAgentHistory runtime@(ConversationState _ ref _ agents) ident d=do
-  selected<-AH.statusAgent (AR.agentHub agents) AH.Human ident
+  selected<-AH.agentSummary (AR.agentHub agents) ident
   case selected of
     Left err -> pure d {status=err}
-    Right entry -> do
+    Right summary -> do
       state<-readIORef ref
       -- Remove transient question rendering before its document becomes hidden;
       -- the private answer remains in chatQuestion and returns with Primary.
       primary<-if isNothing (chatQuestion d) then pure d else paint False state d {chatQuestion=Nothing}
       withPrimary<-if M.notMember "" (conversationViews primary) then paint True state primary else pure primary
       let target=AH.agentIdText ident
-          name=fromMaybe target (field "name" entry)
+          name=AH.summaryName summary
       prepared<-ensureConversationEditor runtime target name withPrimary
       let selectedView=selectConversationView target name prepared {chatQuestion=chatQuestion d}
-      modifyIORef' ref (\s->s {childRender=Nothing})
       refreshChildConversation runtime selectedView
 
 performChild :: ConversationState -> Text -> [Text] -> Desktop -> IO Desktop
@@ -2287,48 +2281,48 @@ refreshChildConversation (ConversationState _ ref _ agents) d=do
   else do
     let target=conversationTarget original
         hub=AR.agentHub agents
-    selected<-AH.statusAgent hub AH.Human (AH.AgentId target)
+    selected<-AH.agentConversationView hub AH.Human (AH.AgentId target)
     case selected of
       Left err -> pure original {status=err,agentReplying=False,agentQueued=0,childAgentSettings=[],childAgentSteering=False,childAgentContextUsage=Nothing}
-      Right entry -> do
-        steeringTurn<-AH.agentSteeringTurn hub (AH.AgentId target)
-        let signature=(target,entry)
-            name=fromMaybe target (field "name" entry)
-            busyChild=field "status" entry `elem` [Just ("running"::Text),Just "cancelling",Just "starting",Just "configuring"]
-            live=field "status" entry `elem` [Just ("idle"::Text),Just "running",Just "cancelling",Just "configuring"]
-            capabilities=fromMaybe Null (field "capabilities" entry)
-            usage=do value<-field "contextUsage" entry; (,) <$> field "used" value <*> field "size" value
+      Right view -> do
+        let historyKey=AH.agentViewHistory view
+            name=AH.conversationHistoryName historyKey
             controlPending=M.member target (agentControls state) && target `notElem` controlsDone
             cancelling=M.member target (childCancels state) && target `notElem` finished
-            projected=original {childAgentSettings=if live then parseAgentSettings capabilities else [],
-              childAgentSteering=not (isNothing steeringTurn || controlPending || cancelling),childAgentContextUsage=if live then usage else Nothing,
-              agentReplying=busyChild || controlPending,agentQueued=fromMaybe 0 (field "queued" entry)+queryCount target (queuedQueries state),
-              conversationViews=M.adjust (\v->v {conversationName=name}) target (conversationViews original)}
+            choices=AH.agentViewChoices view
+            settings=[agentSetting choice | choice<-choices,
+              AH.configCategory choice `elem` ["model","thought_level"],not (null (AH.configValues choice))]
+            projected=original {childAgentSettings=if AH.agentViewLive view then settings else [],
+              childAgentSteering=AH.agentViewCanSteer view && not (controlPending || cancelling),
+              childAgentContextUsage=AH.agentViewUsage view,
+              agentReplying=AH.agentViewBusy view || controlPending,agentQueued=AH.agentViewQueued view+queryCount target (queuedQueries state),
+              conversationViews=M.adjust (\shown->shown {conversationName=name}) target (conversationViews original)}
         current<-readIORef ref
         -- Desktop and Hub checkpoints are independent. Keep a recovered view
         -- until a live/reconnected child owns its transcript again.
-        let frozen=M.notMember target (childRecords current) &&
-              field "status" entry `elem` [Just ("recovered"::Text),Just "ended"] &&
+        let previous=M.lookup target (childRecords current)
+            unchanged=case previous of Just (ChildTranscript oldKey _ _)->oldKey==historyKey; Nothing->False
+            frozen=isNothing previous && AH.agentViewHistorical view &&
               maybe False (\logical->case logicalBodyProvider logical of
                 RecoveredBodyProvider{}->True; _->False) (conversationLogicalBody target projected)
             missingPresenter=isNothing (conversationPresenter current) && maybe False
-              (\view->not (isNothing (conversationLogical view)) || not (isNothing (conversationSource view)))
+              (\shown->not (isNothing (conversationLogical shown)) || not (isNothing (conversationSource shown)))
               (M.lookup target (conversationViews projected))
-        if frozen || missingPresenter || childRender current==Just signature then pure projected else do
-          history<-recentChildHistory hub (AH.AgentId target) (fromMaybe 1 (field "nextEvent" entry))
+        if frozen || missingPresenter || unchanged then pure projected else do
+          let next=AH.conversationHistoryNext historyKey
+          history<-recentChildHistory hub (AH.AgentId target) next
           case history of
             Left err -> pure projected {status=err}
             Right (events,dropped) -> do
-              let settings=fromMaybe [] (field "capabilities" entry >>= field "configOptions" :: Maybe [Value])
-                  models=[category<>": "<>value | option<-settings,Just category<-[field "category" option],Just value<-[field "currentValue" option]]
-                  trimmed=fromMaybe (0::Int) (field "nextEvent" entry)>101 || dropped
-                  metadata=T.intercalate " · " ([fromMaybe "" (field "status" entry)]++
-                    maybe [] (\parent->["parent: "<>parent]) (field "parentName" entry)++models++["recent history" | trimmed])
-                  capturedHistory=AgentHistory name metadata (fromMaybe 0 (field "nextEvent" entry)) events
-                  records=case conversationPresenter current of
+              let models=[AH.configCategory choice<>": "<>AH.configCurrent choice | choice<-choices]
+                  revision=case previous of Just (ChildTranscript _ oldRevision _)->oldRevision+1; Nothing->1
+                  metadata=T.intercalate " · " ([AH.conversationHistoryStatus historyKey]++
+                    maybe [] (\parent->["parent: "<>parent]) (AH.conversationHistoryParent historyKey)++models++["recent history" | next>101 || dropped])
+                  capturedHistory=AgentHistory name metadata revision events
+                  source=case conversationPresenter current of
                     Just presenter->TranscriptHistory (Transcript.agentHistory presenter) capturedHistory
                     Nothing->TranscriptRecords [Record (BodyItemId (-1)) 0 (Pause "No agent history presenter is installed.")]
-              modifyIORef' ref (\s->s {childRecords=M.insert target records (childRecords s),childRender=Just signature})
+              modifyIORef' ref (\s->s {childRecords=M.insert target (ChildTranscript historyKey revision source) (childRecords s)})
               paintView target False current projected
 
 -- The Hub caps each page by bytes as well as count. Follow pages within the

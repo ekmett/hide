@@ -208,8 +208,13 @@ checks=bracket temporary removePathForcibly $ \root ->
       ensure "raw tool and plan details never retain bearer values" (all (not . (`T.isInfixOf` clipboard expanded)) ("private-main-key":tokens))
       peerCancels<-newIORef (0::Int)
       peerConfigurations<-newIORef (0::Int)
-      peer<-AH.registerAgent hub "Peer" root (AH.AgentDriver root "private-peer-key" (AH.Capabilities False False False [])
-        (\_ ->modifyIORef' peerConfigurations (+1) >> pure (Right (AH.Capabilities False False False []))) (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult))) (modifyIORef' peerCancels (+1)) (pure ()) (\_ _ _ _->pure (Left "unsupported"))) >>= right
+      let peerCapabilities=AH.Capabilities False False False []
+          peerDriver=AH.AgentDriver root "private-peer-key" peerCapabilities
+            (\_ ->modifyIORef' peerConfigurations (+1) >> pure (Right peerCapabilities))
+            (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult)))
+            (modifyIORef' peerCancels (+1)) (pure ()) (\_ _ _ _->pure (Left "unsupported"))
+      peer<-AH.registerAgent hub "Peer" root peerDriver >>= right
+      peerEvents<-AH.updateExternalAgent hub peer peerDriver >>= right
       -- Completion belongs to the exact Hub delivery, independently of the
       -- last displayed record or whether its prepared body has been adopted.
       let primaryResult request expected desktop=do
@@ -262,7 +267,15 @@ checks=bracket temporary removePathForcibly $ \root ->
       directoryView<-ui "directory" [] primaryDrafted
       directory<-AH.listAgents hub AH.Human >>= right
       ensure "registered peer remains listed in the directory" (any ((==Just (AH.agentIdText peer)) . field "id") (maybe [] id (field "agents" directory :: Maybe [Value])))
-      history<-select peer directoryView {dialog=Nothing} >>= tickUntil (pure . T.isInfixOf ("Agent "<>AH.agentIdText primary<>" (peer message)") . activeText)
+      historyBeforeUsage<-select peer directoryView {dialog=Nothing} >>= tickUntil (pure . T.isInfixOf ("Agent "<>AH.agentIdText primary<>" (peer message)") . activeText)
+      let sourceFor ident desktop=M.lookup (AH.agentIdText ident) (conversationViews desktop) >>= conversationSource
+          beforeUsage=sourceFor peer historyBeforeUsage
+          peerUsage=(71,1000)
+      peerEvents (uncurry AH.ProviderUsage peerUsage)
+      history<-tickBody presentation conversation historyBeforeUsage
+      ensure "usage-only changes update the footer without acquiring another history source"
+        (conversationContextUsage historyBeforeUsage==Nothing && conversationContextUsage history==Just peerUsage && beforeUsage/=Nothing &&
+         sourceFor peer history==beforeUsage && activeText history==activeText historyBeforeUsage)
       ensure "child opens in the existing protected conversation composer" (activeConversation history && not (guestKeyboardAllowed history))
       let historyText=activeText history
       ensure "history preserves peer identity instead of assigning the human seat" (("Agent "<>AH.agentIdText primary<>" (peer message)") `T.isInfixOf` historyText)
@@ -322,7 +335,8 @@ checks=bracket temporary removePathForcibly $ \root ->
       ensure "primary cancellation preserves child target and draft" (conversationTarget afterPrimaryCancel==AH.agentIdText peer && contents (composerBuffer afterPrimaryCancel)=="child unsent")
       let primaryMetadata=childAgain {agentReplying=True,agentSteering=True,agentContextUsage=Just (42,84),agentSettings=[AgentSetting "model" "Model" "model" "primary-model" [("primary-model","Primary")]]}
       ensure "child capabilities do not inherit primary steering or model settings" (not (conversationSteering primaryMetadata) && null (conversationSettings primaryMetadata))
-      ensure "child view does not show primary context usage" (conversationContextUsage primaryMetadata==Nothing)
+      ensure "child view keeps its own usage when primary context usage changes"
+        (conversationContextUsage primaryMetadata==Just peerUsage)
       settingsReply<-agentSettingsReply conversation primaryMetadata
       settingsInfo<-settingsReply >>= right
       ensure "settings snapshot identifies primary scope and does not mix child busy state" (field "scope" settingsInfo==Just ("primary"::T.Text) && field "replying" settingsInfo==Just False)
@@ -341,7 +355,19 @@ checks=bracket temporary removePathForcibly $ \root ->
       refreshedDirectory<-ui "directory" [] rejectedPeer
       listedNow<-AH.listAgents hub AH.Human >>= right
       ensure "live child remains listed in the directory" (any ((==Just (AH.agentIdText liveChild)) . field "id") (maybe [] id (field "agents" listedNow::Maybe [Value])))
-      liveView<-select liveChild refreshedDirectory {dialog=Nothing} >>= tickUntil (pure . T.isInfixOf "controlling parent" . activeText)
+      originalLiveView<-select liveChild refreshedDirectory {dialog=Nothing} >>= tickUntil (pure . T.isInfixOf "controlling parent" . activeText)
+      childBeforeRename<-AH.statusAgent hub AH.Human liveChild >>= right
+      _<-AH.renameAgent hub AH.Human primary "Renamed parent" >>= right
+      renamedParent<-tickUntil (pure . T.isInfixOf "parent: Renamed parent" . activeText) originalLiveView
+      childAfterRename<-AH.statusAgent hub AH.Human liveChild >>= right
+      ensure "parent rename refreshes the child caption without a child history event"
+        (sourceFor liveChild renamedParent/=sourceFor liveChild originalLiveView &&
+         (field "nextEvent" childBeforeRename :: Maybe Int)==field "nextEvent" childAfterRename)
+      _<-AH.renameAgent hub AH.Human liveChild "Renamed child" >>= right
+      liveView<-tickUntil (pure . T.isInfixOf "Renamed child" . activeText) renamedParent
+      ensure "child name changes refresh the conversation name and source"
+        ((conversationName <$> M.lookup (AH.agentIdText liveChild) (conversationViews liveView))==Just "Renamed child" &&
+         sourceFor liveChild liveView/=sourceFor liveChild renamedParent)
       ensure "parent-owned child shows controlling-parent attribution" ("controlling parent" `T.isInfixOf` activeText liveView)
       ensure "live child title uses its model and settings require a registered menu"
         ("small" `T.isInfixOf` conversationTitle liveView && not (commandEnabled liveView AgentChoose))
