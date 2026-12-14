@@ -75,8 +75,11 @@ and daemon agent polling continues while no frontend is attached.
   was made.
 
   `test/interrupt-session.py` owns its resumed daemon and relay processes, retains
-  failed fixture directories, relay stderr, failure stage and relay exit status
-  before and after cleanup, and checks actual daemon exit,
+  failed fixture directories, relay stderr, send and receive failure stages, and
+  relay exit status before and after cleanup. It enables `HIDE_TRACE_RELAY=1`
+  only for its relay subprocesses. The selected pump reports its direction and
+  whether it reached EOF or raised an exception, before the losing pump is
+  cancelled. The fixture also checks actual daemon exit,
   SIGTERM detachment, and recovery/save of an unsaved edit. On the next failure,
   use the retained relay status alongside both logs to distinguish relay stdin/socket
   EOF, daemon input failure, frame/output failure, and the enclosing attachment

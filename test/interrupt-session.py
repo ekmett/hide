@@ -49,13 +49,20 @@ try:
     def record_relay(p, stage):
         with open(root / ('relay-' + str(relays.index(p)) + '.status'), 'a') as log:
             log.write(f'{time.monotonic():.6f} {stage}: exit={p.poll()!r}\n')
+    def send(p, kind, **fields):
+        try:
+            wire['send'](p, dict(type=kind, **fields))
+        except BaseException:
+            record_relay(p, 'sending ' + kind)
+            raise
     def attach():
-        p = subprocess.Popen([binary, '--remote'], cwd=root, env=env,
+        p = subprocess.Popen([binary, '--remote'], cwd=root,
+                             env=dict(env, HIDE_TRACE_RELAY='1'),
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, bufsize=0)
         relays.append(p)
-        wire['send'](p, dict(type='hello', version=1, session=ident,
-                            client=secrets.token_hex(24), ack=0, resume=True, args=[]))
+        send(p, 'hello', version=1, session=ident, client=secrets.token_hex(24),
+             ack=0, resume=True, args=[])
         control(p, 'hello')
         control(p, 'assets')
         return p
@@ -89,7 +96,7 @@ try:
     try:
         await_state('running detached')
         p = attach()
-        wire['send'](p, dict(type='paste', text='unsaved ', seq=1))
+        send(p, 'paste', text='unsaved ', seq=1)
         control(p, 'ack')
         finish(p)
         await_state('running detached')
@@ -115,10 +122,10 @@ try:
             cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=daemon_log, stderr=daemon_log)
         await_state('running detached')
         p = attach()
-        wire['send'](p, dict(type='key', key='s', mods=['ctrl'], seq=1))
+        send(p, 'key', key='s', mods=['ctrl'], seq=1)
         control(p, 'ack')
         assert source.read_text() == 'unsaved original\n'
-        wire['send'](p, dict(type='command', command='hide.app.quit', seq=2))
+        send(p, 'command', command='hide.app.quit', seq=2)
         control(p, 'closed')
         finish(p)
         assert daemon.wait(timeout=15) == 0

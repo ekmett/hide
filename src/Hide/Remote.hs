@@ -19,7 +19,7 @@ module Hide.Remote
   ( RemotePeer(..), withLocalPeer, withSSHPeer, withSSHSession, runRemoteRelay, runRemoteDaemon, runRemoteDaemonWithStartup ) where
 
 import Control.Concurrent (threadDelay, forkIO, myThreadId, killThread)
-import Control.Concurrent.Async (race_, withAsync, wait, waitEither)
+import Control.Concurrent.Async (race_, withAsync, wait, waitEither, waitEitherCatch)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.Exception
@@ -36,7 +36,7 @@ import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Network.Socket as N
-import System.Environment (getExecutablePath, getArgs)
+import System.Environment (getExecutablePath, getArgs, lookupEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath (takeFileName, dropExtension)
 import System.IO
@@ -127,20 +127,47 @@ runRemoteRelay :: [String] -> IO ()
 runRemoteRelay args = handle report $ do
   hSetBinaryMode stdin True; hSetBinaryMode stdout True
   hSetBuffering stdout NoBuffering
+  trace <- (==Just "1") <$> lookupEnv "HIDE_TRACE_RELAY"
+  inputStage <- newIORef "worker"
+  outputStage <- newIORef "worker"
   (greeting,hello) <- readHello stdin
   (h,shutdown) <- openSession args greeting
-  finally (writePacket h hello >> raceWithShutdown shutdown (relay stdin h) (relay h stdout)) (quietClose h)
+  flip finally (quietClose h) $ do
+    writePacket h hello
+    mask $ \restore ->
+      withAsync (restore (relay trace inputStage stdin h)) $ \input ->
+        withAsync (restore (relay trace outputStage h stdout)) $ \output ->
+          -- Wake the socket before withAsync joins a blocked Windows reader.
+          flip finally shutdown $ restore $
+            if trace then do
+              -- Observe the outcome selected by the race before it cancels the loser.
+              winner <- waitEitherCatch input output
+              let (source,stage,result)=case winner of
+                    Left outcome -> ("stdin",inputStage,outcome)
+                    Right outcome -> ("daemon socket",outputStage,outcome)
+              phase <- readIORef stage
+              let reason=case result of
+                    Right () -> "EOF"
+                    Left err | Just (_::IOException)<-fromException err -> phase++" I/O exception"
+                             | otherwise -> phase++" exception"
+              hPutStrLn stderr ("Remote relay: "++source++" pump ended with "++reason)
+                `catch` \(_::IOException) -> pure ()
+              either throwIO pure result
+            else void (waitEither input output)
   where
     report (err::IOException) = do
       writePacket stdout (json "error" ["message" .= show err]) `catch` \(_::IOException) -> pure ()
       throwIO err
-    relay source destination = readPacket source >>= maybe (pure ()) (\packet -> writePacket destination packet >> relay source destination)
-
--- Run the wakeup before withAsync joins a blocked socket reader on Windows.
-raceWithShutdown :: IO () -> IO a -> IO b -> IO ()
-raceWithShutdown shutdown left right = mask $ \restore ->
-  withAsync (restore left) $ \a -> withAsync (restore right) $ \b ->
-    restore (void (waitEither a b)) `finally` shutdown
+    relay :: Bool -> IORef String -> Handle -> Handle -> IO ()
+    relay trace stage source destination=do
+      let observe :: String -> IO a -> IO a
+          observe phase action
+            | trace=action `onException` writeIORef stage phase
+            | otherwise=action
+      packet<-observe "read" (readPacket source)
+      forM_ packet $ \value->do
+        observe "write" (writePacket destination value)
+        relay trace stage source destination
 
 -- Opening a local peer and a stdio relay share daemon startup and diagnostics.
 openSession :: [String] -> Hello -> IO (Handle,IO ())
