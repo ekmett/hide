@@ -8,7 +8,7 @@
 -- Stability   : experimental
 -- Portability : OverloadedStrings
 
-module AgentACPCheck (checks) where
+module AgentACPCheck (checks, readyExampleChecks) where
 
 import Control.Concurrent.Async (withAsync, poll, wait, cancel)
 import Control.Concurrent (threadDelay)
@@ -32,6 +32,23 @@ import Hide.AgentHub
 import Hide.Plugin.Agent (ProviderKind(..), ProviderEndpoint(..), ProviderHost(..), ProviderPermission(..), ProviderContent(..),
   ReplayedMessage(..),ProviderReplay(..),providerReplayMessageLimit,providerReplayByteLimit)
 import Hide.Plugin.Provider
+import Paths_hide (getDataFileName)
+
+readyExampleChecks :: IO ()
+readyExampleChecks=bracket temporary removePathForcibly $ \root->do
+  script<-getDataFileName "examples/acp/ready.py" >>= makeAbsolute
+  present<-doesFileExist script
+  unless present (fail "The packaged Ready ACP example is missing.")
+  let launch=ProviderLaunch "python3" [script] []
+      spec=SpawnSpec "Ready" "Check the ACP example" root Shared Fresh Nothing Nothing
+      request=StartRequest (AgentId "ready-example") Human spec Nothing Nothing
+      start=startChild launch [] "" denyPermission request (const (pure ())) >>= either (fail . T.unpack) pure
+  bracket start driverStop $ \driver->
+    forM_ [(1,"Check this ACP connection."),(2,"Check it a second time.")] $ \(ident,text)->do
+      outcome<-timeout 5000000 (deliver driver (HubMessage ident Human text False))
+      case outcome of
+        Just (Right result) | turnText result=="Ready.",not (turnTruncated result),turnStopReason result==Just "end_turn"->pure ()
+        _->fail "The Ready ACP example did not complete with exactly Ready."
 
 checks :: IO ()
 checks=bracket temporary removePathForcibly $ \root -> do
@@ -528,13 +545,15 @@ checks=bracket temporary removePathForcibly $ \root -> do
   where
     field :: FromJSON a => Key -> Value -> Maybe a
     field key=parseMaybe (withObject "field" (.: key))
-    temporary=do
-      base<-getTemporaryDirectory
-      (path,handle)<-openTempFile base "agent-acp-check"
-      hClose handle
-      removeFile path
-      createDirectory path
-      pure path
+
+temporary :: IO FilePath
+temporary=do
+  base<-getTemporaryDirectory
+  (path,handle)<-openTempFile base "agent-acp-check"
+  hClose handle
+  removeFile path
+  createDirectory path
+  pure path
 
 -- The child has permission presentation but no native filesystem/terminal bridge.
 startChild :: ProviderLaunch -> [ProviderEndpoint] -> T.Text

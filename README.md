@@ -114,6 +114,8 @@ before allowing it, and expand tool calls to see their details.
 See [conversations](docs/conversations.md) for setup and use,
 [session tools](docs/session-tools.md) for permissions, and
 [agent skills](docs/agent-skills.md) for workflows.
+You can also [try a conversation offline](docs/conversations.md#try-a-conversation-offline)
+with the Python ACP example.
 
 ## Sessions and remote projects
 

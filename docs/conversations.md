@@ -100,6 +100,39 @@ to integrate a different transport into the editor.
    loading, look for the exchange marked as provider history. With a resume-only
    provider, send a follow-up to check that the session continues.
 
+### Try a conversation offline
+
+The `examples/acp/ready.py` example in a hide source checkout uses only the
+Python 3 standard library. It runs over ACP stdio without sign-in or a model.
+Every prompt gets the fixed reply `Ready.`. The example echoes no prompt or
+context and provides no tools or session history.
+
+Open **Options > Agents…**. If the chooser appears, select **Add launch…**.
+Enter these values and choose **Save**:
+
+| Field | Value |
+| --- | --- |
+| Name | `Ready` |
+| Executable | `python3` |
+| Arguments | `["/absolute/path/to/hide/examples/acp/ready.py"]` |
+| Environment | `{}` |
+
+Use an unused launch name and replace the example path with the script's
+absolute path on the editor host. To generate the Arguments value from the
+checkout, run:
+
+```sh
+python3 -c 'from pathlib import Path; import json; print(json.dumps([str(Path("examples/acp/ready.py").resolve())]))'
+```
+
+Keep paths with spaces inside the one JSON string. In an SSH session, use the
+checkout and Python executable on the remote host. Use `python` or the absolute
+path to Python 3 if that is how it is installed on the editor host.
+
+Choose **Tools > New conversation**, type a prompt, and press **Enter** to see
+`Ready.`. To switch back, open **Options > Agents…**, select **Use** followed by
+the previous launch's name, and choose **Continue**.
+
 ## Send a query
 
 Open **Tools > Conversation** (**Ctrl+Shift+C**, or **⇧⌘C** on macOS)

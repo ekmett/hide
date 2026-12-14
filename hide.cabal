@@ -20,6 +20,7 @@ data-files:
   , assets/fonts/*.hex
   , assets/fonts/*.txt
   , assets/fonts/README.md
+  , examples/acp/ready.py
 extra-source-files:
     test/inspector-lsp.mjs
   , assets/examples/*.png
@@ -388,6 +389,7 @@ executable hide
 
 test-suite editor-tests
   import: settings
+  autogen-modules: Paths_hide
   build-depends:
       hide-agents ==0.1.0.0
     , hide-plugin-api ==0.1.0.0
@@ -396,6 +398,7 @@ test-suite editor-tests
     , Cabal-syntax >=3.16 && <3.17
   other-modules:
       SystemOneBrowserCheck
+    , Paths_hide
     , SystemOneMenuCheck
     , SystemOneCheck
     , SystemOneEndpointCheck

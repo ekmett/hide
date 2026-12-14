@@ -194,6 +194,7 @@ tests = askOption $ \profile->withResource
   , testCase "AgentHub" AgentHubCheck.checks
   , testCase "AgentHub.collection" AgentHubCheck.collectionChecks
   , testCase "AgentACP" AgentACPCheck.checks
+  , testCase "AgentACP.ready-example" AgentACPCheck.readyExampleChecks
   , testCase "AgentMCP" AgentMCPCheck.checks
   , testCase "AgentWorkspace" AgentWorkspaceCheck.checks
   , testCase "Remote" RemoteCheck.checks
