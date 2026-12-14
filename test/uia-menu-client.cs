@@ -40,8 +40,25 @@ class Client {
    Command("reopen",4);var nextRoot=AutomationElement.FromHandle(hwnd);var next=Named(nextRoot,"New attachment");Require(!identity.SequenceEqual(next.GetRuntimeId()),"new node incarnation after hide");
    Command("close",3);Retired(next,"closed adapter item");Command("reopen",4);var finalRoot=AutomationElement.FromHandle(hwnd);var final=Named(finalRoot,"New attachment");Retired(next,"old attachment after reopen");
    Command("invalid",5);Retired(final,"invalid snapshot item");
+
+   Command("help",6);
+   const string helpText="Help \u03bb\nInstall hide\nKeyboard controls";
+   var help=Named(finalRoot,helpText);
+   Require(help.Current.ControlType==ControlType.Text,"Help excerpt uses the Text control type");
+   Require(!help.TryGetCurrentPattern(InvokePattern.Pattern,out pattern),"Help text does not expose Invoke");
+   Require(!help.TryGetCurrentPattern(ValuePattern.Pattern,out pattern),"Help text does not expose a Value pattern");
+   var helpIdentity=help.GetRuntimeId();
+   Require(Description(hwnd,"--help-excerpt")=="Read-only visible Help excerpt. Selected link: Install hide","initial Help selection description");
+   Command("help-next",7);
+   Require(help.Current.Name==helpText && helpIdentity.SequenceEqual(Named(finalRoot,helpText).GetRuntimeId()),"Help selection change preserves live text identity");
+   Require(Description(hwnd,"--help-excerpt")=="Read-only visible Help excerpt. Selected link: Keyboard controls","updated Help selection description");
+   Command("overlay",8);
+   Named(finalRoot,"Covering menu");
+   Retired(help,"covered Help excerpt");
+   Require(finalRoot.FindFirst(TreeScope.Descendants,new PropertyCondition(AutomationElement.NameProperty,helpText))==null,"covered Help excerpt absent from UIA tree");
+
    child.StandardInput.WriteLine("quit");child.StandardInput.Flush();Require(child.WaitForExit(10000)&&child.ExitCode==0,"owned shutdown");
-   Console.WriteLine("UIA ordinary HWND provider discovery, menu state, inert actions, live identity, clear/close/reopen and invalid withdrawal passed; session="+Process.GetCurrentProcess().SessionId);return 0;
+   Console.WriteLine("UIA HWND provider discovery, menu lifecycle, read-only Help text, live link description and overlay withdrawal passed; session="+Process.GetCurrentProcess().SessionId);return 0;
   } catch(Exception ex) { Console.Error.WriteLine(ex.ToString());return 1; }
   finally { if(child!=null&&!child.HasExited) {try {child.StandardInput.WriteLine("quit");child.StandardInput.Flush();}catch{} if(!child.WaitForExit(5000))child.Kill();} }
  }

@@ -10,7 +10,8 @@ static DWORD WINAPI input(void *unused) {
     (void)unused;char line[80];
     while (fgets(line,sizeof(line),stdin)) {
         SDL_Event event={0};event.type=commands;
-        event.user.code=!strncmp(line,"rename",6)?1:!strncmp(line,"clear",5)?2:!strncmp(line,"close",5)?3:!strncmp(line,"reopen",6)?4:!strncmp(line,"invalid",7)?5:9;
+        event.user.code=!strncmp(line,"rename",6)?1:!strncmp(line,"clear",5)?2:!strncmp(line,"close",5)?3:!strncmp(line,"reopen",6)?4:!strncmp(line,"invalid",7)?5:
+            !strncmp(line,"help-next",9)?7:!strncmp(line,"help",4)?6:!strncmp(line,"overlay",7)?8:9;
         SDL_PushEvent(&event);if(event.user.code==9) return 0;
     }
     SDL_Event event={0};event.type=commands;event.user.code=9;SDL_PushEvent(&event);return 0;
@@ -20,6 +21,12 @@ static int publish(const char *label) {
     if (!thc_ax_menu_item("menu",-1,THC_AX_MENU_ROOT,"Owned menu","",0,0,200,100,1,0,-1)) return 0;
     if (!thc_ax_menu_item("item",0,THC_AX_MENU_ITEM,label,"Ctrl+O",10,20,170,20,0,1,-1)) return 0;
     if (!thc_ax_menu_item("radio",0,THC_AX_MENU_RADIO,"Current","",10,40,170,20,1,0,1)) return 0;
+    return thc_ax_menu_end();
+}
+static int publish_help(const char *selected) {
+    if (!thc_ax_menu_begin(1,320,240)) return 0;
+    if (!thc_ax_menu_item("help:1:1",-1,THC_AX_HELP_EXCERPT,
+        "Help \xce\xbb\nInstall hide\nKeyboard controls",selected,16,32,240,80,1,0,-1)) return 0;
     return thc_ax_menu_end();
 }
 int main(void) {
@@ -42,6 +49,9 @@ int main(void) {
         if(code==3) {thc_ax_menu_clear();thc_ax_platform_menu_close();}
         if(code==4) result=thc_ax_platform_menu_open(window) && publish("New attachment");
         if(code==5) {thc_ax_menu_snapshot bad={1,0,240,0,NULL};result=!thc_ax_platform_menu_publish(&bad);}
+        if(code==6) result=publish_help("Install hide");
+        if(code==7) result=publish_help("Keyboard controls");
+        if(code==8) result=publish("Covering menu");
         printf("ACK %d %d\n",code,result);
     }
     thc_ax_menu_clear();thc_ax_platform_menu_close();SDL_DestroyWindow(window);SDL_Quit();
