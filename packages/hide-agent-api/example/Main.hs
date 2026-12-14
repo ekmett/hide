@@ -24,7 +24,7 @@ main = do
       launch = ProviderLaunch "in-process-example" [] []
       denyPermission _ = pure (ProviderReply (pure (Just (Right Nothing))) (pure (Right Nothing)) (pure ()))
       host = ProviderHost denyPermission Nothing Nothing
-        (Just (\ident update -> modifyIORef' content ((ident, update) :)))
+        (Just (\ident update -> modifyIORef' content ((ident, update) :))) Nothing
       expected = "Hello from an in-process Haskell provider."
   driver <- require =<< startExampleProvider PrimaryProvider identity launch [] "" host request (const (pure ()))
   flip finally (driverStop driver) $ do

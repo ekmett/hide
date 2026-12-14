@@ -24,7 +24,7 @@ import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.DeepSeq (force)
 import Control.Exception (evaluate, Exception, SomeException, SomeAsyncException, fromException, throwIO, try, catch, mask, mask_, onException, finally)
-import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad (foldM, forM, forM_, unless, void, when)
 import Data.Aeson
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
@@ -32,6 +32,11 @@ import Data.Aeson.Types (parseMaybe,parseEither)
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef
 import qualified Data.Map.Strict as M
+import qualified Data.ByteString as BS
+import Data.List (sortOn)
+import Data.Ord (Down(..))
+import qualified Data.Sequence as Seq
+import Data.Foldable (toList)
 import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -121,14 +126,24 @@ startACPProvider kind _identity launch endpoints context host request emit=safel
         (raise "The provider does not advertise session/fork.")
       when (resumed/=Nothing && not (supportsResume caps))
         (raise "The provider does not advertise session loading.")
-      opened<-rpc runtime (Just 30000000) method (object
+      replay<-case (kind,method,resumed,providerReplay host) of
+        (PrimaryProvider,"session/load",Just prior,Just _)->do
+          staged<-newIORef (ReplayBuffer Nothing Seq.empty 0 False)
+          pure (Just (ReplayCapture prior (sortOn (Down . T.length) (prior:bearerKeys)) staged))
+        _->pure Nothing
+      opened<-rpcWithReplay runtime replay (Just 30000000) method (object
         (["cwd" .= root,"mcpServers" .= servers]++maybe [] (\value->["sessionId" .= value]) key)) >>= require
       sid<-maybe (raise "Provider returned no valid session reference.") pure (field "sessionId" opened <|> resumed)
       unless (not (T.null sid) && T.length sid<=4096 && not (T.any (<' ') sid)) (raise "Provider returned no valid session reference.")
       when (source/=Nothing && Just sid==parentKey runtime) (raise "Provider fork reused the source session reference.")
       when (resumed/=Nothing && Just sid/=resumed) (raise "Provider load changed the saved session reference.")
+      when (method=="session/load" && not (loadAcknowledged resumed opened))
+        (raise "Provider returned an invalid session load acknowledgement.")
       current<-readIORef (configuration runtime)
       public<-publicCapabilities runtime initialized current
+      forM_ replay $ \(ReplayCapture _ keys staged)->do
+        ReplayBuffer _ messages _ omitted<-finishReplayMessage keys <$> readIORef staged
+        forM_ (providerReplay host) $ \receive->receive (ProviderReplay (map snd (toList messages)) omitted)
       pure AgentDriver
         { driverDirectory=root,driverSessionKey=sid,driverCapabilities=public
         , driverConfigure=configure runtime sid initialized
@@ -151,8 +166,113 @@ data Runtime = Runtime
   , providerKind :: !ProviderKind, activeTurn :: IORef (Maybe (ProviderTurnId,Int)), providerDirectory :: !FilePath, closePublished :: MVar Bool }
 
 data PendingRequest
-  = PendingRPC !Text !(TMVar (Either Text Value))
+  = PendingRPC !Text !(Maybe ReplayCapture) !(TMVar (Either Text Value))
   | PendingPrompt !(TMVar (Either Text ProviderTurnResult))
+
+-- This capture is registered alongside one pending request. The pump is its sole
+-- writer, and removes the request before waking the successful startup caller.
+data ReplayCapture = ReplayCapture !Text ![Text] !(IORef ReplayBuffer)
+data ReplayRole = ReplayUser | ReplayAssistant deriving Eq
+data ReplayKey = ReplayKey !ReplayRole !(Maybe Text) deriving Eq
+data ReplayEntry = ReplayEntry !ReplayKey !(Maybe (Int,[Text]))
+data ReplayBuffer = ReplayBuffer !(Maybe ReplayEntry) !(Seq.Seq (Int,ReplayedMessage)) !Int !Bool
+
+loadAcknowledged :: Maybe Text -> Value -> Bool
+loadAcknowledged expected (Object fields)=case KM.lookup "sessionId" fields of
+  Nothing->expected/=Nothing
+  Just (String session)->expected==Just session
+  _->False
+loadAcknowledged _ _=False
+
+-- Historical updates have no request ID. Accept text only for the session of
+-- the sole pending load capture, and only before its correlated response.
+rememberReplay :: Runtime -> Value -> Value -> IO ()
+rememberReplay runtime params update=case field "sessionUpdate" update :: Maybe Text of
+  Just "user_message_chunk"->remember ReplayUser
+  Just "agent_message_chunk"->remember ReplayAssistant
+  _->pure ()
+  where
+    remember role=do
+      requests<-readMVar (pending runtime)
+      forM_ [capture | PendingRPC _ (Just capture) _<-M.elems requests] $ \(ReplayCapture session keys staged)->
+        when (field "sessionId" params==Just session) $
+          modifyIORef' staged (addReplayChunk keys role update)
+
+addReplayChunk :: [Text] -> ReplayRole -> Value -> ReplayBuffer -> ReplayBuffer
+addReplayChunk keys role update buffered=
+  case messageId of
+    Left ()->case buffered of
+      ReplayBuffer _ messages bytes _->ReplayBuffer Nothing messages bytes True
+    Right ident->
+      let key=ReplayKey role ident
+          active=case buffered of
+            ReplayBuffer (Just (ReplayEntry current _)) _ _ _ | key==current->buffered
+            _->finishReplayMessage keys buffered
+      in append key content active
+  where
+    -- Optional message identity groups same-role chunks without retaining any
+    -- provider ID past the accumulator. Bound it before making a retained copy.
+    messageId=case update of
+      Object fields->case KM.lookup "messageId" fields of
+        Nothing->Right Nothing
+        Just (String ident) | not (T.null ident),T.length (T.take 257 ident)<=256->Right (Just (T.copy ident))
+        _->Left ()
+      _->Left ()
+    content=do
+      block<-field "content" update
+      if field "type" block==Just ("text"::Text) then field "text" block else Nothing
+    append key (Just text) (ReplayBuffer current messages bytes omitted)=
+      let (used,chunks)=case current of
+            Just (ReplayEntry _ (Just kept))->kept
+            _->(0,[])
+          size=replayTextBytes (T.take (providerReplayEntryByteLimit+1) text)
+      in case current of
+        Just (ReplayEntry _ Nothing)->ReplayBuffer current messages bytes omitted
+        _ | used+size>providerReplayEntryByteLimit->ReplayBuffer (Just (ReplayEntry key Nothing)) messages bytes True
+          | T.null text->ReplayBuffer current messages bytes omitted
+          | otherwise->let copied=T.copy text
+                       in copied `seq` ReplayBuffer (Just (ReplayEntry key (Just (used+size,copied:chunks)))) messages bytes omitted
+    append _ Nothing (ReplayBuffer current messages bytes _)=ReplayBuffer current messages bytes True
+
+finishReplayMessage :: [Text] -> ReplayBuffer -> ReplayBuffer
+finishReplayMessage keys (ReplayBuffer entry messages bytes omitted)=case entry of
+  Just (ReplayEntry (ReplayKey role _) (Just (_,chunks))) ->
+    case redactReplay keys (T.concat (reverse chunks)) of
+      Just text->
+        let message=case role of ReplayUser->ReplayedUser text; ReplayAssistant->ReplayedAssistant text
+            size=replayTextBytes text
+        in keepRecent (messages Seq.|> (size,message)) (bytes+size) omitted
+      Nothing->ReplayBuffer Nothing messages bytes True
+  _->ReplayBuffer Nothing messages bytes omitted
+  where
+    keepRecent entries retained lost
+      | Seq.length entries<=providerReplayMessageLimit && retained<=providerReplayByteLimit=
+          ReplayBuffer Nothing entries retained lost
+      | (size,_) Seq.:< rest<-Seq.viewl entries=keepRecent rest (retained-size) True
+      | otherwise=ReplayBuffer Nothing Seq.empty 0 True
+
+replayTextBytes :: Text -> Int
+replayTextBytes=BS.length . TE.encodeUtf8
+
+redactReplay :: [Text] -> Text -> Maybe Text
+redactReplay keys input=do
+  -- Assemble first so even a credential split across chunks is scrubbed. Stop
+  -- before retaining any message whose redaction exceeds the entry budget.
+  scrubbed<-foldM (\text key->bounded (T.replace key "[private]" text)) input (filter (not . T.null) keys)
+  bounded (T.concat (redactHex scrubbed))
+  where
+    bounded text
+      | replayTextBytes text<=providerReplayEntryByteLimit=Just text
+      | otherwise=Nothing
+    -- Historical grants are 48 hex digits. Replace the entire maximal run when
+    -- it can contain one, including a grant adjacent to another hex character.
+    redactHex text
+      | T.null text=[]
+      | otherwise=
+          let (before,rest)=T.break hex text
+              (digits,after)=T.span hex rest
+          in before:(if T.length digits>=48 then "[private]" else digits):redactHex after
+    hex c=c>='0' && c<='9' || c>='a' && c<='f' || c>='A' && c<='F'
 
 data TurnOutput = TurnOutput !Int ![Text] !Bool
 
@@ -184,18 +304,21 @@ field :: FromJSON a => Key -> Value -> Maybe a
 field key=parseMaybe (withObject "ACP field" (.: key))
 
 rpc :: Runtime -> Maybe Int -> Text -> Value -> IO (Either Text Value)
-rpc runtime deadline method args=withRequest runtime method args $ \reply -> do
+rpc runtime=rpcWithReplay runtime Nothing
+
+rpcWithReplay :: Runtime -> Maybe ReplayCapture -> Maybe Int -> Text -> Value -> IO (Either Text Value)
+rpcWithReplay runtime replay deadline method args=withRequest runtime replay method args $ \reply -> do
   result<-case deadline of Nothing->Just <$> atomically (readTMVar reply); Just duration->timeout duration (atomically (readTMVar reply))
   pure (fromMaybe (Left "ACP request timed out.") result)
 
-withRequest :: Runtime -> Text -> Value -> (TMVar (Either Text Value) -> IO (Either Text a)) -> IO (Either Text a)
-withRequest runtime method args await=mask $ \restore -> do
+withRequest :: Runtime -> Maybe ReplayCapture -> Text -> Value -> (TMVar (Either Text Value) -> IO (Either Text a)) -> IO (Either Text a)
+withRequest runtime replay method args await=mask $ \restore -> do
   registered<-modifyMVar (pending runtime) $ \requests -> do
     alive<-readTVarIO (live runtime)
     if not alive then pure (requests,Nothing) else do
       reply<-newEmptyTMVarIO
       ident<-A.request (client runtime) method args
-      pure (M.insert ident (PendingRPC method reply) requests,Just (ident,reply))
+      pure (M.insert ident (PendingRPC method replay reply) requests,Just (ident,reply))
   case registered of
     Nothing->pure (Left "ACP provider is closed.")
     Just (ident,reply)->restore (await reply) `finally` modifyMVar_ (pending runtime) (pure . M.delete ident)
@@ -205,7 +328,7 @@ failPending runtime reason=modifyMVar_ (pending runtime) $ \requests -> do
   atomically $ do
     writeTVar (live runtime) False
     forM_ (M.elems requests) $ \request->case request of
-      PendingRPC _ reply->void (tryPutTMVar reply (Left reason))
+      PendingRPC _ _ reply->void (tryPutTMVar reply (Left reason))
       PendingPrompt reply->void (tryPutTMVar reply (Left reason))
   pure M.empty
 
@@ -361,7 +484,7 @@ withRequestPrepared runtime turn submission method args=mask $ \restore->do
       if alive && not stopped then claimProviderSubmission submission else pure False
     case sent of
       Left err->raise err
-      Right value->pure (maybe requests (\ident->M.insert ident (PendingRPC method reply) requests) value,value)
+      Right value->pure (maybe requests (\ident->M.insert ident (PendingRPC method Nothing reply) requests) value,value)
   case registered of
     Nothing->raise "Provider submission retired before send."
     Just ident->restore (do
@@ -392,10 +515,10 @@ pump runtime=do
               atomically (void (tryPutTMVar reply completed))
               pure (M.delete ident requests)
             _->pure requests
-        Just (PendingRPC method reply)->do
+        Just (PendingRPC method _ reply)->do
           completed<-restore (completeRPC method result)
           modifyMVar_ (pending runtime) $ \requests->case M.lookup ident requests of
-            Just (PendingRPC _ owner) | owner==reply->do
+            Just (PendingRPC _ _ owner) | owner==reply->do
               atomically (void (tryPutTMVar reply completed))
               pure (M.delete ident requests)
             _->pure requests
@@ -403,8 +526,9 @@ pump runtime=do
     handle (A.Disconnected _)=publishClosed runtime `finally` failPending runtime "ACP provider disconnected."
     handle (A.Notification "session/update" params)=do
       expected<-readIORef (sessionKey runtime)
-      when (expected/=Nothing && field "sessionId" params==expected) $ do
-        let update=fromMaybe Null (field "update" params)
+      let update=fromMaybe Null (field "update" params)
+      if expected==Nothing then rememberReplay runtime params update
+      else when (field "sessionId" params==expected) $ do
         case field "sessionUpdate" update::Maybe Text of
           Just "agent_message_chunk"->chunk "output" update
           Just "agent_thought_chunk"->chunk "thought" update
@@ -445,6 +569,7 @@ pump runtime=do
       when openingSession $ case result of
         Right value->case field "sessionId" value <|> (if method `elem` ["session/load","session/resume"] then parentKey runtime else Nothing) of
           Just sid | not (T.null sid),T.length sid<=4096,not (T.any (<' ') sid),
+            method/="session/load" || loadAcknowledged (parentKey runtime) value,
             method/="session/fork" || Just sid/=parentKey runtime,
             method `notElem` ["session/load","session/resume"] || Just sid==parentKey runtime->do
               writeIORef (sessionKey runtime) (Just sid)

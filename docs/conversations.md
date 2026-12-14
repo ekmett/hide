@@ -262,9 +262,11 @@ starts a fresh primary conversation directly, including from a child view. **Too
 accepts a saved provider session ID; the latest ID is saved across editor restarts.
 These menu actions manage the provider's conversation, independently of the
 editor session selected by `--resume`.
-Resumption uses capabilities advertised by the provider. Transcript replay
-requires provider support for loading the conversation; a provider that only
-resumes may continue the session without replaying its earlier messages.
+Resumption uses capabilities advertised by the provider. When a provider loads
+saved history, the primary conversation shows a bounded set of recent text
+messages marked as provider history. Those rows are read-only and hidden from
+guest reads. If some history was omitted, the transcript says so. A provider that only resumes can continue the session
+without replaying earlier messages.
 The editor uses the launch recorded for the provider session. Resuming leaves
 the default launch in place. If the resumed settings have no matching saved
 launch, editing them opens the **Agent launch** form with a blank **Name**. Saving

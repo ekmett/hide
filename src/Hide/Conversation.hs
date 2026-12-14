@@ -69,7 +69,7 @@ import qualified Hide.Build as B
 import System.Mem.StableName (StableName, makeStableName)
 import Text.Read (readMaybe)
 import Hide.Plugin.Provider
-import Hide.Plugin.Agent (StartAgentProvider,ProviderKind(..),ProviderContent(..),ProviderPermission(..),ProviderTerminal(..),ProviderTerminalOutput(..))
+import Hide.Plugin.Agent (StartAgentProvider,ProviderKind(..),ProviderContent(..),ProviderHost(providerReplay),ProviderEndpoint(..),ProviderReplay(..),ReplayedMessage(..),providerReplayMessageLimit,providerReplayByteLimit,providerReplayEntryByteLimit,ProviderPermission(..),ProviderTerminal(..),ProviderTerminalOutput(..))
 import Hide.GuestAccess (sensitiveLabel, protectedPath, protectedBuffer)
 import Hide.Files (filePath)
 import qualified Hide.Files as Files
@@ -128,10 +128,14 @@ data SessionAttempt = SessionAttempt
   , attemptProviderClosed :: !(IORef Bool)
   }
 
+data AcquiredPrimary = AcquiredPrimary !FilePath !AH.AgentDriver !(Maybe ProviderReplay)
+
+data StartupReplay = ReplayOpen | ReplayStaged !ProviderReplay | ReplaySealed
+
 data HumanPreparation = UpdatingLaunchCatalogue | PreparingContext !ConversationSessionReceipt
 
 data PromptPreparation
-  = StartingClient !(Maybe SessionAttempt) !(Async (Either Text (FilePath,AH.AgentDriver)))
+  = StartingClient !(Maybe SessionAttempt) !(Async (Either Text AcquiredPrimary))
   | ContextPrompt !Bool !Text !(Maybe AR.PrimaryControl) !(Async (Either Text ([Text],Value)))
   | SendingPrompt !ProviderTurnId !ProviderSubmission !Text !Value !(Maybe AR.PrimaryControl) !(Async (Either Text ProviderTurn))
   | SteeringPrompt !ProviderSubmission !Text !Value !AR.PrimaryControl !(Async (Either Text ()))
@@ -141,7 +145,7 @@ preparationCancel :: PromptPreparation -> IO ()
 preparationCancel (StartingClient _ worker)=do
   cancel worker
   completed<-poll worker
-  case completed of Just (Right (Right (_,driver)))->AH.driverStop driver; _->pure ()
+  case completed of Just (Right (Right (AcquiredPrimary _ driver _)))->AH.driverStop driver; _->pure ()
 preparationCancel (ContextPrompt _ _ _ worker)=cancel worker
 preparationCancel (SendingPrompt _ submission _ _ _ worker)=do
   retireProviderSubmission submission
@@ -878,15 +882,67 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
         endpoints<-AR.primaryServers agents identity
         let request=AH.StartRequest (AR.primaryAgent agents) AH.Human
               (AH.SpawnSpec "Primary" "Conversation" root AH.Shared AH.Fresh Nothing Nothing) Nothing resume
-        acquired<-acquire PrimaryProvider identity launch endpoints "" (AR.primaryProviderHost agents identity root) request emit
-        case acquired of Left _->retire; Right _->pure ()
-        pure ((\driver->(root,driver)) <$> acquired)) `onException` retire) `onException` retire
+        replay<-newIORef ReplayOpen
+        let seal=atomicModifyIORef' replay (\state->(ReplaySealed,state))
+        secrets<-evaluate (force (maybe [] pure resume++
+          [T.pack token | endpoint<-endpoints,(key,token)<-environment (endpointLaunch endpoint),key=="THC_EDIT_MCP_TOKEN"]))
+        let host=(AR.primaryProviderHost agents identity root)
+              {providerReplay=(\_->stageStartupReplay replay secrets) <$> resume}
+        acquired<-acquire PrimaryProvider identity launch endpoints "" host request emit `onException` void seal
+        staged<-seal
+        case acquired of
+          Left err->retire >> pure (Left err)
+          Right driver->do
+            let history=case staged of ReplayStaged batch->Just batch; _->Nothing
+            pure (Right (AcquiredPrimary root driver history))) `onException` retire) `onException` retire
       writeIORef ref s {provider=launch,providerName=if candidateLaunch==provider s then providerName s else Nothing,
         connectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt worker),
         retainedPrimaryBody=maybe Nothing (const (retainedPrimaryBody s)) attempt}
       pure d {status="Connecting to agent provider...",agentSteering=False,agentReplying=True,agentContextUsage=Nothing,agentSettings=[]}
   where
     forceLaunch launch=force (executable launch,arguments launch,environment launch) `seq` launch
+
+-- The provider callback runs off the editor thread. Check the bounded shape
+-- and redact the known bindings even for an independent provider adapter.
+stageStartupReplay :: IORef StartupReplay -> [Text] -> ProviderReplay -> IO ()
+stageStartupReplay ref secrets batch=do
+  state<-readIORef ref
+  case state of
+    ReplayOpen->do
+      prepared<-evaluate (boundReplay secrets batch)
+      atomicModifyIORef' ref (\current->case current of
+        ReplayOpen->(ReplayStaged prepared,())
+        _->(current,()))
+    _->pure ()
+
+boundReplay :: [Text] -> ProviderReplay -> ProviderReplay
+boundReplay secrets (ProviderReplay messages omitted)=
+  let (prefix,extra)=splitAt providerReplayMessageLimit messages
+      (_,complete,dropped)=foldl' retain (0,[],omitted || not (null extra)) prefix
+  in ProviderReplay (reverse complete) dropped
+  where
+    keys=filter (not . T.null) secrets
+    retain (used,kept,dropped) message=
+      let (wrap,raw)=case message of
+            ReplayedUser text->(ReplayedUser,text)
+            ReplayedAssistant text->(ReplayedAssistant,text)
+          bounded=T.take (providerReplayEntryByteLimit+1) raw
+          visible=foldr (\key->T.replace key "[private]") bounded keys
+          size=BS.length (TE.encodeUtf8 visible)
+      in if T.length bounded>providerReplayEntryByteLimit || size>providerReplayEntryByteLimit ||
+          used+size>providerReplayByteLimit
+        then (used,kept,True)
+        else if size==0 then (used,kept,dropped)
+          else let entry=wrap (T.copy visible)
+               in entry `seq` (used+size,entry:kept,dropped)
+
+adoptReplay :: Maybe ProviderReplay -> State -> State
+adoptReplay Nothing state=state
+adoptReplay (Just (ProviderReplay messages omitted)) state=appendPrimary
+  ([PrimaryPause "Some provider history was omitted." | omitted]++map historical messages) state
+  where
+    historical (ReplayedUser text)=PrimaryMessage HistoricalUserSpeaker text
+    historical (ReplayedAssistant text)=PrimaryMessage HistoricalAssistantSpeaker text
 
 abandonSessionAttempt :: ConversationState -> Text -> Desktop -> IO Desktop
 abandonSessionAttempt runtime@(ConversationState _ ref _ agents) reason d=do
@@ -958,10 +1014,10 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
           completeConversationDelivery runtime (Left err)
           pure (providerStartError err cleared {agentReplying=False,
             agentSettings=[],agentSteering=False,agentContextUsage=Nothing})
-        Right (root,driver)->do
+        Right (AcquiredPrimary root driver replay)->do
           closed<-maybe (pure False) (readIORef . attemptProviderClosed) attempt
           let sid=AH.driverSessionKey driver; caps=AH.driverCapabilities driver
-              adopted=maybe s (const (clearPrimaryExpansions s)) attempt
+              adopted=adoptReplay replay (maybe s (const (clearPrimaryExpansions s)) attempt)
               disconnected=case attempt >>= attemptResume of
                 Just _->"Agent disconnected while resuming the session."
                 Nothing->"Agent disconnected while opening a new session."

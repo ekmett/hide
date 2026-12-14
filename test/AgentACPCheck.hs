@@ -21,6 +21,7 @@ import qualified Data.ByteString.Char8 as BS
 import Data.IORef
 import Data.Maybe (mapMaybe)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import System.Directory
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
@@ -28,7 +29,8 @@ import System.Timeout (timeout)
 import qualified Hide.ACP as A
 import Hide.AgentACP
 import Hide.AgentHub
-import Hide.Plugin.Agent (ProviderKind(..), ProviderEndpoint(..), ProviderHost(..), ProviderPermission(..), ProviderContent(..))
+import Hide.Plugin.Agent (ProviderKind(..), ProviderEndpoint(..), ProviderHost(..), ProviderPermission(..), ProviderContent(..),
+  ReplayedMessage(..),ProviderReplay(..),providerReplayMessageLimit,providerReplayByteLimit)
 import Hide.Plugin.Provider
 
 checks :: IO ()
@@ -244,7 +246,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
   identity<-newProviderIdentity
   primary<-startACPProvider PrimaryProvider identity
     launch {A.environment=("STEER","yes"):A.environment launch} [] ""
-    (ProviderHost denyPermission Nothing Nothing (Just content)) request primaryEmit >>= right "primary provider"
+    (ProviderHost denyPermission Nothing Nothing (Just content) Nothing) request primaryEmit >>= right "primary provider"
   bracket (pure primary) driverStop $ \running->do
     earlier<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
       turn<-newProviderTurnId
@@ -314,7 +316,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
       brokenContent _ _=pure ()
   closingIdentity<-newProviderIdentity
   closing<-startACPProvider PrimaryProvider closingIdentity launch [] ""
-    (ProviderHost denyPermission Nothing Nothing (Just brokenContent)) request closingEvent >>= right "closing provider"
+    (ProviderHost denyPermission Nothing Nothing (Just brokenContent) Nothing) request closingEvent >>= right "closing provider"
   flip finally (void (tryPutMVar closingRelease ()) >> driverStop closing) $ do
     pendingClose<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
       turn<-newProviderTurnId
@@ -359,6 +361,62 @@ checks=bracket temporary removePathForcibly $ \root -> do
         (not ("Do not replay context" `T.isInfixOf` T.pack (show delivered)) && not ("agent_rename" `T.isInfixOf` T.pack (show delivered)))
   changed<-startChild launch {A.environment=[("RESUME","load"),("CHANGED","yes")]++A.environment launch} [] "" denyPermission resumed emit
   check "load rejects a replacement session identity" (case changed of Left _->True; _->False)
+  replays<-newIORef []
+  let replayHost=ProviderHost (\_->error "historical permission entered the live host") Nothing Nothing Nothing
+        (Just (\value->modifyIORef' replays (++[value])))
+      openReplay kind protocol replayMode=do
+        writeIORef replays []
+        identity<-newProviderIdentity
+        let replayLaunch=launch {environment=[("RESUME",protocol),("REPLAY",replayMode)]++environment launch}
+        startACPProvider kind identity replayLaunch [server] "" replayHost resumed emit
+      receiveBatch=do
+        captured<-readIORef replays
+        case captured of [batch]->pure batch; _->error "Expected exactly one synchronous replay batch"
+      replayRole (ReplayedUser text)=(True,text)
+      replayRole (ReplayedAssistant text)=(False,text)
+      noReplay label=check label . null =<< readIORef replays
+  beforeReplay<-length <$> logs
+  replayed<-openReplay PrimaryProvider "load" "history" >>= right "primary load with history"
+  bracket (pure replayed) driverStop $ \running->do
+    batch<-receiveBatch
+    check "load groups same-role chunks by message identity, redacts split grants, and drops entire oversized messages"
+      (replayOmitted batch && map replayRole (replayMessages batch)==
+        [(True,"References: [private] [private] [private]"),(False,"first answer"),(False,"next answer"),(True,"final question")])
+    _<-deliver running (prompt "ordinary") >>= right "live prompt after replay"
+    noSecondBatch<-readIORef replays
+    check "post-ack and live updates cannot append to the replay batch" (length noSecondBatch==1)
+    entries<-drop beforeReplay <$> logs
+    check "historical permission requests are rejected without invoking the host"
+      (any (\entry->field "id" entry==Just ("history-permission"::T.Text) &&
+        (field "error" entry >>= field "message")==Just ("Unknown session."::T.Text)) entries)
+  forM_ ["count","bytes"] $ \mode->do
+    replayedLimit<-openReplay PrimaryProvider "load" mode >>= right "bounded history load"
+    bracket (pure replayedLimit) driverStop $ \_->do
+      batch<-receiveBatch
+      let texts=map (snd . replayRole) (replayMessages batch)
+          bytes=sum (map (BS.length . TE.encodeUtf8) texts)
+      check ("history retains recent complete messages under "++mode++" limit")
+        (replayOmitted batch && length texts<=providerReplayMessageLimit && bytes<=providerReplayByteLimit &&
+          if mode=="count" then length texts==128 && head texts=="entry-12" && last texts=="entry-139"
+          else length texts==10 && "entry-2 " `T.isPrefixOf` head texts && "entry-11 " `T.isPrefixOf` last texts)
+  forM_ [(ChildProvider,"load"),(PrimaryProvider,"resume")] $ \(kind,mode)->do
+    withoutHistory<-openReplay kind mode "history" >>= right "provider session without history adoption"
+    bracket (pure withoutHistory) driverStop (const (noReplay "child loads and resume-only calls do not publish replay"))
+  forM_ ["changed","malformed","failure"] $ \mode->do
+    rejectedLoad<-openReplay PrimaryProvider "load" mode
+    case rejectedLoad of
+      Left _->noReplay "failed or unvalidated loads cannot publish staged history"
+      Right started->driverStop started >> error "Invalid history load unexpectedly succeeded"
+  beforeStall<-length <$> logs
+  withAsync (openReplay PrimaryProvider "load" "stall") $ \opening->do
+    let waitForLoad=do
+          entries<-drop beforeStall <$> logs
+          unless (any ((==Just ("session/load"::T.Text)) . field "method") entries)
+            (threadDelay 1000 >> waitForLoad)
+    sent<-timeout 2000000 waitForLoad
+    check "load reached the fixture before cancellation" (sent==Just ())
+    cancel opening
+    noReplay "cancelling a pending load cannot publish staged history"
   stubborn<-startChild launch {A.environment=[("IGNORE_CANCEL","yes"),("STEER","yes")]++A.environment launch} [] "" denyPermission request emit >>= right "unresponsive provider"
   bracket (pure stubborn) driverStop $ \running -> bracket newProviderSubmission retireProviderSubmission $ \submission -> do
     -- Cancellation must follow this turn's send admission; shared logs can still
@@ -438,7 +496,7 @@ startChild :: ProviderLaunch -> [ProviderEndpoint] -> T.Text
 startChild launch endpoints context permission request emit=do
   identity<-newProviderIdentity
   startACPProvider ChildProvider identity launch endpoints context
-    (ProviderHost permission Nothing Nothing Nothing) request emit
+    (ProviderHost permission Nothing Nothing Nothing Nothing) request emit
 
 denyPermission :: ProviderPermission -> IO (ProviderReply (Maybe T.Text))
 denyPermission _=pure (ProviderReply (pure (Just (Right Nothing))) (pure (Right Nothing)) (pure ()))
@@ -476,7 +534,27 @@ fixture=unlines
   , "  servers=p['mcpServers']; reply(i,{'sessionId':sid,'configOptions':options()})"
   , "  if os.environ.get('STARTUP_UPDATES')=='yes': selected['model-id']='model-b'; update({'sessionUpdate':'config_option_update','configOptions':options()}); update({'sessionUpdate':'usage_update','used':42,'size':100})"
   , " elif method=='session/fork': sid=p['sessionId'] if os.environ.get('REUSE')=='yes' else 'private-fork-key'; reply(i,{'sessionId':sid,'configOptions':options()})"
-  , " elif method in ['session/load','session/resume']: sid=p['sessionId']; servers=p['mcpServers']; update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'old provider history'}}); reply(i,{'sessionId':'replacement'} if os.environ.get('CHANGED')=='yes' else {'configOptions':options()})"
+  , " elif method in ['session/load','session/resume']:"
+  , "  sid=p['sessionId']; servers=p['mcpServers']; mode=os.environ.get('REPLAY')"
+  , "  def message(role,key,text): update({'sessionUpdate':role+'_message_chunk','messageId':key,'content':{'type':'text','text':text}})"
+  , "  if mode=='history':"
+  , "   send({'method':'session/update','params':{'sessionId':'another-session','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'wrong session'}}}})"
+  , "   tokens=[sid,'ab19'*12,'C123'*12]"
+  , "   message('user','first','References:')"
+  , "   for token in tokens: message('user','first',' '+token[:13]); message('user','first',token[13:])"
+  , "   message('agent','a','first '); message('agent','a','answer'); message('agent','b','next answer')"
+  , "   update({'sessionUpdate':'tool_call','toolCallId':'history-tool','title':'historical tool'})"
+  , "   send({'id':'history-permission','method':'session/request_permission','params':{'sessionId':sid,'options':[{'optionId':'yes','name':'Allow','kind':'allow_once'}]}})"
+  , "   message('user','oversized','界'*6000); message('user','oversized','must not retain this suffix')"
+  , "   message('user','last','final question')"
+  , "  elif mode in ['bytes','count']:"
+  , "   for n in range(140 if mode=='count' else 12): message('agent',str(n),'entry-'+str(n)+(' '+'界'*4096 if mode=='bytes' else ''))"
+  , "  else: message('agent','old','old provider history')"
+  , "  if mode=='stall': continue"
+  , "  if mode=='failure': send({'id':i,'error':{'code':-32603,'message':'cannot load'}}); continue"
+  , "  if mode=='malformed': reply(i,{'sessionId':42}); continue"
+  , "  reply(i,{'sessionId':'replacement'} if mode=='changed' or os.environ.get('CHANGED')=='yes' else {'configOptions':options()})"
+  , "  if mode=='history': message('agent','late','after acknowledgement')"
   , " elif method=='_session/steering':"
   , "  text=p['prompt'][-1]['text']"
   , "  if 'withhold' in text: continue"

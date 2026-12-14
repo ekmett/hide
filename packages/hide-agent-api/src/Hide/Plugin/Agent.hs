@@ -27,6 +27,8 @@ module Hide.Plugin.Agent
   , ProviderKind(..), ProviderEndpoint(..), ProviderHost(..), StartAgentProvider
   , ProviderPermission(..), ProviderFiles(..), ProviderTerminals(..)
   , ProviderTerminal(..), ProviderTerminalOutput(..), ProviderContent(..)
+  , ReplayedMessage(..), ProviderReplay(..)
+  , providerReplayMessageLimit, providerReplayByteLimit, providerReplayEntryByteLimit
   ) where
 
 import Data.Aeson (Value)
@@ -128,12 +130,29 @@ data ProviderTerminals = ProviderTerminals
 -- scrubbed on the adapter worker before publication to the original host owner.
 data ProviderContent = ProviderMessage !Text !Text | ProviderTool !Value | ProviderPlan !Value
   deriving (Eq,Show)
+-- | Display-only text supplied by the provider's saved history. Roles carry
+-- no authority and no protocol identifiers are retained.
+data ReplayedMessage = ReplayedUser !Text | ReplayedAssistant !Text
+
+data ProviderReplay = ProviderReplay
+  { replayMessages :: ![ReplayedMessage]
+  , replayOmitted :: !Bool }
+
+providerReplayMessageLimit, providerReplayByteLimit, providerReplayEntryByteLimit :: Int
+providerReplayMessageLimit=128
+providerReplayByteLimit=128*1024
+providerReplayEntryByteLimit=16*1024
+
 -- | Host-issued callbacks bound before acquisition. Native capabilities are
 -- advertised only when their actual host services are supplied.
 data ProviderHost = ProviderHost
   { providerPermission :: ProviderPermission -> IO (ProviderReply (Maybe Text))
   , providerFiles :: !(Maybe ProviderFiles), providerTerminals :: !(Maybe ProviderTerminals)
-  , providerContent :: !(Maybe (Maybe ProviderTurnId -> ProviderContent -> IO ())) }
+  , providerContent :: !(Maybe (Maybe ProviderTurnId -> ProviderContent -> IO ()))
+  -- | On Primary history load, publish at most one bounded recent batch
+  -- synchronously before returning the acquired driver. Scrub text before
+  -- publication. The host discards it if the acquisition fails or retires.
+  , providerReplay :: !(Maybe (ProviderReplay -> IO ())) }
 -- | Linked implementation selected once, consumed by both Primary and children.
 -- Negotiation/process/protocol ownership transfers to driverStop on success.
 type StartAgentProvider = ProviderKind -> ProviderIdentity -> ProviderLaunch -> [ProviderEndpoint] -> Text -> ProviderHost -> StartProvider

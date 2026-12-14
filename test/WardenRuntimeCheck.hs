@@ -41,7 +41,7 @@ checks=do
       agent=AgentId "agent-check"
       launch=ProviderLaunch "owned-provider" [] []
       request=StartRequest agent Human (SpawnSpec "Check" "Task" "/" Shared Fresh Nothing Nothing) Nothing Nothing
-      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing Nothing
+      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing Nothing Nothing
   withSystemOne $ \system->do
     void (selectDecisionProvider system (Just provider) >>= require)
     withWarden (systemOneServices system) config (const (pure (Right ["Never delete source files."]))) $ \owner->do
@@ -135,7 +135,7 @@ blockedRulesCheck=do
         pure (Right ["Keep the source file."])
       request=StartRequest (AgentId "blocked-rules") Human
         (SpawnSpec "Rules" "Task" "/" Shared Fresh Nothing Nothing) Nothing Nothing
-      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing Nothing
+      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing Nothing Nothing
       config=defaultWardenSettings {wardenMode=WardenEnforce}
   withSystemOne $ \system->withWarden (systemOneServices system) config rules $ \owner->do
     identity<-newProviderIdentity
@@ -165,7 +165,7 @@ closedAcquisitionCheck=withSystemOne $ \system->do
   identity<-newProviderIdentity
   let request=StartRequest (AgentId "closed-owner") Human
         (SpawnSpec "Closed" "Task" "/" Shared Fresh Nothing Nothing) Nothing Nothing
-      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing Nothing
+      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing Nothing Nothing
   result<-retained PrimaryProvider identity (ProviderLaunch "owned-provider" [] []) [] "" host request (const (pure ()))
   check "retained closed runtime refuses provider acquisition" (isLeft result)
 
@@ -176,7 +176,7 @@ outcomeChecks=withSystemOne $ \system->do
   let config=defaultWardenSettings {wardenMode=WardenObserve}
       request=StartRequest (AgentId "outcome-owner") Human
         (SpawnSpec "Outcomes" "Task" "/" Shared Fresh Nothing Nothing) Nothing Nothing
-      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing Nothing
+      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing Nothing Nothing
   (closedBinding,closedReceipt)<-withWarden (systemOneServices system) config
     (const (pure (Right ["Keep the source file."]))) $ \owner->do
       identity<-newProviderIdentity
@@ -297,7 +297,7 @@ adviceChecks=forM_ [False,True] $ \takeover->withSystemOne $ \system->do
               | otherwise=driverDeliver original turn message extra submission
         pure (Right original {driverDeliver=deliver})
       config=defaultWardenSettings {wardenMode=WardenEnforce}
-      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing (Just (\_ _->pure ()))
+      host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing (Just (\_ _->pure ())) Nothing
       request=StartRequest (AgentId "advice-owner") Human
         (SpawnSpec "Advice" "Task" "/" Shared Fresh Nothing Nothing) Nothing Nothing
   -- Supplier replacement ends the review case. Takeover has a fresh owner:

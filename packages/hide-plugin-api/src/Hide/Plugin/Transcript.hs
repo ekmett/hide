@@ -18,7 +18,7 @@ module Hide.Plugin.Transcript
   , mergeTool
   , AgentHistory(..)
   , HistoryPresenter
-  , PrimarySpeaker(..)
+  , PrimarySpeaker(..), historicalUserRole, historicalAssistantRole, historicalReplyRole
   , PrimaryContent(..)
   , PrimaryUpdate(..)
   , PrimaryPresenter
@@ -103,7 +103,15 @@ type HistoryPresenter = AgentHistory -> [Record]
 -- | Host-attributed display speaker. A user-seat submission and a peer delivery
 -- remain distinct even when that peer is human. These values
 -- confer no input or provider authority.
-data PrimarySpeaker = UserSpeaker | AssistantSpeaker | PeerSpeaker Actor
+data PrimarySpeaker = UserSpeaker | AssistantSpeaker | HistoricalUserSpeaker | HistoricalAssistantSpeaker | PeerSpeaker Actor
+
+historicalUserRole, historicalAssistantRole :: Text
+historicalUserRole="User (provider history)"
+historicalAssistantRole="Agent (provider history)"
+
+-- | Replayed replies use the private historical roles in recovered records too.
+historicalReplyRole :: Text -> Bool
+historicalReplyRole role=role==historicalUserRole || role==historicalAssistantRole
 
 -- | One already-redacted primary conversation change. Messages create items;
 -- chunks may extend the final matching reply. Tool updates retain their call ID

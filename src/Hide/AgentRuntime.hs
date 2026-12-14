@@ -251,6 +251,7 @@ primaryProviderHost runtime identity root=ProviderHost
   (if Terminal.terminalAvailable then Just (ProviderTerminals (call . CreateProviderTerminal) (call . ReadProviderTerminal)
     (call . WaitProviderTerminal) (call . KillProviderTerminal) (call . ReleaseProviderTerminal)) else Nothing)
   (Just (\turn content->publishContent identity turn content))
+  Nothing
   where
     state=runtimeState runtime
     call :: ProviderCall a -> IO (ProviderReply a)
@@ -742,7 +743,7 @@ startChild providerFactory openEditor restoreEditor getLaunch root access state 
             case providerFactory of
               Nothing->pure (Left "Agent provider plugin is unavailable.")
               Just acquire->acquire ChildProvider identity configured servers context
-                (ProviderHost (requestPermission state ident) Nothing Nothing Nothing) started event
+                (ProviderHost (requestPermission state ident) Nothing Nothing Nothing Nothing) started event
       started <- restore run `onException` retire
       case started of
         Left err -> retire >> pure (Left err)

@@ -411,7 +411,7 @@ wardenChecks=bracket temporary removePathForcibly $ \directory->do
       request=Agent.StartRequest agent Agent.Human (Agent.SpawnSpec "Check" "Read the source" directory Agent.Shared Agent.Fresh Nothing Nothing) Nothing Nothing
       host=Agent.ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing (Just (\_ content->case content of
         Agent.ProviderTool activity | Just ident<-field "toolCallId" activity->STM.atomically (STM.modifyTVar' activities (M.insert ident activity))
-        _->pure ()))
+        _->pure ())) Nothing
       base=addDocument Nothing (newBuffer "source") (initialDesktop (80,25))
       specs=[object ["name" .= ("read"::T.Text),"annotations" .= object ["readOnlyHint" .= True]]]
       proposal=object ["operation" .= ("inspect"::T.Text)]

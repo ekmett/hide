@@ -52,7 +52,7 @@ import System.Mem.StableName (StableName,makeStableName)
 import Hide.Plugin.Provider (ProviderLaunch,ProviderIdentity)
 import qualified Hide.AgentHub as AH
 import qualified Hide.Plugin.Window as W
-import Hide.Plugin.Transcript (BodyItemId(..),Record(..),RecordContent(..),AgentHistory,HistoryPresenter,PrimaryTranscript,primaryTranscriptRecords)
+import Hide.Plugin.Transcript (BodyItemId(..),Record(..),RecordContent(..),AgentHistory,HistoryPresenter,PrimaryTranscript,primaryTranscriptRecords,historicalReplyRole)
 import Hide.TextLayout (TextLayout,prepareTextLayout)
 
 -- Direct sources keep the owner's existing list identity. Plugin sources keep
@@ -333,6 +333,7 @@ logicalBodyRead body=do
           [if T.null (logicalTarget body) then hide ("Session: "<>fromMaybe "not connected" (logicalSession body))<>"\n" else "No messages yet.\n"]
       | otherwise=map itemText (V.toList (logicalItems body))
     itemText item=case recordContent (logicalItemRecord item) of
+      Reply role _ | historicalReplyRole role->"Provider history (private)"
       Reply _ text->maybe (canonical (parseMarkdown text)) canonical (logicalItemMarkdown item)
       Pause label->label
       -- Both live provider producers scrub this immutable activity history
@@ -347,7 +348,13 @@ logicalBodyRead body=do
     hide=T.map (\c->if c=='\n' || c=='\r' then c else ' ')
     redacted=case logicalQuestion body of
       Just _->True
-      Nothing->V.null (logicalItems body) && T.null (logicalTarget body)
+      Nothing->(V.null (logicalItems body) && T.null (logicalTarget body)) ||
+        V.any (isHistoricalReply . logicalItemRecord) (logicalItems body)
+
+isHistoricalReply :: Record -> Bool
+isHistoricalReply record=case recordContent record of
+  Reply role _->historicalReplyRole role
+  _->False
 
 -- A human copy intent owns its immutable source/selection. Later streaming
 -- append may replace the catalogue but not this capture. Delivery checks the
@@ -594,9 +601,13 @@ prepareRenderedBody inert key input logical=case demandedRows key input logical 
             | (row,PendingRow Nothing _ _ _ _)<-zip receipts pending,V.null (logicalBodyItems logical),T.null (displayTarget key)]
           questionHidden=[(bodyRowPaintStart row,bodyRowPaintEnd row)
             | row<-receipts,Just QuestionPoint{}<-[bodyRowPoint row]]
+          replayHidden=[(bodyRowPaintStart row,bodyRowPaintEnd row)
+            | row<-receipts,Just (BodyPoint ident _ _)<-[bodyRowPoint row]
+            , Just index<-[logicalBodyItemIndex ident logical]
+            , isHistoricalReply (logicalItemRecord (logicalBodyItems logical V.! index))]
           semantics=W.TextSemantics (W.CopyMessages (if T.null (displayTarget key) then W.UserBotAttribution else W.NoAttribution))
             (if inert then Nothing else Just (bodyProject input </> "conversation.md")) (if inert then V.empty else V.fromList links) (if inert then V.empty else V.fromList shells) W.ReadableWindow
-            (V.fromList (sessionHidden++guestHidden)) (V.fromList sessionHidden) (V.fromList (sessionHidden++questionHidden))
+            (V.fromList (sessionHidden++guestHidden++replayHidden)) (V.fromList (sessionHidden++replayHidden)) (V.fromList (sessionHidden++questionHidden))
           BodyDemand requested delta _=displayDemand key
           anchor=case requested of
             FollowEnd | delta>=0->FollowEnd

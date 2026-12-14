@@ -42,6 +42,8 @@ presentConversation=ConversationPresenter presentPrimary presentHistory
 --   appendChunk ident revision (speakerRole speaker) text rs@
 presentPrimary :: PrimaryPresenter
 presentPrimary (PrimaryUpdate ident revision content) records=case content of
+  PrimaryMessage HistoricalUserSpeaker text->historical HistoricalUserSpeaker text
+  PrimaryMessage HistoricalAssistantSpeaker text->historical HistoricalAssistantSpeaker text
   PrimaryMessage speaker text->append (Reply (speakerRole speaker) text)
   PrimaryChunk speaker text->appendChunk ident revision (speakerRole speaker) text records
   PrimaryTool value->mergeTool ident revision value records
@@ -49,11 +51,20 @@ presentPrimary (PrimaryUpdate ident revision content) records=case content of
   PrimaryFailure value->append (Activity "Request failed" value [value])
   PrimaryDisconnect text->let value=object ["message" .= text] in append (Activity "Connection closed" value [value])
   PrimaryPause text->append (Pause text)
-  where append value=records++[Record ident revision value]
+  where
+    append value=records++[Record ident revision value]
+    -- Render replayed text literally. An indented code block has no language,
+    -- links, or executable shell actions, even if the original text had them.
+    historical speaker text=
+      let label=speakerRole speaker
+          lines'=T.splitOn "\n" (T.replace "\r" "\n" (T.replace "\r\n" "\n" text))
+      in append (Reply label (label<>"\n\n"<>T.unlines (map ("    "<>) lines')))
 
 speakerRole :: PrimarySpeaker -> Text
 speakerRole UserSpeaker="You"
 speakerRole AssistantSpeaker="Agent"
+speakerRole HistoricalUserSpeaker=historicalUserRole
+speakerRole HistoricalAssistantSpeaker=historicalAssistantRole
 speakerRole (PeerSpeaker A.Human)="Human"
 speakerRole (PeerSpeaker (A.Agent ident))="Agent "<>A.agentIdText ident
 

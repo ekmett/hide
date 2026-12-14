@@ -82,8 +82,12 @@ import Hide.Render (snapshot, renderCursor)
 import Hide.Font (loadFont)
 import qualified Hide.ScreenCapture as ScreenCapture
 import Hide.Buffer
+import Hide.BufferReads (windowReadTarget,captureWindow)
+import Hide.BufferReadServices (windowPage)
+import qualified Hide.Plugin.WindowRead as WR
+import qualified Hide.Plugin.BufferRead as BufferRead
 import qualified Hide.App as App
-import Hide.GuestAccess (guestCommandAllowed, protectedBuffer, readableAt)
+import Hide.GuestAccess (guestCommandAllowed, protectedBuffer, readableAt,sanitizedPreparedContent)
 import Hide.Accessibility (SemanticAudience(..),dialogSemantics)
 import qualified Hide.AgentTranscript as AgentTranscript
 import qualified Hide.ConversationInput as ConversationInput
@@ -852,6 +856,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
           release<-newEmptyMVar
           putMVar entered (late,putMVar release ())
           takeMVar release
+        recordedReply="Historical response\n\n[untrusted](https://example.invalid)\r\r```sh\rprintf unsafe\r```"
         toolUpdate call=ProviderAgent.ProviderTool (object ["toolCallId" .= (call::T.Text)])
         acquire _ _ _ _ _ host request emit=do
           let startId=AH.startResume request
@@ -876,9 +881,16 @@ resumePreservationChecks=withTextPresentation $ \presentation->
                   _->pure (Right driver)
             Just sid->do
               content<-maybe (error "Resume fixture is missing its content callback") pure (ProviderAgent.providerContent host)
+              history<-maybe (error "Resume fixture has no replay callback") pure (ProviderAgent.providerReplay host)
               content Nothing (toolUpdate ("load-tool-"<>sid))
               content Nothing (ProviderAgent.ProviderPlan (object ["resume" .= sid]))
-              gate (content Nothing (toolUpdate "late-retired-tool"))
+              history (ProviderAgent.ProviderReplay
+                [ProviderAgent.ReplayedUser ("Historical question with "<>sid),
+                 ProviderAgent.ReplayedAssistant (T.replicate (ProviderAgent.providerReplayEntryByteLimit+1) "?"),
+                 ProviderAgent.ReplayedAssistant recordedReply] False)
+              gate (do
+                content Nothing (toolUpdate "late-retired-tool")
+                history (ProviderAgent.ProviderReplay [ProviderAgent.ReplayedAssistant "Stale replay"] False))
               case sid of
                 "failure"->pure (Left "Provider refused this session.")
                 "closed"->emit ProviderAgent.ProviderClosed >> pure (Right driver)
@@ -901,9 +913,10 @@ resumePreservationChecks=withTextPresentation $ \presentation->
                 field "body" primary >>= field "items" :: Maybe [Value]
           maybe (error "Missing primary checkpoint items") pure items
         labels items=[label | item<-items,Just label<-[field "content" item >>= field "label" :: Maybe T.Text]]
+        messages items=[text | item<-items,Just text<-[field "content" item >>= field "markdown" :: Maybe T.Text]]
     C.withConsoles $ \consoles->
       withConversationAt (Just acquire) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
-        shown<-action runtime "show" [] (initialDesktop (80,25))
+        shown<-action runtime "show" [] (initialDesktop (100,40))
         sent<-action runtime "send" ["0","initial","false","false","false"] shown
         completed<-await runtime "initial transcript completed" (\d->not (agentReplying d) && hasOld d) sent
         let drafted=draftAt (newBuffer "keep this unsent draft") (Selection 5 9) completed
@@ -926,7 +939,8 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         failure<-await runtime "provider refused resume" failed queued
         kept<-sameDraftRoot drafted failure
         check "failed resume keeps the existing transcript and queued draft"
-          (hasOld failure && kept && composerSelection failure==composerSelection drafted && agentQueued failure==0)
+          (hasOld failure && kept && composerSelection failure==composerSelection drafted && agentQueued failure==0 &&
+            not ("Historical response" `T.isInfixOf` conversationText failure))
         let dismissed=fst (runCommand DialogCancel failure)
         (cancelling,_,_)<-awaitPending "cancelled" dismissed
         cancelled<-action runtime "cancel" [] cancelling
@@ -942,7 +956,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         closed<-await runtime "provider closed before adoption" failed closing
         check "a provider closing before resume adoption keeps the transcript"
           (hasOld closed && "disconnected while resuming" `T.isInfixOf` status closed)
-        (loading,_,releaseResumed)<-awaitPending "success" (fst (runCommand DialogCancel closed))
+        (loading,lateSuccessful,releaseResumed)<-awaitPending "success" (fst (runCommand DialogCancel closed))
         lateRetired
         releaseResumed
         resumed<-await runtime "new transcript adopted"
@@ -955,21 +969,59 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         adoptedItems<-checkpoint resumed
         check "successful resume adopts each candidate tool and plan once without retired notifications"
           (labels adoptedItems==["load-tool-success","Plan"])
+        let historyMarkdown label text=label<>"\n\n"<>T.unlines (map ("    "<>) (T.splitOn "\n" (T.replace "\r" "\n" text)))
+            replayMarkdown=[historyMarkdown "User (provider history)" "Historical question with [private]",
+              historyMarkdown "Agent (provider history)" recordedReply]
+        check "successful Resume adopts bounded, scrubbed replay in provider order"
+          (messages adoptedItems==replayMarkdown)
+        lateSuccessful
+        afterReplay<-await runtime "historical reply is visible"
+          (\d->all (`T.isInfixOf` conversationText d)
+            ["Historical question with [private]","Historical response","Some provider history was omitted."]) resumed
+        check "history attribution is visible and late replay never appends a record"
+          (all (`T.isInfixOf` conversationText afterReplay) ["User (provider history)","Agent (provider history)"] &&
+            not ("Stale replay" `T.isInfixOf` conversationText afterReplay))
+        let replayBody=conversationBodySnapshot "" afterReplay
+        check "provider history has no links or shell actions"
+          (case replayBody >>= W.preparedWindowSemantics of
+            Just semantics->Vec.null (W.textLinks semantics) && Vec.null (W.textShellBlocks semantics)
+            Nothing->False)
+        check "guest-readable viewport masks provider history text"
+          (case replayBody >>= sanitizedPreparedContent of
+            Just (True,text)->not (any (`T.isInfixOf` contentSlice text 0 (contentLength text))
+              ["Historical question","Historical response","printf unsafe"])
+            _->False)
+        let frame=windowId (fromMaybe (error "Missing replay window") (activeWindow afterReplay))
+        reference<-either (error . T.unpack) pure (windowReadTarget afterReplay frame)
+        image<-captureWindow afterReplay reference >>= either (error . T.unpack) pure
+        arguments<-either (error . T.unpack) pure (WR.readArguments (Just frame) 1 100)
+        page<-windowPage image arguments >>= either (error . T.unpack) pure
+        check "canonical guest reads redact replay even outside the viewport"
+          (let result=WR.windowPage page; text=BufferRead.pageText result in
+            BufferRead.pageRedacted result && "Provider history (private)" `T.isInfixOf` text &&
+              not (any (`T.isInfixOf` text) ["Historical question","Historical response","printf unsafe"]))
 
-        let prior=primarySource resumed
+        prompted<-action runtime "send" ["0","First live query after Resume","false","false","false"] afterReplay
+        live<-await runtime "first resumed prompt finishes after history"
+          (\d->not (agentReplying d) && hasOld d) prompted
+        priorItems<-checkpoint live
+        check "first live prompt and answer follow replay without merging or duplication"
+          (messages priorItems==replayMarkdown++["First live query after Resume",oldText])
+
+        let prior=primarySource live
             resumePath=root </> "config" </> "thc-edit" </> "agent-session.json"
             expectRetained label d=do
               saved<-decodeStrict' <$> BS.readFile resumePath
               items<-checkpoint d
               sameDraft<-sameDraftRoot drafted d
               check label (primarySource d==prior && (saved::Maybe Value)==resumeRecord &&
-                items==adoptedItems && sameDraft && composerSelection d==composerSelection drafted)
+                items==priorItems && sameDraft && composerSelection d==composerSelection drafted)
             newPending d=do
               starting<-sessionMenuAction runtime AgentNew Nothing d
               (_,release)<-timeout 3000000 (takeMVar entered) >>= maybe (error "New candidate did not enter gated startup") pure
               pendingNew<-tickPresented presentation runtime starting
               pure (pendingNew,release)
-        (newStarting,releaseNewFailure)<-newPending resumed
+        (newStarting,releaseNewFailure)<-newPending live
         expectRetained "pending New keeps previous history, checkpoint and draft" newStarting
         releaseNewFailure
         newFailed<-await runtime "New acquisition failure after close" failed newStarting
