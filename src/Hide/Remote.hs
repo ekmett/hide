@@ -268,7 +268,7 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
               unless (serial>=0 && serial<=acknowledged original+1 && received>=0 && received<=acknowledged original) (failure "Remote input sequence gap")
               let s=if serial==0 then original else original {savedReplies=filter ((>received).fst) (savedReplies original)}
               if serial==0 then do
-                cancelRequestedPaste pasteReads
+                cancelClipboardTargets pasteReads
                 let released=(if stopped s || suspending s then desktop s else fst (applyInput Blur (desktop s))) {sessionAttachment=sessionAttachment (desktop s)+1,pendingSessionSwitch=Nothing}
                     settled=s {desktop=released}
                 pure (settled,Right ([],stopped s,acknowledged s,webDirty (desktop s)))
@@ -281,8 +281,9 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
               else if serial<=acknowledged s then pure (s,Right (concatMap snd (savedReplies s),stopped s,acknowledged s,webDirty (desktop s))) else do
                 (next,requests)<-case input of
                   PasteReply token text->applyRequestedPaste pasteReads token text (desktop s)
+                  NativeCut receipt->applyNativeCut pasteReads receipt (desktop s)
                   _->pure (applyInput input (desktop s))
-                refreshRequestedPaste pasteReads next
+                refreshClipboardTargets pasteReads next
                 let anticipated=concatMap (responsePackets next) requests
                     retained=concatMap snd (savedReplies s)
                     tooLarge=any ((>=maxPacketSize) . packetSize) anticipated
@@ -290,7 +291,7 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
                 (exited,updated,replies) <- if tooLarge || full
                   then pure (False,(desktop s) {status=if tooLarge then "Clipboard or download exceeds 16 MiB; the command was not applied." else "Remote reply journal is full; reconnect before retrying this command."},[])
                   else foldM (effect (owner s,generation s)) (False,next,[]) requests
-                refreshRequestedPaste pasteReads updated
+                refreshClipboardTargets pasteReads updated
                 -- Replaying a clipboard read could produce a second, distinct paste input.
                 let retainedReplies=filter (\packet -> packetType packet `notElem` [Just "paste-request",Just "open-resource"]) replies
                     saved=savedReplies s++[(serial,retainedReplies) | not (null retainedReplies)]
@@ -304,7 +305,7 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
                   pure (current {suspending=False,stopped=True,acknowledged=serial},([],True,serial,webDirty snapshot)))
                 `onException` modifyMVar_ state (\current->pure current {suspending=False})
           case result of
-            Left (_::IOException) -> modifyMVar_ state (\s -> cancelRequestedPaste pasteReads >> pure s {generation=generation s+1})
+            Left (_::IOException) -> modifyMVar_ state (\s -> cancelClipboardTargets pasteReads >> pure s {generation=generation s+1})
             Right _ -> pure ()
           atomically (putTMVar reply (result :: Either IOException ([WirePacket],Bool,Int,Bool)))
         linkLoop = forever $ do
@@ -323,14 +324,14 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
                 Just value->atomically $ do
                   full<-isFullTBQueue linkReplies
                   if full then pure False else writeTBQueue linkReplies (stamp,JsonPacket value) >> pure True
-              refreshRequestedPaste pasteReads updated
+              refreshClipboardTargets pasteReads updated
               pure s {desktop=if delivered then updated else updated {status="Too many pending links; try again shortly."}}
         tickLoop = forever $ do
           timer<-registerDelay 50000
           atomically (wake `orElse` (readTVar timer >>= check))
           modifyMVar_ state $ \s -> if stopped s || suspending s then pure s else do
             d <- tick (desktop s)
-            refreshRequestedPaste pasteReads d
+            refreshClipboardTargets pasteReads d
             pure s {desktop=d}
         serve shutdown receiveChunk connection = flip finally (quietClose connection) $ handle (\(err::IOException) -> writePacket connection (json "error" ["message" .= show err])) $ do
           first <- readFirstPacket (readPacketWith receiveChunk)
@@ -362,7 +363,7 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
                     -- approval/Exit, so accepted replies cannot miss the drain.
                     atomically (modifyTVar' inspections (M.insert thread stop))
                     (exited,updated,reply) <- inspect (desktop s) agentToken request
-                    refreshRequestedPaste pasteReads updated
+                    refreshClipboardTargets pasteReads updated
                     pure (s {desktop=updated,stopped=stopped s || exited},(exited,reply))
                   -- Start deferred work masked before accepting cancellation. Its
                   -- interruptible waits install their cleanup before EOF can stop it.
@@ -426,7 +427,7 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
         attachmentWith browser controls releases live receiveChunk connection client clientAck = do
           (ack,attachmentEpoch,replay) <- modifyMVar state $ \s -> do
             when (stopped s || suspending s) (failure "Editor session is closing or suspending")
-            cancelRequestedPaste pasteReads
+            cancelClipboardTargets pasteReads
             let switched=owner s/=Just client
                 ack=if switched then 0 else acknowledged s
                 gen=generation s+if switched then 1 else 0
@@ -501,9 +502,12 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
                     (freshRows,freshScene)=frameRowsAndCanvas d
                     scene=case previous of Just (_,_,_,_,cached) | sameFrame->cached; _->freshScene
                     rows=if sameFrame then oldRows else freshRows
-                    metadata=if sameFrame then oldMeta else
-                      canvasMetadata canvasEpoch (fst (screenSize d)) scene : [if name=="title" then (name,String (applicationTitle cwd d<>" ["<>label<>"]")) else (name,value) | (name,value)<-frameMetadata cwd d]
                     reset=maybe True (\(_,old,_,_,_)->old/=resetKey) previous
+                cutReceipt<-if sameFrame then pure Nothing else withMVar state $ \current->
+                  if stopped current || suspending current then pure Nothing else offerNativeCut pasteReads d (desktop current)
+                let metadata=if sameFrame then oldMeta else
+                      ("cutReceipt" .= cutReceipt) : canvasMetadata canvasEpoch (fst (screenSize d)) scene :
+                      [if name=="title" then (name,String (applicationTitle cwd d<>" ["<>label<>"]")) else (name,value) | (name,value)<-frameMetadata cwd d]
                 case clipboardExport d of
                   (serial,Just text) | not (stopped s || suspending s) -> do
                     writePacket connection (json "copy" ["text" .= text])
@@ -615,7 +619,7 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
           SetScreenMode mode -> pure (False,(resizeScreenMode (modeSize mode) d) {videoMode=Just mode},replies)
           _ -> do
             (exited,updated) <- effects d [request]
-            refreshRequestedPaste pasteReads updated
+            refreshClipboardTargets pasteReads updated
             pure (exited,updated,replies)
     -- Concurrent publishers acquire this lock before reading the Desktop lock;
     -- a periodic snapshot cannot overwrite final suspension. Initial/final

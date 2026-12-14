@@ -78,7 +78,7 @@ const rgb=n=>`#${n.toString(16).padStart(6,'0')}`;
 function send(value){
  if(socket?.readyState!==WebSocket.OPEN||detaching||!ready&&!(sessionFrontend&&['frontend','theme','resize'].includes(value.type)))return;
  value.attachment=peerAttachment;value.seq=++serial;
- if(['key','paste','text-input','command','upload','mouse'].includes(value.type)){pendingEdit=serial;guardLeave();}
+ if(['key','paste','text-input','native-cut','command','upload','mouse'].includes(value.type)){pendingEdit=serial;guardLeave();}
  socket.send(JSON.stringify(value));
 }
 function mods(e){return [e.shiftKey?'shift':null,e.ctrlKey?'ctrl':null,e.metaKey?'cmd':null,e.altKey&&!e.getModifierState?.('AltGraph')?'alt':null].filter(Boolean);}
@@ -630,9 +630,14 @@ systemTheme.addEventListener('change',()=>send({type:'theme',dark:systemTheme.ma
 function connect(){
  if(closed)return;
  attachmentEpoch++;
+ retireClipboardPreview();
  socket=new WebSocket(new URL('socket',location.href).href.replace(/^http/,'ws'));
  socket.binaryType='arraybuffer';
  const connection=socket,wireRows=[];let incoming=Promise.resolve(),platformSent=false,stopped=false,transportConnected=false,hasFrame=false;
+ function retireClipboardPreview(){
+   clipboard='';nativeCopies=[];
+   if(frame){delete frame.selection;delete frame.cutReceipt;}
+ }
  let inferenceClient=null,inferenceBinding=null;
  function closeInference(){inferenceBinding=null;inferenceClient?.close();inferenceClient=null;}
  async function bindInference(message){
@@ -679,15 +684,17 @@ function connect(){
      closeInference();
      peerAttachment=message.attachment;attachmentEpoch++;ready=false;hasFrame=false;platformSent=false;frame=null;rows=[];wireRows.length=0;serial=acknowledged=pendingEdit=0;clipboard='';nativeCopies=[];leftDown=false;mouse=[-1,-1];lastSize='';clearClipboardRequest();clearSidebar();clearDialog();clearMenu();clearSource();images.clear();dirty=true;
    }else if(message.type==='connection'){
-     transportConnected=message.connected;peerAttachment=message.attachment??peerAttachment;ready=message.connected&&glyphs.size>0&&(!sessionFrontend||hasFrame);if(!message.connected){closeInference();platformSent=false;attachmentEpoch++;clearClipboardRequest();if(!message.switching){clearSidebar();clearDialog();clearMenu();clearSource();images.clear();}dirty=true;}status.textContent=message.message|| (ready?'Connected':'Reconnecting…');publishFrontend();
+     if(!message.connected||message.attachment!=null&&message.attachment!==peerAttachment){retireClipboardPreview();clearClipboardRequest();}
+     transportConnected=message.connected;peerAttachment=message.attachment??peerAttachment;ready=message.connected&&glyphs.size>0&&(!sessionFrontend||hasFrame);if(!message.connected){closeInference();platformSent=false;attachmentEpoch++;if(!message.switching){clearSidebar();clearDialog();clearMenu();clearSource();images.clear();}dirty=true;}status.textContent=message.message|| (ready?'Connected':'Reconnecting…');publishFrontend();
    }else if(message.type==='assets'){
-     attachmentEpoch++;clearSidebar();clearDialog();clearMenu();clearSource();images.clear();dirty=true;
+     attachmentEpoch++;retireClipboardPreview();clearClipboardRequest();clearSidebar();clearDialog();clearMenu();clearSource();images.clear();dirty=true;
      if(!glyphs.size)scale=initialScale=message.scale||2;glyphs=new Map(message.glyphs.map(([c,w,rs])=>[c,[w,rs]]));tiles.clear();atlasEntries.clear();hasFrame=false;ready=!sessionFrontend;status.textContent=ready?'Connected':'Connecting…';lastSize='';if(ready)send({type:'theme',dark:systemTheme.matches});
    }else if(message.type==='frame'){
+     if(message.reset&&frame){delete frame.selection;delete frame.cutReceipt;}
      message.rows=decodeRows(message.rows);
      const oldCursor=JSON.stringify(frame?.cursor);
      const changedMode=Object.hasOwn(message,'mode')&&mode!==message.mode;
-     frame={...frame,...message};updateTitle();unsaved=frame.dirty;guardLeave();[cols,lines]=frame.size;mode=frame.mode||3;clipboard=frame.selection;
+     frame={...frame,...message};updateTitle();unsaved=frame.dirty;guardLeave();[cols,lines]=frame.size;mode=frame.mode||3;clipboard=frame.selection??'';
      if(composition&&composition.focus!==compositionFocus())retireComposition();
      if(Object.hasOwn(message,'semanticDialog'))receiveDialog(message.semanticDialog);
      else if(message.reset)clearDialog();
@@ -726,7 +733,7 @@ function connect(){
      navigator.keyboard?.unlock?.();socket.close();window.close();
    }
  };
- socket.onclose=event=>{stopped=true;closeInference();if(connection!==socket)return;attachmentEpoch++;console.info('Editor connection closed',event.code,event.reason);ready=false;downloadInfo=null;clearClipboardRequest();clearSidebar();clearDialog();clearMenu();clearSource();images.clear();dirty=true;mouse=[-1,-1];dirty=true;if(!closed){detaching=false;status.textContent='Disconnected — reconnecting…';setTimeout(connect,1000);}};
+ socket.onclose=event=>{stopped=true;closeInference();if(connection!==socket)return;attachmentEpoch++;console.info('Editor connection closed',event.code,event.reason);ready=false;downloadInfo=null;retireClipboardPreview();clearClipboardRequest();clearSidebar();clearDialog();clearMenu();clearSource();images.clear();dirty=true;mouse=[-1,-1];dirty=true;if(!closed){detaching=false;status.textContent='Disconnected — reconnecting…';setTimeout(connect,1000);}};
  socket.onerror=()=>{status.textContent='Connection unavailable';};
 }
 connect();
@@ -853,8 +860,25 @@ input.addEventListener('input',e=>{
  resetTextInput();
 });
 window.addEventListener('paste',e=>{if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;e.preventDefault();send({type:'paste',text:e.clipboardData.getData('text/plain')});});
-window.addEventListener('copy',e=>{if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;e.preventDefault();e.clipboardData.setData('text/plain',clipboard);nativeCopies.push(clipboard);command('hide.edit.copy');});
-window.addEventListener('cut',e=>{if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;e.preventDefault();e.clipboardData.setData('text/plain',clipboard);nativeCopies.push(clipboard);command('hide.edit.cut');});
+window.addEventListener('copy',e=>{
+ if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;
+ e.preventDefault();
+ if(clipboard&&e.clipboardData){e.clipboardData.setData('text/plain',clipboard);nativeCopies.push(clipboard);}
+ command('hide.edit.copy');
+});
+window.addEventListener('cut',e=>{
+ if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;
+ e.preventDefault();
+ if(!e.isTrusted)return;
+ const receipt=frame?.cutReceipt;
+ if(!receipt||!ready||detaching||socket?.readyState!==WebSocket.OPEN){
+   status.textContent='Cut is unavailable for this selection.';return;
+ }
+ if(!e.clipboardData||!clipboard)return;
+ try{e.clipboardData.setData('text/plain',clipboard);}
+ catch{status.textContent='The browser could not copy the selection.';return;}
+ send({type:'native-cut',receipt});
+});
 input.addEventListener('beforeinput',e=>{
  const name={historyUndo:'hide.edit.undo',historyRedo:'hide.edit.redo'}[e.inputType];
  if(name){e.preventDefault();command(name);}

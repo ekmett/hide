@@ -187,7 +187,8 @@ console.log('Browser sidebar/dialog/source semantics, read-only reading, scalar 
 // Ordinary human drops retain exact file bytes and their local attachment receipt.
 const dropHandlers=new Map(),inputHandlers=new Map();let inputFocus=0;
 Object.assign(context,{window:{addEventListener:(name,handler)=>dropHandlers.set(name,handler)},
- input:{focus:()=>inputFocus++,addEventListener:(name,handler)=>inputHandlers.set(name,handler),setSelectionRange:noOp},fullscreen:{},serial:0,pendingEdit:0,detaching:false});
+ input:{focus:()=>inputFocus++,addEventListener:(name,handler)=>inputHandlers.set(name,handler),setSelectionRange:noOp},
+ HTMLButtonElement:class{},downloadAction:{},fullscreen:{},serial:0,pendingEdit:0,detaching:false});
 vm.runInContext(source.slice(source.indexOf('function send(value)'),source.indexOf('function mods(e)')),context);
 vm.runInContext(source.slice(source.indexOf("window.addEventListener('keydown'"),source.indexOf("window.addEventListener('dragover'")),context);
 vm.runInContext(source.slice(source.indexOf("window.addEventListener('dragover'"),source.indexOf("fullscreen.addEventListener('click'")),context);
@@ -231,7 +232,8 @@ await message({type:'remote',host:'host',attachment:0});
 await message({type:'assets',glyphs:[[65,1,[0]]],scale:2});
 await message({type:'connection',connected:true,attachment:0});
 assert.equal(context.ready,false);
-await message({type:'frame',size:[80,25],mode:3,rows:[],reset:true,semanticSidebar:snapshot,semanticSource:excerpt});
+await message({type:'frame',size:[80,25],mode:3,rows:[],reset:true,semanticSidebar:snapshot,semanticSource:excerpt,
+ selection:'old attachment selection',cutReceipt:'a'.repeat(48)});
 assert.equal(context.ready,true);
 const retainedFrame=context.frame;
 assert.equal(sourceAccess.hidden,false);assert.equal(sourceText.value,excerpt.value);
@@ -245,6 +247,8 @@ assert.ok(switchingSocket.sent.every(value=>JSON.parse(value).attachment===1));
 clearSent();await message({type:'connection',connected:true,attachment:1});
 assert.equal(context.ready,true);assert.equal(context.frame,retainedFrame);assert.equal(sidebarAccess.hidden,false);
 assert.equal(sourceAccess.hidden,false);assert.equal(sourceText.value,excerpt.value);
+assert.equal(context.clipboard,'');assert.equal(context.frame.cutReceipt,undefined);
+dropHandlers.get('cut')({isTrusted:true,preventDefault(){},clipboardData:{setData(){assert.fail('Cut must not write the previous attachment selection');}}});
 assert.deepEqual(switchingSocket.sent.map(value=>JSON.parse(value)),[
  {type:'frontend',mode:3,mac:true,attachment:1,seq:context.serial-2},
  {type:'theme',dark:true,attachment:1,seq:context.serial-1},

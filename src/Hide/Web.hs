@@ -127,7 +127,7 @@ runWeb inference scale effects tick initial = do
             send (object ["type" .= ("copy"::T.Text),"text" .= text])
             pure exported {clipboardExport=(serial,Nothing)}
           _->pure exported
-        refreshRequestedPaste pasteReads current
+        refreshClipboardTargets pasteReads current
         cwd<-getCurrentDirectory
         writeIORef state current
         -- Never compare desktops here: even idle equality would walk buffers
@@ -141,8 +141,10 @@ runWeb inference scale effects tick initial = do
             (freshRows,freshScene)=frameRowsAndCanvas current
             scene=case previous of Just (_,_,_,_,cached) | sameFrame->cached; _->freshScene
             rows=if sameFrame then oldRows else freshRows
-            metadata=if sameFrame then oldMetadata else canvasMetadata canvasEpoch (fst (screenSize current)) scene : frameMetadata cwd current
             reset=maybe True (\(_,old,_,_,_)->old/=resetKey) previous
+        cutReceipt<-if sameFrame then pure Nothing else offerNativeCut pasteReads current current
+        let metadata=if sameFrame then oldMetadata else
+              ("cutReceipt" .= cutReceipt) : canvasMetadata canvasEpoch (fst (screenSize current)) scene : frameMetadata cwd current
         when (reset || (not sameFrame && (rows/=oldRows || metadata/=oldMetadata))) $
           WS.sendBinaryData conn (framePacket reset oldRows rows (if reset then metadata else filter (`notElem` oldMetadata) metadata))
         -- Keep the existing cache on idle polls instead of chaining lazy
@@ -162,11 +164,12 @@ runWeb inference scale effects tick initial = do
             let input=event >>= id >>= either (const Nothing) Just
             (next,requests)<-case input of
               Just (_,PasteReply token text)->applyRequestedPaste pasteReads token text current
+              Just (_,NativeCut receipt)->applyNativeCut pasteReads receipt current
               Just (_,inputEvent)->pure (applyInput inputEvent current)
               Nothing->pure (current,[])
-            refreshRequestedPaste pasteReads next
+            refreshClipboardTargets pasteReads next
             (exit,updated)<-foldM (effect pasteReads conn send) (False,next) requests
-            refreshRequestedPaste pasteReads updated
+            refreshClipboardTargets pasteReads updated
             writeIORef state updated
             case input of
               Just (serial,_) -> send (object ["type" .= ("ack"::T.Text),"seq" .= serial,"dirty" .= webDirty updated])
@@ -178,7 +181,7 @@ runWeb inference scale effects tick initial = do
       effect pasteReads _ send (_,d) (FollowLink origin target) = do
         (opened,packet)<-followLink True d (linkOriginPath origin) target
         mapM_ send packet
-        refreshRequestedPaste pasteReads opened
+        refreshClipboardTargets pasteReads opened
         pure (False,opened)
       effect pasteReads _ send (_,d) ReadBrowserClipboard = do
         token<-requestPaste pasteReads d
@@ -196,7 +199,7 @@ runWeb inference scale effects tick initial = do
       effect _ _ _ (_,d) (SetScreenMode mode) = pure (False,(resizeScreenMode (modeSize mode) d) {videoMode=Just mode})
       effect pasteReads _ _ (_,d) request = do
         result@(_,updated)<-effects d [request]
-        refreshRequestedPaste pasteReads updated
+        refreshClipboardTargets pasteReads updated
         pure result
   serveBrowser done session
 #else

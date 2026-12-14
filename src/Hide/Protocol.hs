@@ -48,7 +48,7 @@ import qualified Hide.Plugin.Menu as Plugin
 import Hide.Commands (commandIdentifier)
 import Hide.Unicode (Script(..), CellSpan(..), clusterWidth)
 
-data WebInput = Key T.Text [V.Modifier] | Paste T.Text | CommittedText T.Text | CommittedKey Char | PasteReply T.Text T.Text | Mouse T.Text Int Int Int Int [V.Modifier]
+data WebInput = Key T.Text [V.Modifier] | Paste T.Text | CommittedText T.Text | CommittedKey Char | PasteReply T.Text T.Text | NativeCut T.Text | Mouse T.Text Int Int Int Int [V.Modifier]
               | ImageControlAction ImageControl ImageAction | Wheel Int Int Int [V.Modifier] | SystemTheme Bool | FocusWindow Int | BrowserCommand Command | MenuCommand Command | ContributedMenu T.Text T.Text Integer | UploadFile T.Text BS.ByteString | Frontend (Maybe Int) Bool | OpenPath FilePath | Resize Int Int | SuspendSession | Blur | Modifiers [V.Modifier] deriving (Eq,Show)
 
 -- | The gesture receipt belongs to the prepared offer, not the later send frame.
@@ -115,6 +115,10 @@ parseInput = withObject "browser event" $ \o -> do
       text<-o .: "text"
       unless (validClipboardRequest request && T.length text<=1048576) (fail "Invalid requested paste reply")
       pure (PasteReply request text)
+    "native-cut" -> do
+      receipt<-o .: "receipt"
+      unless (validClipboardRequest receipt) (fail "Invalid native cut receipt")
+      pure (NativeCut receipt)
     "text-input" -> do
       text <- o .: "text"
       asKey <- o .:? "asKey" .!= False
@@ -205,6 +209,7 @@ applyInputUnchecked input d = case input of
   UploadFile name bytes -> (d,[OpenFileBytes name bytes])
   Key name mods -> maybe (d,[]) (\key -> handleEvent (V.EvKey key mods) d) (inputKey name mods)
   PasteReply _ _ -> (d,[]) -- Only the serialized human owner can consume a receipt.
+  NativeCut _ -> (d,[])
   Paste text -> handleEvent (V.EvPaste (TE.encodeUtf8 text)) d
   CommittedText text | vimSourceMode d/=Just VimNormal -> handleEvent (V.EvPaste (TE.encodeUtf8 text)) d
   CommittedKey ch | vimSourceMode d/=Just VimNormal -> handleEvent (V.EvKey (V.KChar ch) []) d
@@ -302,7 +307,8 @@ protocolBrowserCommands = [(name,cmd) | cmd<-[Quit,Model.Paste,Download,Copy,Cut
 
 editableDialogField :: Desktop -> Maybe Field
 editableDialogField d=case dialog d of
-  Just dg | field@TextArea{}:_<-drop (focus dg) (fields dg),editableArea field -> Just field
+  Just dg | field@TextArea{}:_<-drop (focus dg) (fields dg),editableArea field,
+    not (streamerMode d && privateDialogField d dg field) -> Just field
   _ -> Nothing
 
 -- | Connection-local residency records only immutable identities and sent offsets.
@@ -350,9 +356,7 @@ frameMetadata cwd d =
   ["title" .= applicationTitle cwd d,"size" .= screenSize d,"mode" .= videoMode d,
    "dirty" .= webDirty d,"cursor" .= cursor,"blink" .= blinkCursor d,
    "crt" .= crtFilter d,"pixelated" .= pixelateUnicode d,"hapticFeedback" .= hapticFeedback d,
-   "selection" .= (case editableDialogField d of
-     Just (TextArea _ True b sel _ _) -> selectedText sel b
-     _ -> if dialog d/=Nothing then "" else clipboard (fst (runCommand Copy d {browserFrontend=False}))),
+   "selection" .= clipboardSelection,
    "terminal" .= (activeTerminal d/=Nothing && dialog d==Nothing && menu d==Nothing),
    "wordstar" .= wordStar d,"fileExportView" .= fileExportView d,
    "semanticSidebar" .= sidebarSemantics OwnerSemantics d,
@@ -367,7 +371,16 @@ frameMetadata cwd d =
       "slot" .= Plugin.menuSlot item,"group" .= Plugin.menuGroup item,"order" .= Plugin.menuOrder item,
       "title" .= Plugin.menuTitle item,"key" .= menuShortcut d (MenuItem (Plugin.menuTitle item) (Plugin.menuKey item) (contributionCommand d item)),"enabled" .= menuCommandAvailable d (contributionCommand d item)]
       | item<-contributedMenus d,let reference=Plugin.menuReference item]]
-  where cursor=case renderCursor d of V.Cursor x y -> Just (x,y); _ -> Nothing
+  where
+    cursor=case renderCursor d of V.Cursor x y -> Just (x,y); _ -> Nothing
+    clipboardSelection=case editableDialogField d of
+      Just (TextArea _ True b sel _ _) -> selectedText sel b
+      _ | dialog d==Nothing
+        , not (streamerMode d && (maybe False (Model.privateDocument d) (activeDocument d) ||
+            maybe False (privatePreparedWindow d) (activePluginWindow d)))
+        , (copied,[])<-runCommand Copy d {browserFrontend=False}
+        , fst (clipboardExport copied)/=fst (clipboardExport d) -> clipboard copied
+      _ -> ""
 
 assetsPacket :: Font -> Double -> Value
 assetsPacket font scale = object ["type" .= ("assets"::T.Text),"version" .= protocolVersion,"scale" .= scale,"menuCommands" .= map fst protocolMenuCommands,

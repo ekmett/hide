@@ -19,11 +19,13 @@ const context=vm.createContext({
  input:{addEventListener:(name,handler)=>inputHandlers.set(name,handler),value:'',setSelectionRange:()=>{},focus:()=>{}},
  navigator:{platform:'MacIntel'},HTMLButtonElement:Button,performance:{now:()=>0},
  sessionFrontend:false,ready:true,attachmentEpoch:1,peerAttachment:1,cursorEpoch:0,
+ detaching:false,WebSocket:{OPEN:1},socket:{readyState:1},
  frame:{bindingsActive:true,bindings:[],editorWindows:[{id:1,selected:true},{id:2,selected:false}]},
  canvas:{addEventListener:(name,handler)=>canvasHandlers.set(name,handler),getBoundingClientRect:()=>({left:0,top:0,width:80,height:25}),setPointerCapture:()=>{}},
  document:{addEventListener(){}},ResizeObserver:class{observe(){}},screen:{},resize:()=>{},
  cols:80,lines:25,leftDown:false,dirty:false,mouse:[-1,-1],setTimeout:callback=>timers.push(callback),
  scale:2,initialScale:2,tiles:new Map(),
+ status:{textContent:''},
  fullscreen:new Button(),clipboardAction:new Button(true),resourceAction:new Button(true),
  downloadAction:{focus(){focused=this;}},
  sidebarAccess:{contains:target=>target===context.sidebarAccess},dialogAccess:{contains:target=>target===context.dialogAccess||target===context.dialogChild},menuAccess:{contains:target=>target===context.menuAccess},sourceAccess:{contains:target=>target===context.sourceAccess},imageAccess:{contains:target=>target===context.imageAccess},dialogChild:{},clipboard:'selected',nativeCopies:[],send:packet=>packets.push(packet),command:name=>commands.push(name),
@@ -209,6 +211,30 @@ context.frame.bindings=[];context.frame.menuContributions[0].enabled=true;key('J
 context.frame.bindingsActive=false;key('v',{metaKey:true});assert.deepEqual(commands,['hide.edit.paste']);
 const exported={};handlers.get('copy')({preventDefault(){},clipboardData:{setData:(type,text)=>exported[type]=text}});
 assert.equal(exported['text/plain'],'selected');assert.equal(commands.at(-1),'hide.edit.copy'); // Browser Edit > Copy remains semantic.
+const cutReceipt='c'.repeat(48);
+context.frame.cutReceipt=cutReceipt;
+packets.length=0;commands.length=0;
+const cutEvent={isTrusted:true,preventDefault(){},clipboardData:{setData(type,text){
+ assert.equal(type,'text/plain');assert.equal(text,'selected');assert.equal(packets.length,0);
+}}};
+handlers.get('cut')(cutEvent);
+assert.deepEqual(packets.map(packet=>[packet.type,packet.receipt]),[['native-cut',cutReceipt]]);
+assert.equal(commands.length,0);assert.equal(context.nativeCopies.length,1); // Only Copy expects a system clipboard reply.
+packets.length=0;
+handlers.get('cut')({isTrusted:true,preventDefault(){}});
+handlers.get('cut')({isTrusted:true,preventDefault(){},clipboardData:{setData(){throw Error('clipboard denied');}}});
+assert.match(context.status.textContent,/could not copy/);
+const noClipboardWrite={isTrusted:true,preventDefault(){},clipboardData:{setData(){assert.fail('Unarmed Cut must leave the clipboard alone');}}};
+handlers.get('cut')({...noClipboardWrite,isTrusted:false});
+context.ready=false;
+handlers.get('cut')(noClipboardWrite);
+context.ready=true;
+context.socket.readyState=3;
+handlers.get('cut')(noClipboardWrite);
+context.socket.readyState=1;
+context.frame.cutReceipt=null;
+handlers.get('cut')(noClipboardWrite);
+assert.equal(packets.length,0);
 console.log('Browser configured-key, clipboard gesture, Option text and PTY ownership checks passed');
 
 // Replies after user activation expires must expose the production click fallback.
