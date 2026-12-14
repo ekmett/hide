@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE CPP, OverloadedStrings #-}
 -- |
 -- Module      : GuestAccessCheck
 -- Copyright   : (c) 2026 Edward Kmett
@@ -11,8 +11,10 @@
 module GuestAccessCheck (checks) where
 import EditorFixture (withEditorBodyFixture)
 import SourceWindowFixture (sourceFixtureBuffer)
+import Control.Exception (IOException,bracket,try)
 import Control.Monad (unless,forM_)
-import Data.Aeson (Value(Null),object,(.=),withObject,(.:))
+import Data.Aeson (Value(Null),eitherDecodeStrict',object,(.=),withObject,(.:))
+import qualified Data.ByteString as BS
 import Data.Aeson.Types (parseMaybe)
 import Hide.ControlMCP (controlTool)
 import qualified Data.Map.Strict as M
@@ -36,8 +38,17 @@ import Hide.Plugin.Command (withRegistry,registerCommand,CommandDef(..),Codec(..
 import qualified Data.Vector as Vec
 import Hide.Syntax (Style(..))
 
+import Hide.SessionServices (persistPrivateSettings,privateSettingsDirectory)
+import System.Directory (canonicalizePath,createDirectory,getTemporaryDirectory,listDirectory,removeFile,removePathForcibly)
+import System.FilePath ((</>))
+import System.IO (hClose,hPutStr,openBinaryTempFile,openTempFile)
+#ifndef mingw32_HOST_OS
+import System.Posix.Files (fileMode,getFileStatus,intersectFileModes)
+#endif
+
 checks :: IO ()
 checks=do
+  privateSettingsChecks
   let text="Session: provider-secret\nPublic transcript\nOther: private answer"
       hidden=Vec.fromList [(0,T.length "Session: provider-secret"),(T.length "Session: provider-secret\nPublic transcript\nOther: ",T.length text)]
       semantics=W.TextSemantics W.CopyText Nothing Vec.empty Vec.empty W.ReadableWindow hidden
@@ -45,6 +56,66 @@ checks=do
   body<-W.prepareSemanticTextWindow "Conversation" [(text,Plain)] semantics
     >>= either (error . T.unpack) pure
   withEditorBodyFixture "" body (addDocument Nothing (newBuffer "file") (initialDesktop (100,35))) checksWithBody
+
+privateSettingsChecks :: IO ()
+privateSettingsChecks=bracket temporary removePathForcibly $ \root->do
+  let target=root </> "agents.json"
+      staging=privateSettingsDirectory root
+      ordinary=root </> ".thc-settings-example"
+      nearby=(staging++"-docs") </> "notes.txt"
+      content=object ["environment" .= object ["TOKEN" .= ("private fixture"::T.Text)]]
+      desktop=(initialDesktop (80,25)) {guestPrivatePaths=[staging,target]}
+      check label ok=unless ok (error label)
+      readable path=do
+        let d=addDocument (Just (FileState path Nothing)) (newBuffer "fixture") desktop
+            ident=maybe (error "Missing settings document") sourceFixtureBuffer (activeWindow d)
+        pure (sanitizedBuffer d ident)
+  saved<-persistPrivateSettings target content
+  case saved of Left err->error (T.unpack err); Right ()->pure ()
+  check "private settings persist intact" . (==Right content) . eitherDecodeStrict' =<< BS.readFile target
+  check "successful private saves remove the stage file" . null =<< listDirectory staging
+#ifndef mingw32_HOST_OS
+  forM_ [staging,target] $ \path->do
+    mode<-fileMode <$> getFileStatus path
+    check "private settings and staging have no group or other permissions" (intersectFileModes mode 0o077==0)
+#endif
+
+  let blocked=root </> "blocked"
+  createDirectory blocked
+  let existing=blocked </> "preserved.txt"
+  writeFile existing "existing destination"
+  failed<-persistPrivateSettings blocked content
+  check "rename failure leaves the existing destination intact"
+    (case failed of Left _->True; Right ()->False)
+  check "rename failure preserves existing data" . (=="existing destination") =<< readFile existing
+  check "failed private saves remove the stage file" . null =<< listDirectory staging
+
+  writeFile ordinary "ordinary sibling"
+  createDirectory (staging++"-docs")
+  writeFile nearby "ordinary nearby file"
+  bracket (openBinaryTempFile staging ".thc-settings-")
+    (\(path,handle)->hClose handle >> removeFile path) $ \(path,handle)->do
+      hPutStr handle "private staged value"
+      canonical<-canonicalizePath path
+      check "guest path policy protects staged authority and its containing directory"
+        (protectedPath desktop canonical && protectedPathParent desktop staging)
+      result<-try (validateGuestEffects desktop [ReadPath canonical]) :: IO (Either IOException ())
+      check "guest reads cannot open a private stage file"
+        (case result of Left _->True; Right ()->False)
+      check "human-open staged content still has no guest buffer representation" . (==Nothing) =<< readable canonical
+  forM_ [ordinary,nearby] $ \path->do
+    canonical<-canonicalizePath path
+    check "staging protection keeps unrelated names guest-readable" (not (protectedPath desktop canonical))
+    validateGuestEffects desktop [ReadPath canonical]
+    check "ordinary file remains guest-readable" . (==Just "fixture") =<< readable canonical
+  where
+    temporary=do
+      directory<-getTemporaryDirectory
+      (path,handle)<-openTempFile directory "hide-private-settings-check"
+      hClose handle
+      removeFile path
+      createDirectory path
+      canonicalizePath path
 
 checksWithBody :: Desktop -> IO ()
 checksWithBody conversation=do

@@ -325,12 +325,15 @@ runEditor plugins args = do
         staged<-foldM stageScene withGit [scene | Scene scene<-flags]
         configPath<-permissionConfigPath
         localConfigPath<-projectConfigPath configBase
-        agentDirectory<-getXdgDirectory XdgConfig "thc-edit"
+        agentDirectory<-getXdgDirectory XdgConfig "thc-edit" >>= canonicalizePath
         endpoints<-maybe (pure []) (\sid -> do endpoint<-sessionEndpoint sid; pure [takeDirectory endpoint]) daemon
         sessionStore<-sessionStoreDirectory
-        privatePaths<-mapM canonicalizePath ([configPath,localConfigPath,sessionStore,
-          agentDirectory </> "agents.json",agentDirectory </> "agents.json.lock",agentDirectory </> "agent-session.json"]++endpoints)
-        protectedDesktop<-initializeSidebar sidebarHost staged {guestPrivatePaths=privatePaths}
+        let settingsPaths=map (agentDirectory </>) ["agents.json","agents.json.lock","agent-session.json"]
+        privatePaths<-mapM canonicalizePath ([configPath,localConfigPath,sessionStore]++settingsPaths++endpoints)
+        -- Protect the named leaves after an atomic save replaces a symlink.
+        -- Do not resolve the staging directory to a symlink target we refuse to use.
+        let settingsPrivacy=privateSettingsDirectory agentDirectory:settingsPaths++privatePaths
+        protectedDesktop<-initializeSidebar sidebarHost staged {guestPrivatePaths=settingsPrivacy}
         if Html `elem` flags then prepareTextPresentations protectedDesktop {buffers=M.map highlightDocument (buffers protectedDesktop)} >>= TIO.putStr . snapshotHtml
         else if Snapshot `elem` flags then prepareTextPresentations protectedDesktop {buffers=M.map highlightDocument (buffers protectedDesktop)} >>= TIO.putStr . snapshot
         else do

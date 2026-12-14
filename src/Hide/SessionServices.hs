@@ -17,7 +17,7 @@
 module Hide.SessionServices
   ( SessionServices, withSessionServices, sessionDirectory, sessionConsoles
   , sessionBuildJobs, sessionEffects, tickSessionServices, tickBuildPreparation
-  , withBuildAdmission, stopSessionBuild, buildTerminalLaunchPending, persist
+  , withBuildAdmission, stopSessionBuild, buildTerminalLaunchPending, persist, persistPrivateSettings, privateSettingsDirectory
   ) where
 
 import Control.Exception (IOException, bracket, try, onException, mask, mask_, evaluate)
@@ -48,6 +48,7 @@ import qualified Hide.Compilers as Compilers
 import qualified Hide.Build as B
 import qualified Hide.BuildJobs as Jobs
 import Hide.PackageSidebar (packageBuildManifestCurrent)
+import Hide.RemoteEndpoint (privateDirectory)
 import Hide.MCPPermissions (AdmittedBuild, reserveAdmittedBuild, stepAdmittedBuild, cancelAdmittedBuild)
 import Hide.Plugin.BufferHost (ContentVersion, captureVersion, versionCurrent)
 import Hide.Files (filePath)
@@ -129,14 +130,35 @@ tickSessionServices :: SessionServices -> Desktop -> IO Desktop
 tickSessionServices runtime@(SessionServices directory consoles jobs ref) d=
   pollShellLaunches runtime d >>= pollBuildSettings directory ref >>= pollCompilerMenu runtime >>= C.tickConsoles consoles >>= Jobs.tickBuildJobs jobs
 
--- Temp files start private; never persist environment overrides to the project.
+-- Temp files start with restrictive permissions and are renamed atomically.
 persist :: FilePath -> Value -> IO (Either Text ())
-persist path value = do
+persist path=persistFromDirectory ensureDirectory path
+  where
+    directory=takeDirectory path
+    ensureDirectory=createDirectoryIfMissing True directory >> pure directory
+
+-- | Reserve a single editor-owned staging subtree on the destination's
+-- filesystem. The editor registers this subtree in its guest path policy.
+privateSettingsDirectory :: FilePath -> FilePath
+privateSettingsDirectory directory=directory </> ".thc-private-settings"
+
+persistPrivateSettings :: FilePath -> Value -> IO (Either Text ())
+persistPrivateSettings path value=do
+  result<-persistFromDirectory ensureDirectory path value
+  pure (either (const (Left "Private settings are unavailable.")) Right result)
+  where
+    directory=privateSettingsDirectory (takeDirectory path)
+    ensureDirectory=privateDirectory directory >> pure directory
+
+persistFromDirectory :: IO FilePath -> FilePath -> Value -> IO (Either Text ())
+persistFromDirectory ensureDirectory path value=do
   result<-try $ do
-    createDirectoryIfMissing True (takeDirectory path)
-    bracket (openBinaryTempFile (takeDirectory path) ".thc-settings-")
-      (\(temporary,handle) -> ignore (hClose handle) >> ignore (removeFile temporary)) $ \(temporary,handle) -> do
-        BL.hPut handle (encode value); hClose handle; renameFile temporary path
+    directory<-ensureDirectory
+    bracket (openBinaryTempFile directory ".thc-settings-")
+      (\(temporary,handle) -> ignore (hClose handle) >> ignore (removeFile temporary)) $ \(temporary,handle)->do
+        BL.hPut handle (encode value)
+        hClose handle
+        renameFile temporary path
   pure (either (Left . T.pack . show) Right (result :: Either IOException ()))
   where ignore task=void (try task :: IO (Either IOException ()))
 

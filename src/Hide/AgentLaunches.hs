@@ -19,7 +19,7 @@ import qualified Data.Text as T
 import Hide.Plugin.ConversationSession (ProviderSelection(..),agentLaunchName)
 import Hide.Plugin.Provider
 import Hide.RemoteEndpoint (withSessionLock)
-import Hide.SessionServices (persist)
+import Hide.SessionServices (persistPrivateSettings)
 import System.Directory (createDirectoryIfMissing,pathIsSymbolicLink)
 import System.FilePath ((</>))
 import System.IO.Error (isDoesNotExistError)
@@ -105,7 +105,7 @@ updateAgentLaunches directory active editing expected selection=do
         Right current->case applySelection current of
           Left err->pure (Left (LaunchUpdateRejected err current))
           Right updated->do
-            saved<-persist (directory </> "agents.json") (object ["selected" .= selectedLaunchName updated,
+            saved<-persistPrivateSettings (directory </> "agents.json") (object ["selected" .= selectedLaunchName updated,
               "launches" .= M.map launchValue (namedLaunches updated)])
             pure (either (const (Left (LaunchUpdateRejected "Could not save agent launch settings." current))) (const (Right updated)) saved)
   pure $ case outcome of

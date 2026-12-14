@@ -25,7 +25,7 @@ module Hide.Conversation (ConversationState, conversationAgents, captureAgentSet
 import Hide.Sidebar
 import Hide.ConversationBody
 import Hide.AgentLaunches
-import Hide.SessionServices (persist)
+import Hide.SessionServices (persistPrivateSettings)
 import Prelude hiding (reads)
 import Control.DeepSeq (force)
 import qualified Hide.Plugin.AgentSettings as Settings
@@ -1025,7 +1025,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
             writeIORef ref adopted {connection=Just driver,session=Just sid,project=root,promptPreparation=Nothing,
               retainedPrimaryBody=Nothing,deliveredContext=Nothing,agentCapabilities=caps,lastAgentSync=Nothing,
               lastSession=Just (provider s,root,sid)}
-            saved<-persist (resumeRecordPath s) (object ["provider" .= launchValue (provider s),"cwd" .= root,"sessionId" .= sid])
+            saved<-persistPrivateSettings (resumeRecordPath s) (object ["provider" .= launchValue (provider s),"cwd" .= root,"sessionId" .= sid])
             syncConversationAgent runtime
             sendQueued runtime d {agentSettings=publicAgentSettings caps,agentSteering=False,
               status=either ("Session opened; could not save ID: "<>) (const "Conversation ready.") saved}
