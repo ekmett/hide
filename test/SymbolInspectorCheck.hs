@@ -190,8 +190,29 @@ agentChecks world check position=do
   check ("discovery says whether a position is eligible without contacting HLS "++show discovered) (path ["position","eligible"] discovered==Bool True && path ["position","symbol"] discovered==String "area")
   summary<-call world "agent" (inspectArgs world position) >>= rightOf "inspect"
   check "the report names the symbol and its source" (path ["report","symbol"] summary==String "area" && textOf (path ["report","path"] summary)/="" && path ["view"] summary==String "hide.symbol.summary")
-  check "hover text is the type the server returned" ("area :: Int → Int" `T.isInfixOf` T.unwords (map (textOf . field "detail") (items summary)))
-  check "all three relations are available" (all (\key->field "status" (path ["report",key] summary)==String "available") ["hover","definitions","references"])
+  let rows=items summary
+      details=T.unwords (map (textOf . field "detail") rows)
+      typeDetail=T.unwords [textOf (field "detail" row) | row<-rows,field "label" row==String "Type"]
+      relations=["hover","definitions","references"]
+      relation key=
+        let outcome=path ["report",key] summary
+            message=textOf (field "message" outcome)
+        in T.unpack key++"="++case field "status" outcome of
+          String "available"->"available"
+          String "empty"->"empty"
+          String "unavailable"
+            | "Initialization timed out" `T.isInfixOf` message -> "initialization timed out"
+            | message=="HLS request timed out" -> "request timed out"
+            | otherwise -> "unavailable"
+          _->"missing status"
+      -- Transport errors can contain paths and server stderr. Print only fixed
+      -- classifications and the shape of the rendered Type detail.
+      receipt=unwords (map relation relations)
+        ++" Type detail length="++show (T.length typeDetail)
+        ++" ASCII signature="++show ("area :: Int -> Int" `T.isInfixOf` typeDetail)
+  check ("hover text is the type the server returned ("++receipt++")") ("area :: Int → Int" `T.isInfixOf` details)
+  check ("all three relations are available ("++receipt++")")
+    (all (\key->field "status" (path ["report",key] summary)==String "available") relations)
   check "views are discoverable from a page" (map (textOf . field "id") (case field "views" summary of Array xs->V.toList xs; _->[])==["hide.symbol.summary","hide.symbol.definitions","hide.symbol.references"])
   definitions<-call world "agent" (object ["action" .= ("view"::Text),"page" .= pageToken summary,"view" .= ("hide.symbol.definitions"::Text)]) >>= rightOf "definitions view"
   check "the definition is the line in Lib.hs" (labelsOf definitions==["Lib.hs:2:1"] && any (T.isInfixOf "area :: Int -> Int" . textOf . field "detail") (items definitions))
