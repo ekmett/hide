@@ -511,11 +511,24 @@ richBreakpointFixtureChecks=bracket (fixture "rich-breakpoints") cleanup $ \(por
     (field "condition" (row 1 orderedStatus)==Just ("ORDER_NEW"::T.Text) &&
      (field "result" (row 1 orderedStatus) >>= field "line")==Just (202::Int))
   (restored,_)<-tool "debug_configure_breakpoints" ["generation" .= epoch,"bufferId" .= bid,"breakpoints" .= [rich "counter > 1"]] ordered
-  (replaced,_)<-tool "debug_set_breakpoints" ["generation" .= epoch,"bufferId" .= bid,"lines" .= ([1,2]::[Int])] restored
-  changed<-send "breakpoint" [] (moveTo False 4 replaced)
+  (replaced,replacedStatus)<-tool "debug_set_breakpoints" ["generation" .= epoch,"bufferId" .= bid,"lines" .= ([1,2]::[Int])] restored
+  let positioned=moveTo False 4 replaced
+  changed<-send "breakpoint" [] positioned
   ordinary<-current changed
-  check "integer replacement and ordinary toggle retain rich metadata"
-    (length (points ordinary)==1 && field "condition" (row 1 ordinary)==Just ("counter > 1"::T.Text))
+  let retainsCondition point=field "condition" point==Just ("counter > 1"::T.Text)
+      observed value=(length rows,[(field "line" point::Maybe Int,field "enabled" point::Maybe Bool,retainsCondition point) | point<-take 4 rows])
+        where rows=points value
+      clickedRow=do
+        window<-activeWindow positioned
+        doc<-activeDocument positioned
+        pure (1+fst (bufferLineColumn (documentBuffer doc) (caret (selection window))))
+  check ("integer replacement and ordinary toggle retain rich metadata "++show
+    ( ("expected buffer active",(activeWindow positioned >>= bufferId)==Just bid)
+    , ("toggle row",clickedRow)
+    , ("toggle removed breakpoint",status changed=="Breakpoint removed.")
+    , ("replacement rows",observed replacedStatus)
+    , ("rows after toggle",observed ordinary)))
+    (case points ordinary of [point]->field "line" point==Just (1::Int) && retainsCondition point; _->False)
   disabled<-send "breakpoint" [] (moveTo False 0 changed)
   disabledStatus<-current disabled
   check "rich toggle disables without erasing metadata" (field "enabled" (row 1 disabledStatus)==Just False && field "pending" (row 1 disabledStatus)==Just True && field "logMessage" (row 1 disabledStatus)==Just ("counter={counter}"::T.Text))
