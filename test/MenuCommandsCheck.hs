@@ -48,15 +48,23 @@ import Hide.RemoteWindow
 import Hide.Window (nativeCommands, nativeCommandsFor, nativeMenuEventFor, nativeMenuShortcut)
 
 checks :: IO ()
-checks=bracket (lookupEnv "hide_datadir") (maybe (unsetEnv "hide_datadir") (setEnv "hide_datadir")) $ \_->do
-  getCurrentDirectory >>= setEnv "hide_datadir"
-  runChecks
+checks=do
+  configured<-lookupEnv "hide_datadir"
+  case configured of
+    Just directory->runChecks directory
+    Nothing->do
+      directory<-getCurrentDirectory
+      withDataDirectory directory (runChecks directory)
   helpSearchChecks
+
+withDataDirectory :: FilePath -> IO a -> IO a
+withDataDirectory directory action=
+  bracket (lookupEnv "hide_datadir" <* setEnv "hide_datadir" directory)
+    (maybe (unsetEnv "hide_datadir") (setEnv "hide_datadir")) (const action)
 
 helpSearchChecks :: IO ()
 helpSearchChecks=bracket temporary removePathForcibly $ \directory->
-  bracket (lookupEnv "hide_datadir" <* setEnv "hide_datadir" directory)
-    (maybe (unsetEnv "hide_datadir") (setEnv "hide_datadir")) $ \_->do
+  withDataDirectory directory $ do
     createDirectory (directory </> "docs")
     let query="needle [literal](https://example.test)"
         original=directory </> "docs" </> "contents.md"
@@ -154,8 +162,8 @@ helpSearchChecks=bracket temporary removePathForcibly $ \directory->
             check "guest cannot restore private search results through Help Back" (not guestBack)
           _->error "Help search result could not be opened by keyboard"
 
-runChecks :: IO ()
-runChecks=withDocsCommands $ \docs->withRegistry $ \registry->withMenuCommands docs $ \host->do
+runChecks :: FilePath -> IO ()
+runChecks dataDirectory=withDocsCommands $ \docs->withRegistry $ \registry->withMenuCommands docs $ \host->do
   runtimeLifecycleChecks docs
   extension<-either (error . show) pure =<< registerExtension registry (menuContributions host)
     (\context text->fmap PreparedDocument (prepareMarkdown (invocationColumns context) "/tmp/README.md" "" text))
@@ -212,8 +220,8 @@ runChecks=withDocsCommands $ \docs->withRegistry $ \registry->withMenuCommands d
   let (fromF1,effects)=handleEvent (V.EvKey (V.KFun 1) []) initial
   check "F1 resolves live contributed Help lifetime" (effects==[InvokeMenu helpRef Plugin.HumanMenu Nothing])
   help<-run fromF1 effects
-  guidePath<-canonicalizePath ("docs" </> "README.md")
-  installPath<-canonicalizePath ("docs" </> "install.md")
+  guidePath<-canonicalizePath (dataDirectory </> "docs" </> "README.md")
+  installPath<-canonicalizePath (dataDirectory </> "docs" </> "install.md")
   let shownGuide d=maybe False ((==Just guidePath).documentMarkdownPath) (activeDocument d)
       foldText=case (activeWindow help,activeDocument help) of
         (Just w,Just doc)->T.unlines

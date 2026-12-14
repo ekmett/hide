@@ -101,13 +101,16 @@ maxFileBytes :: Int
 maxFileBytes=1048576
 
 -- | Open a checked search hit through the same confined reader as the tools.
-readEditorDocument :: FilePath -> FilePath -> IO (Either Text Text)
+readEditorDocument :: FilePath -> FilePath -> IO (Either Text (FilePath,Text))
 readEditorDocument root path=case readArguments "editor" path 1 1 of
   Left err->pure (Left err)
-  Right checked->fmap snd <$> readDocument root (readPath checked)
+  Right checked->fmap (\(absolute,_,text)->(absolute,text)) <$> readDocumentAt root (readPath checked)
 
 readDocument :: FilePath -> FilePath -> IO (Either Text (Int,Text))
-readDocument root path=do
+readDocument root path=fmap (\(_,size,text)->(size,text)) <$> readDocumentAt root path
+
+readDocumentAt :: FilePath -> FilePath -> IO (Either Text (FilePath,Int,Text))
+readDocumentAt root path=do
   result<-tryIOError $ do
     absolute<-resolveDoc root path
 #ifndef mingw32_HOST_OS
@@ -122,7 +125,7 @@ readDocument root path=do
       Just content | BS.length content>maxFileBytes -> ioError (userError "Document exceeds the 1 MiB file limit.")
       Just content -> case TE.decodeUtf8' content of
         Left _ -> ioError (userError "Document is not valid UTF-8.")
-        Right text -> pure (BS.length content,text)
+        Right text -> pure (absolute,BS.length content,text)
   pure (either (Left . T.pack . show) Right result)
 
 -- Limit directory visits, nesting and indexed files. A truncated index is

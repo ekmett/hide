@@ -131,8 +131,8 @@ prepareLink stream columns directory origin target=do
                 Just hit<-decodePath (drop 1 (uriFragment uri)) >>= parseHelpHit . T.pack->
                   pure (file,hit)
               _->ioError (userError "Invalid documentation link")
-            text<-readEditorDocument root relative >>= either (const (ioError (userError "Invalid documentation target"))) pure
-            prepareMarkdownAt columns (root </> relative) text (helpHitRow text hit)
+            (path,text)<-readEditorDocument root relative >>= either (const (ioError (userError "Invalid documentation target"))) pure
+            prepareMarkdownAt columns path text (helpHitRow text hit)
         | validWebURL target=external (object ["type" .= ("open-resource"::Text),"url" .= target])
         | otherwise=do
           (path,fragment)<-localTarget

@@ -3,10 +3,10 @@ SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0 -->
 
 # An in-process Haskell agent provider
 
-[ExampleProvider.hs](../../packages/hide-agent-api/example/ExampleProvider.hs)
+[ExampleProvider.hs](https://github.com/ekmett/hide/blob/main/packages/hide-agent-api/example/ExampleProvider.hs)
 implements `StartAgentProvider` using the public `hide-agent-api`. It replies
 with fixed text and uses no credentials, network, subprocess or editor binaries.
-Its [test host](../../packages/hide-agent-api/example/Main.hs) acquires the
+Its [test host](https://github.com/ekmett/hide/blob/main/packages/hide-agent-api/example/Main.hs) acquires the
 driver, submits one prompt, and checks the transcript callback, the retained
 terminal result and rejection of expired submissions. It also resumes the
 example session and checks its separate history callback.
