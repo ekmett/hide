@@ -1168,16 +1168,37 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
                   (retired,cleared)<-retireProviderResources runtime "Agent configuration changed." cancelled
                   writeIORef ref (remember retired) {provider=launch,connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired)}
                   pure cleared {agentSteering=False,agentSettings=[],agentContextUsage=Nothing,status=notice}
-    Just (Configuring control worker)->poll worker >>= \ready->case ready of
-      Nothing->pure d
-      Just result->do
-        modifyIORef' ref (\state->state {promptPreparation=Nothing})
-        case either (const (Left "Configuration interrupted.")) id result of
-          Left err->AR.rejectPrimaryControl err control >> pure d {status=err}
-          Right caps->do
-            modifyIORef' ref (\state->state {agentCapabilities=caps})
-            case control of AR.ConfigurePrimary _ _ _ reply->void (tryPutMVar reply (Right caps)); _->pure ()
-            pure d {agentSettings=publicAgentSettings caps,contextMenu=Nothing,status="Conversation settings updated."}
+    Just (Configuring control worker)->do
+      current<-AR.primaryControlCurrent agents control (connectionIdentity s) (session s)
+      ready<-poll worker
+      if not current then mask_ $ do
+        AR.rejectPrimaryControl "Agent control cancelled." control
+        reaper<-case ready of
+          Nothing->do
+            cleanup<-async (cancel worker)
+            pure [(1,cleanup)]
+          Just _->pure []
+        modifyIORef' ref (\state->state {promptPreparation=Nothing,
+          retiringRequests=retiringRequests state++reaper})
+        pure (cancelledConfiguration d)
+      else case ready of
+        Nothing->pure d
+        Just result->do
+          modifyIORef' ref (\state->state {promptPreparation=Nothing})
+          let outcome=either (const (Left "Configuration interrupted.")) id result
+          accepted<-case control of
+            AR.ConfigurePrimary _ _ _ reply->tryPutMVar reply outcome
+            _->pure False
+          if not accepted then pure (cancelledConfiguration d) else case outcome of
+            Left err->pure d {status=err}
+            Right caps->do
+              modifyIORef' ref (\state->state {agentCapabilities=caps})
+              pure d {agentSettings=publicAgentSettings caps,contextMenu=Nothing,status="Conversation settings updated."}
+
+cancelledConfiguration :: Desktop -> Desktop
+cancelledConfiguration d
+  | status d=="Updating conversation settings..."=d {status="Conversation settings cancelled."}
+  | otherwise=d
 
 -- Sample before draining the mailbox. A ready receipt implies the provider has
 -- published all preceding content. The drain can retire this acquisition, so
@@ -2329,7 +2350,7 @@ drainConversationAgents runtime@(ConversationState _ ref _ agents) d=do
               pure painted {agentQueued=queryCount "" queries,status="Query queued."}
             else submitPrimaryPrompt runtime admitted (Just control) text (False,False,False) desktop
         AR.ConfigurePrimary _ _ settings _
-          | not (busy state),Just driver<-connection state->mask_ $ do
+          | not (busy state),null (retiringRequests state),Just driver<-connection state->mask_ $ do
               worker<-async (AH.driverConfigure driver settings)
               modifyIORef' ref (\s->s {promptPreparation=Just (Configuring control worker)})
               pure desktop {status="Updating conversation settings...",agentReplying=True}

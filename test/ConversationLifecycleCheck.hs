@@ -2,7 +2,7 @@
 {-# LANGUAGE CPP, OverloadedStrings #-}
 -- | Resume sidecar, acquisition queue, and launch catalogue integration checks.
 module ConversationLifecycleCheck
-  ( resumePersistenceChecks, disconnectedQueueChecks, launchCatalogueChecks, namedLaunchChecks
+  ( resumePersistenceChecks, disconnectedQueueChecks, launchCatalogueChecks, namedLaunchChecks, configurationCancellationChecks
   ) where
 
 import AgentHubCheck (completedTurn,emptyTurnResult)
@@ -12,7 +12,7 @@ import Control.Concurrent.Async (wait,withAsync)
 import Control.Concurrent.MVar (newEmptyMVar,putMVar,takeMVar,tryPutMVar,tryReadMVar)
 import qualified Control.Concurrent.STM as STM
 import Control.Exception (bracket,finally)
-import Control.Monad (unless,void)
+import Control.Monad (forM_,unless,void,when)
 import Data.Aeson (decodeStrict',encode,object,(.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -48,6 +48,58 @@ import System.Directory (createFileLink)
 import System.Posix.Files (createNamedPipe)
 #endif
 import System.Timeout (timeout)
+
+configurationCancellationChecks :: IO ()
+configurationCancellationChecks=bracket temporary removePathForcibly $ \root->
+  scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
+  scoped "XDG_DATA_HOME" (Just (root </> "data")) $
+  scoped "THC_EDIT_SESSION" Nothing $
+  C.withConsoles $ \consoles->forM_ [True,False] $ \finishFirst->do
+    owner<-newEmptyMVar
+    entered<-newEmptyMVar
+    release<-newEmptyMVar
+    ended<-newEmptyMVar
+    let caps model=AH.Capabilities False False False
+          [AH.ConfigChoice "model" "model" model [("old","Old"),("requested","Requested"),("verified","Verified")]]
+        acquire _ identity _ _ _ _ request emit=do
+          let directory=AH.spawnDirectory (AH.startSpec request)
+          putMVar owner (identity,directory,emit)
+          pure (Right (AH.AgentDriver directory "configuration" (caps "old")
+            (\_->(putMVar entered () >> takeMVar release >> pure (Right (caps "requested"))) `finally` putMVar ended ())
+            (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult)))
+            (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))))
+        await label action=timeout 5000000 action >>= maybe (error label) pure
+        untilTick runtime predicate d=do
+          next<-Conversation.tickConversation runtime d
+          if predicate next then pure next else threadDelay 1000 >> untilTick runtime predicate next
+    withConversationAt (Just acquire) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
+      let desktop=(initialDesktop (80,25)) {defaultDirectory=Just root}
+      opening<-sessionMenuAction runtime AgentNew Nothing desktop
+      opened<-await "configuration fixture provider didn't open" $
+        untilTick runtime ((==["old"]) . map settingCurrent . agentSettings) opening
+      (identity,directory,emit)<-await "configuration provider identity" (takeMVar owner)
+      let agents=conversationAgents runtime
+          cancelBeforePublication=AR.primaryCancellationAction agents directory (Just identity) "configuration" Nothing
+          exercise d=withAsync (AH.configureAgent (AR.agentHub agents) (AR.primaryAgent agents) "model" "requested") $ \configure->do
+            configuring<-await "configuration was not admitted" $
+              untilTick runtime ((=="Updating conversation settings...") . status) d
+            await "configuration worker did not start" (takeMVar entered)
+            when finishFirst $ putMVar release () >> await "configuration worker did not finish" (takeMVar ended)
+            -- The idle cancellation action can resolve its control reply
+            -- independently of the editor's next tick.
+            cancelBeforePublication
+            result<-await "cancelled configuration reply did not settle" (wait configure)
+            check "cancelled configuration did not acknowledge success" (either (const True) (const False) result)
+            emit (ProviderAgent.ProviderCapabilities (caps "verified"))
+            retired<-await "editor did not drop the cancelled configuration" $
+              untilTick runtime (not . agentReplying) configuring
+            unless finishFirst (await "editor did not cancel the configuration worker" (takeMVar ended))
+            check "verified settings survive cancelled configuration adoption"
+              (map settingCurrent (agentSettings retired)==["verified"] && status retired=="Conversation settings cancelled.")
+      exercise opened
+  where
+    scoped name value action=bracket (lookupEnv name <* put value) put (const action)
+      where put=maybe (unsetEnv name) (setEnv name)
 
 retryLaunch :: Session.ConversationOperationTarget receipt -> Maybe Provider.ProviderLaunch
 retryLaunch target=(\(_,_,launch)->launch) <$> Session.operationProviderRetry target
