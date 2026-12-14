@@ -233,7 +233,11 @@ checks=bracket temporary removePathForcibly $ \root -> do
   finalContentGate<-newIORef Nothing
   publicationFailure<-newIORef False
   primaryOutputChars<-newIORef 0
-  let primaryEmit ProviderClosed=readIORef publicationFailure >>= \failed->when failed (ioError (userError "closed publication failed"))
+  primaryClosed<-newIORef False
+  let primaryEmit ProviderClosed=do
+        writeIORef primaryClosed True
+        failed<-readIORef publicationFailure
+        when failed (ioError (userError "closed publication failed"))
       primaryEmit event=emit event
       content _ (ProviderMessage _ "private-")=do
         failed<-readIORef publicationFailure
@@ -248,6 +252,21 @@ checks=bracket temporary removePathForcibly $ \root -> do
     launch {A.environment=("STEER","yes"):A.environment launch} [] ""
     (ProviderHost denyPermission Nothing Nothing (Just content) Nothing) request primaryEmit >>= right "primary provider"
   bracket (pure primary) driverStop $ \running->do
+    beforeErrors<-length <$> logs
+    forM_ [("prompt-auth-required","ACP sign-in required. Sign in on the editor host, then retry."),
+           ("prompt-method-missing","ACP provider does not support session/prompt."),
+           ("prompt-other-error","ACP request failed.")] $ \(message,expected)->do
+      receipt<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
+        turn<-newProviderTurnId
+        driverDeliver running turn (prompt message) [] submission >>= right "failed prompt admission"
+      settled<-timeout 2000000 (awaitProviderReply (providerTurnReply receipt))
+      check "established prompt exposes only its code-based error" (settled==Just (Left expected))
+      check "failed prompt retains its exact terminal result" . (==Just (Left expected)) =<< pollProviderReply (providerTurnReply receipt)
+    check "prompt errors do not disconnect the provider" . not =<< readIORef primaryClosed
+    _<-deliver running (prompt "ordinary") >>= right "next prompt after an explicit RPC failure"
+    handled<-drop beforeErrors <$> logs
+    check "failed prompts are never resent or reconnected"
+      (mapMaybe (field "method") handled==replicate 4 ("session/prompt"::T.Text))
     earlier<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
       turn<-newProviderTurnId
       driverDeliver running turn (HubMessage 2 Human (T.replicate 70000 "x") True) [] submission >>= right "large primary prompt admission"
@@ -575,6 +594,9 @@ fixture=unlines
   , " elif method=='session/prompt':"
   , "  active=i; text=p['prompt'][-1]['text']"
   , "  if 'disconnect' in text: sys.exit(0)"
+  , "  elif text in ['prompt-auth-required','prompt-method-missing','prompt-other-error']:"
+  , "   code={'prompt-auth-required':-32000,'prompt-method-missing':-32601,'prompt-other-error':-32603}[text]"
+  , "   send({'id':i,'error':{'code':code,'message':'private provider diagnostic','data':{'token':'private auth token'}}})"
   , "  elif 'stall' in text: pass"
   , "  elif 'permission' in text: send({'id':'permission','method':'session/request_permission','params':{'sessionId':sid,'toolCall':{'title':'Write file','rawInput':{'path':'/proposed.txt','sessionId':sid,'servers':servers}},'options':[{'optionId':'allow-once','name':'Allow once','kind':'allow_once'},{'optionId':'reject','name':'Reject','kind':'reject_once'}]}})"
   , "  elif 'configuration' in text:"

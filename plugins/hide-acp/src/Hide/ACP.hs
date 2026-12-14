@@ -181,7 +181,7 @@ requestPrepared :: PreparedRequest -> STM Bool -> IO (Either Text (Maybe Int))
 requestPrepared (PreparedRequest client ident (PreparedResponse size body)) current=do
   admitted<-atomically $ modifyState (state client) $ \s->do
     let problem=case failure s of
-          Just reason->Just reason
+          Just _->Just "ACP provider disconnected before the request could be sent."
           Nothing | size>frameLimit || outgoingBytes s+size>queueLimit || IS.size (pending s)>=1024->Just "ACP: outgoing request queue exceeded limit"
                   | otherwise->Nothing
     case problem of

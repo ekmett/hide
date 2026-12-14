@@ -303,6 +303,16 @@ safely action=do
 field :: FromJSON a => Key -> Value -> Maybe a
 field key=parseMaybe (withObject "ACP field" (.: key))
 
+-- Only protocol codes influence public diagnostics. A provider can put secrets
+-- or arbitrary text in its JSON-RPC error message and data.
+publicRPCFailure :: Text -> Value -> Text
+publicRPCFailure method value=case field "code" value :: Maybe Int of
+  Just (-32000)
+    | method=="session/prompt"->"ACP sign-in required. Sign in on the editor host, then retry."
+    | otherwise->"ACP provider requires authentication. Sign in using the agent's own tools on the host running Hide, then retry."
+  Just (-32601)->"ACP provider does not support "<>method<>"."
+  _->"ACP request failed."
+
 rpc :: Runtime -> Maybe Int -> Text -> Value -> IO (Either Text Value)
 rpc runtime=rpcWithReplay runtime Nothing
 
@@ -467,7 +477,10 @@ steerBlocks runtime sid supported turn blocks submission=safely $ do
     Right "injected"->pure ()
     Right "promptRequired"->raise "The turn finished before steering; the draft was kept. Use Enter to send it."
     Right "failed"->raise "The provider rejected steering; the draft was kept."
-    _->close runtime >> raise "Steering ownership could not be confirmed; the provider was stopped. The draft was kept; inspect history before resending."
+    _->do
+      close runtime
+      let prefix=either (<> " ") (const "") result
+      raise (prefix<>"Steering ownership could not be confirmed; the provider was stopped. The draft was kept; inspect history before resending.")
 
 withRequestPrepared :: Runtime -> ProviderTurnId -> ProviderSubmission -> Text -> Value -> IO (Either Text Value)
 withRequestPrepared runtime turn submission method args=mask $ \restore->do
@@ -553,7 +566,7 @@ pump runtime=do
       forM_ (M.toList tails) (\(kind,text)->emitChunk runtime kind text False)
       TurnOutput _ chunks truncated<-atomicModifyIORef' (output runtime) (\retained->(emptyTurnOutput,retained))
       case result of
-        Left _->pure (Left "ACP request failed.")
+        Left rpcFailure->Left <$> evaluate (force (publicRPCFailure "session/prompt" rpcFailure))
         Right response->do
           keys<-privateKeys runtime
           let redact original=foldr (\key->T.replace key "[private]") original keys
@@ -577,10 +590,7 @@ pump runtime=do
           _->pure ()
         _->pure ()
       completed<-case result of
-        Left rpcFailure
-          | openingSession && field "code" rpcFailure==Just (-32000::Int)->
-              pure (Left "ACP provider requires authentication. Sign in using the agent's own tools on the host running Hide, then retry.")
-          | otherwise->pure (Left "ACP request failed.")
+        Left rpcFailure->pure (Left (publicRPCFailure method rpcFailure))
         Right response | method=="session/set_config_option"->Right <$> case response of
           -- Snapshot the configuration before waking the waiter. A provider
           -- can send the authoritative options in an update before its ack.

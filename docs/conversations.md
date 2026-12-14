@@ -97,9 +97,11 @@ and type in the draft at the bottom. For a first query, open a source file and
 try “Read the open buffer for Main.hs and summarize what it does,” using the
 filename you opened. Press **Enter** (Return on Mac) to send with the default
 Query setting. The first query starts the provider and opens an ACP session.
-If it fails to launch, check the executable and `PATH` on the editor host. If
-the provider reports an authentication error, sign in with its tools on that
-host and retry.
+If it fails to launch, check the executable and `PATH` on the editor host.
+If startup or a later query reports that sign-in is required, sign in with the
+provider's tools on that host, then resend the query yourself. If the adapter
+reports an unsupported ACP request, check that the launch uses the provider's ACP
+command and that the provider supports the operation you requested.
 
 **Tools > Conversation** focuses the existing conversation
 without repainting its history or replacing its draft. Your messages

@@ -94,6 +94,10 @@ checks = bracket temporary removePathForcibly $ \root -> do
   bracket start stopClient $ \client -> do
     ended <- waitEvents client (any isDisconnect)
     check "stderr is drained and bounded" (any (\e -> case e of Disconnected message -> "last diagnostic" `T.isInfixOf` message && T.length message < 4500; _ -> False) ended)
+    prepared<-prepareRequest client "after-disconnect" Null
+    denied<-requestPrepared prepared (pure True)
+    check "disconnected send admission keeps the diagnostic tail private"
+      (denied==Left "ACP provider disconnected before the request could be sent.")
     check "uncooperative process stops" . (== Just ()) =<< timeout 2000000 (stopClient client)
   pids <- words <$> readFile (root </> "pids")
   forM_ pids $ \pid -> do
