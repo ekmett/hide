@@ -11,7 +11,7 @@
 module AgentIntegrationCheck (checks, fixture) where
 
 import AgentHubCheck (completedTurn,emptyTurnResult)
-import Hide.Plugin.Agent (ProviderEndpoint(..))
+import Hide.Plugin.Agent (ProviderEndpoint(..),ProviderHost(..),ProviderKind(..))
 import qualified Hide.Plugin.Provider as Provider
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Session as ProviderPlugin
@@ -138,10 +138,21 @@ checks=bracket temporary removePathForcibly $ \root ->
     record<-newSessionRecord Nothing ["--",root]
     rememberSession record
     granted<-newIORef []
+    disconnectPrimary<-newIORef (pure ())
+    childPermissionReply<-newIORef Nothing
     let observe acquire kind owner launch endpoints context host request emit=do
           let tokens=[T.pack value | server<-endpoints,(name,value)<-Provider.environment (endpointLaunch server),name=="THC_EDIT_MCP_TOKEN"]
           modifyIORef' granted (++tokens)
-          acquire kind owner launch endpoints context host request emit
+          case kind of
+            PrimaryProvider->do
+              writeIORef disconnectPrimary (emit AH.ProviderClosed)
+              acquire kind owner launch endpoints context host request emit
+            ChildProvider->
+              let trackPermission permission=do
+                    reply<-providerPermission host permission
+                    writeIORef childPermissionReply (Just reply)
+                    pure reply
+              in acquire kind owner launch endpoints context host {providerPermission=trackPermission} request emit
     environment "THC_EDIT_SESSION" (Just (sessionId record)) $ C.withConsoles $ \consoles ->
       withConversationAt (observe <$> ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \conversation -> withTextPresentation $ \presentation->do
       let agents=conversationAgents conversation
@@ -453,8 +464,28 @@ checks=bracket temporary removePathForcibly $ \root ->
          all (not . T.isInfixOf "unsent secret answer" . (\target->bodyText target questionCheckpoint)) (M.keys (conversationViews questionCheckpoint)))
       returnedQuestion<-ui "show" [] hiddenQuestion
       ensure "switching preserves the live primary answer without sending it" (maybe False ((=="unsent secret answer").contents.questionBuffer) (chatQuestion returnedQuestion))
+      -- The human-owned child survives an explicit end of the primary's
+      -- subtree. Its original approval must still belong to that child.
+      writeIORef childPermissionReply Nothing
+      _<-AH.sendAgent hub AH.Human child "permission" >>= right
+      deciding<-testUntil "independent child approval before primary disconnect"
+        (pure . maybe False (T.isPrefixOf "Agent permission:" . dialogTitle) . dialog) returnedQuestion
+      approvalDialog<-maybe (fail "Missing child approval dialog") pure (dialog deciding)
+      reply<-readIORef childPermissionReply >>= maybe (fail "Missing child approval reply") pure
+      readIORef disconnectPrimary >>= id
+      disconnected<-tickBody presentation conversation deciding
+      pendingAfterDisconnect<-Provider.pollProviderReply reply
+      ensure "primary disconnect keeps the exact child approval and unresolved reply"
+        (status disconnected=="Agent disconnected." && dialog disconnected==Just approvalDialog && pendingAfterDisconnect==Nothing)
       _<-AH.endAgent hub AH.Human primary >>= right
-      _<-tickBody presentation conversation finished
+      ended<-tickBody presentation conversation disconnected
+      pendingAfterEnd<-Provider.pollProviderReply reply
+      ensure "ending the primary leaves the exact child approval pending"
+        (status ended=="Agent session ended." && dialog ended==Just approvalDialog && pendingAfterEnd==Nothing)
+      let (approved,effects)=submitDialog 0 approvalDialog ended
+      _<-apply approved effects
+      chosen<-Provider.pollProviderReply reply
+      ensure "the preserved child dialog can submit its original option" (chosen==Just (Right (Just "yes")))
       invalid<-AH.statusAgent hub (AH.Agent primary) primary
       ensure "ended primary loses orchestration authority" (case invalid of Left _->True; _->False)
     C.withConsoles $ \consoles->withConversationAt (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) Nothing (Just ConversationInput.childInput) consoles root $ \conversation->withTextPresentation $ \presentation->do

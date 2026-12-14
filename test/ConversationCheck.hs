@@ -54,7 +54,7 @@ import qualified Data.Set as S
 import Data.Maybe (mapMaybe, fromMaybe, listToMaybe, isJust)
 import Data.Time (UTCTime(..), fromGregorian, secondsToDiffTime, minutesToTimeZone, addUTCTime)
 import Data.List (find,findIndex,mapAccumL)
-import Data.IORef (newIORef,writeIORef,readIORef,modifyIORef')
+import Data.IORef (newIORef,writeIORef,readIORef,modifyIORef',atomicModifyIORef')
 import GHC.Conc (getAllocationCounter)
 import GHC.Stack (HasCallStack,callStack,prettyCallStack)
 import qualified Data.Text as T
@@ -845,8 +845,12 @@ resumePreservationChecks=withTextPresentation $ \presentation->
   scoped "XDG_DATA_HOME" (Just (root </> "data")) $
   scoped "THC_EDIT_SESSION" Nothing $ do
     entered<-newEmptyMVar
-    release<-newEmptyMVar
+    freshStarts<-newIORef (0::Int)
     let caps=AH.Capabilities False True False []
+        gate late=do
+          release<-newEmptyMVar
+          putMVar entered (late,putMVar release ())
+          takeMVar release
         toolUpdate call=ProviderAgent.ProviderTool (object ["toolCallId" .= (call::T.Text)])
         acquire _ _ _ _ _ host request emit=do
           let startId=AH.startResume request
@@ -859,13 +863,21 @@ resumePreservationChecks=withTextPresentation $ \presentation->
                     content (Just turn) (ProviderAgent.ProviderMessage "Agent" "Original transcript text")
                     pure (Right emptyTurnResult)) (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))
           case startId of
-            Nothing->pure (Right driver)
+            Nothing->do
+              attempt<-atomicModifyIORef' freshStarts (\count->(count+1,count))
+              if attempt==0 then pure (Right driver) else do
+                content<-maybe (error "New fixture is missing its content callback") pure (ProviderAgent.providerContent host)
+                when (attempt<4) (content Nothing (toolUpdate "candidate-new"))
+                gate (pure ())
+                case attempt of
+                  1->emit ProviderAgent.ProviderClosed >> pure (Left "Fixture refused New.")
+                  3->emit ProviderAgent.ProviderClosed >> pure (Right driver)
+                  _->pure (Right driver)
             Just sid->do
               content<-maybe (error "Resume fixture is missing its content callback") pure (ProviderAgent.providerContent host)
               content Nothing (toolUpdate ("load-tool-"<>sid))
               content Nothing (ProviderAgent.ProviderPlan (object ["resume" .= sid]))
-              putMVar entered (content Nothing (toolUpdate "late-retired-tool"))
-              takeMVar release
+              gate (content Nothing (toolUpdate "late-retired-tool"))
               case sid of
                 "failure"->pure (Left "Provider refused this session.")
                 "closed"->emit ProviderAgent.ProviderClosed >> pure (Right driver)
@@ -897,41 +909,41 @@ resumePreservationChecks=withTextPresentation $ \presentation->
             originalSource=primarySource completed
             awaitPending sid d=do
               loading<-sessionMenuAction runtime AgentResume (Just sid) d
-              late<-timeout 3000000 (takeMVar entered) >>= maybe (error "Resume candidate did not enter gated startup") pure
+              (late,release)<-timeout 3000000 (takeMVar entered) >>= maybe (error "Resume candidate did not enter gated startup") pure
               pending<-tickPresented presentation runtime loading
               check "pending resume retains the previous transcript and source"
                 (agentReplying pending && hasOld pending && originalSource/=Nothing && primarySource pending==originalSource)
-              pure (pending,late)
+              pure (pending,late,release)
             checkpoint=checkpointItems (root </> "pending-resume.checkpoint")
         originalItems<-checkpoint drafted
-        (pending,lateRetired)<-awaitPending "failure" drafted
+        (pending,lateRetired,releaseFailure)<-awaitPending "failure" drafted
         savedMessages<-checkpoint pending
         check "a pending resume checkpoint retains the original transcript"
           (savedMessages==originalItems && any (\item->(field "content" item >>= field "markdown")==Just oldText) savedMessages)
         queued<-submit runtime QuerySubmit pending
-        putMVar release ()
+        releaseFailure
         failure<-await runtime "provider refused resume" failed queued
         kept<-sameDraftRoot drafted failure
         check "failed resume keeps the existing transcript and queued draft"
           (hasOld failure && kept && composerSelection failure==composerSelection drafted && agentQueued failure==0)
         let dismissed=fst (runCommand DialogCancel failure)
-        (cancelling,_)<-awaitPending "cancelled" dismissed
+        (cancelling,_,_)<-awaitPending "cancelled" dismissed
         cancelled<-action runtime "cancel" [] cancelling
         settled<-tickPresented presentation runtime cancelled
         keptCancel<-sameDraftRoot drafted settled
         check "cancelled resume keeps the existing transcript and draft"
           (hasOld settled && keptCancel && not (agentReplying settled))
-        (closing,_)<-awaitPending "closed" settled
+        (closing,_,releaseClosed)<-awaitPending "closed" settled
         repeatedItems<-checkpoint closing
         check "repeated resume after failure and cancellation retains the same checkpoint source"
           (repeatedItems==originalItems)
-        putMVar release ()
+        releaseClosed
         closed<-await runtime "provider closed before adoption" failed closing
         check "a provider closing before resume adoption keeps the transcript"
           (hasOld closed && "disconnected while resuming" `T.isInfixOf` status closed)
-        (loading,_)<-awaitPending "success" (fst (runCommand DialogCancel closed))
+        (loading,_,releaseResumed)<-awaitPending "success" (fst (runCommand DialogCancel closed))
         lateRetired
-        putMVar release ()
+        releaseResumed
         resumed<-await runtime "new transcript adopted"
           (\d->not (agentReplying d) && primarySource d/=originalSource && not (hasOld d)) loading
         keptSuccess<-sameDraftRoot drafted resumed
@@ -942,6 +954,49 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         adoptedItems<-checkpoint resumed
         check "successful resume adopts each candidate tool and plan once without retired notifications"
           (labels adoptedItems==["load-tool-success","Plan"])
+
+        let prior=primarySource resumed
+            resumePath=root </> "config" </> "thc-edit" </> "agent-session.json"
+            expectRetained label d=do
+              saved<-decodeStrict' <$> BS.readFile resumePath
+              items<-checkpoint d
+              sameDraft<-sameDraftRoot drafted d
+              check label (primarySource d==prior && (saved::Maybe Value)==resumeRecord &&
+                items==adoptedItems && sameDraft && composerSelection d==composerSelection drafted)
+            newPending d=do
+              starting<-sessionMenuAction runtime AgentNew Nothing d
+              (_,release)<-timeout 3000000 (takeMVar entered) >>= maybe (error "New candidate did not enter gated startup") pure
+              pendingNew<-tickPresented presentation runtime starting
+              pure (pendingNew,release)
+        (newStarting,releaseNewFailure)<-newPending resumed
+        expectRetained "pending New keeps previous history, checkpoint and draft" newStarting
+        releaseNewFailure
+        newFailed<-await runtime "New acquisition failure after close" failed newStarting
+        expectRetained "failed New keeps previous history, checkpoint and draft" newFailed
+        check "startup error takes precedence over closing the rejected New provider"
+          (status newFailed=="Fixture refused New.")
+
+        (newCancelling,_)<-newPending (fst (runCommand DialogCancel newFailed))
+        newCancelled<-action runtime "cancel" [] newCancelling >>= tickPresented presentation runtime
+        expectRetained "cancelled New keeps previous history, checkpoint and draft" newCancelled
+        check "cancelled New reports its own operation" (status newCancelled=="New conversation cancelled.")
+
+        (closingNew,releaseNewClosed)<-newPending newCancelled
+        releaseNewClosed
+        closedNew<-await runtime "New provider closes before adoption" failed closingNew
+        expectRetained "closed New candidate never replaces history or checkpoint" closedNew
+        check "a closed driver reports New startup failure" ("opening a new session" `T.isInfixOf` status closedNew)
+
+        (successfulNew,releaseNewSuccess)<-newPending (fst (runCommand DialogCancel closedNew))
+        releaseNewSuccess
+        replaced<-await runtime "successful New clears the old history"
+          (\d->not (agentReplying d) && primarySource d/=prior) successfulNew
+        replacedItems<-checkpoint replaced
+        check "successful New clears the prior transcript and keeps the private draft"
+          . (null replacedItems &&) =<< sameDraftRoot drafted replaced
+        freshRecord<-decodeStrict' <$> BS.readFile resumePath
+        check "successful New updates the saved provider session"
+          ((freshRecord >>= field "sessionId")==Just ("original"::T.Text))
   where
     scoped name value action=bracket (lookupEnv name <* put value) put (const action)
       where put=maybe (unsetEnv name) (setEnv name)
@@ -1063,6 +1118,20 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
       AR.publishProviderEvent agents liveOwner ProviderAgent.ProviderClosed
       check "late close of an older acquisition preserves the new bearer" . (==Just primary) =<< resolveAgentAccess access freshToken
       check "replacement preserves independent access to the stable agent" . (==Just primary) =<< resolveAgentAccess access independent
+
+    withConversationAt Nothing (Just AgentTranscript.presentConversation)
+      (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
+      shown<-action runtime [AgentAction "show" []] (initialDesktop (80,25))
+      let draft=edit "no provider keeps this draft" shown
+      requested<-submit runtime QuerySubmit draft
+      refused<-await runtime "missing provider settles the submitted query" (pure . (\d->
+        not (agentReplying d) && "provider plugin is unavailable" `T.isInfixOf` status d)) requested
+      let source d=conversationSource =<< M.lookup "" (conversationViews d)
+      untouched<-sameDraftRoot draft refused
+      check "missing provider does not retain a query or write it to the transcript"
+        (untouched && agentQueued refused==0 && source draft==source refused)
+      captured<-captureConversationOperation runtime refused >>= either (error . T.unpack) pure
+      check "missing provider does not leave conversation options busy" (Session.operationConfigurable captured)
   where
     scoped name value=bracket (lookupEnv name <* set name value) (set name) . const
     set name=maybe (unsetEnv name) (setEnv name)

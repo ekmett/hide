@@ -264,8 +264,10 @@ The editor uses the launch recorded for the provider session. Resuming leaves
 the default launch in place. If the resumed settings have no matching saved
 launch, editing them opens the **Agent launch** form with a blank **Name**. Saving
 those settings under a name retains the resumed provider session's identity.
-If resumption fails or is cancelled, the existing transcript and unsent draft
-remain available. Send a query to open a new provider session.
+The existing transcript and saved session ID stay in place while the provider
+opens a new session or resumes a saved one. If startup fails or you cancel it,
+the transcript, saved session ID, and unsent draft remain available. Send a
+query to open a new provider session.
 
 See [Git](git.md) to review the resulting saved changes and [running](running.md)
 to use the terminal alongside the conversation.

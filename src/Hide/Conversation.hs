@@ -52,7 +52,7 @@ import Data.IORef
 import Data.Unique (Unique,newUnique)
 import Hide.ConversationSessionTypes
 import qualified Hide.Plugin.ConversationSession as Session
-import Data.List (elemIndex,find)
+import Data.List (elemIndex,find,partition)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import Data.Maybe (fromMaybe, mapMaybe, isNothing)
@@ -119,16 +119,17 @@ conversationEditorMount (ChildEditor editor)=Editor.editorMount editor
 data AgentControlResult = AgentControlAccepted | ConversationInputAccepted !Editor.EditorUpdate
 -- Keep the previous immutable transcript while the candidate collects its
 -- own updates through the normal transcript admission path.
-data ResumeAttempt = ResumeAttempt
-  { resumePreviousLaunch :: !ProviderLaunch
-  , resumePreviousName :: !(Maybe Text)
-  , resumePreviousTranscript :: !Transcript.PrimaryTranscript
-  , resumePreviousTimestamp :: !(Maybe UTCTime)
-  , resumeProviderClosed :: !(IORef Bool)
+data SessionAttempt = SessionAttempt
+  { attemptResume :: !(Maybe Text)
+  , attemptPreviousLaunch :: !ProviderLaunch
+  , attemptPreviousName :: !(Maybe Text)
+  , attemptPreviousTranscript :: !Transcript.PrimaryTranscript
+  , attemptPreviousTimestamp :: !(Maybe UTCTime)
+  , attemptProviderClosed :: !(IORef Bool)
   }
 
 data PromptPreparation
-  = StartingClient !(Maybe ResumeAttempt) !(Async (Either Text (FilePath,AH.AgentDriver)))
+  = StartingClient !(Maybe SessionAttempt) !(Async (Either Text (FilePath,AH.AgentDriver)))
   | ContextPrompt !Bool !Text !(Maybe AR.PrimaryControl) !(Async (Either Text ([Text],Value)))
   | SendingPrompt !ProviderTurnId !ProviderSubmission !Text !Value !(Maybe AR.PrimaryControl) !(Async (Either Text ProviderTurn))
   | SteeringPrompt !ProviderSubmission !Text !Value !AR.PrimaryControl !(Async (Either Text ()))
@@ -495,18 +496,14 @@ performPrimary runtime@(ConversationState _ ref consoles _) action values origin
       ensureEditorWithState True s "" "Primary" d
     ("send",_:prompt:selectionFlag:fileFlag:diagnosticFlag:_) | not (T.null (T.strip prompt)),not (primaryBusy s) ->
       submitPrimaryPrompt runtime s Nothing prompt (selectionFlag=="true",fileFlag=="true",diagnosticFlag=="true") d
-    ("cancel",_) | Just (StartingClient (Just _) _)<-promptPreparation s ->
-      abandonResume runtime "Session resume cancelled." d
+    ("cancel",_) | Just (StartingClient (Just attempt) _)<-promptPreparation s ->
+      abandonSessionAttempt runtime (if isNothing (attemptResume attempt) then "New conversation cancelled." else "Session resume cancelled.") d
     ("cancel",_) -> do
       let agents=conversationAgents runtime
       AH.cancelExternalAgentControls (AR.agentHub agents) (AR.primaryAgent agents)
       AR.failPrimaryControl (conversationAgents runtime) "Agent control cancelled."
-      let child (_,ChildPermission{})=True
-          child _=False
-          retained=filter child (approvals s)
-          keepDialog=maybe False (`elem` map fst retained) (presented s)
       mapM_ (C.killConsole consoles) (S.toList (ownedTerminals s))
-      mapM_ (cancelApproval . snd) (filter (not . child) (approvals s))
+      cleared<-retirePrimaryApprovals ref d
       forM_ (promptPreparation s) $ \preparation->case preparation of
         SendingPrompt _ submission _ _ _ _->retireProviderSubmission submission
         SteeringPrompt submission _ _ _ _->retireProviderSubmission submission
@@ -521,12 +518,12 @@ performPrimary runtime@(ConversationState _ ref consoles _) action values origin
         Nothing->mapM_ AH.driverCancel (connection s)
       retired<-retireRequests ref
       deadline<-(+2000000000) <$> getMonotonicTimeNSec
-      writeIORef ref retired {pending=M.map (\phase->if phase==Prompting then CancellingPrompt deadline else phase) (pending retired),queuedPrompt=Nothing,approvals=retained,presented=if keepDialog then presented s else Nothing,deferredApproval=False}
+      writeIORef ref retired {pending=M.map (\phase->if phase==Prompting then CancellingPrompt deadline else phase) (pending retired),queuedPrompt=Nothing}
       -- Context preparation has no provider prompt whose response could release
       -- an admitted Hub receipt. Keep the barrier only after actual prompt IO.
       unless (any isPrompt (M.elems (pending retired))) $
         completeConversationDelivery runtime (Left "Agent prompt cancelled.")
-      pure (if keepDialog then d else dismissPermission d) {status="Cancellation requested.",agentSteering=False}
+      pure cleared {status="Cancellation requested.",agentSteering=False}
     _ | Just suffix<-T.stripPrefix "approval:" action, Just token<-readMaybe (T.unpack suffix) -> decide runtime token values d
     _ -> pure d
 
@@ -766,20 +763,18 @@ changeConversationSession runtime@(ConversationState _ ref _ agents)
         Just _->pure original
       d<-cancelQuestion runtime "Question cancelled." selected
       AR.failPendingPrimary agents "Agent session changed."
-      retired<-retireProviderResources runtime "Agent session changed."
-      retainedBody<-traverse (const (primaryTranscriptOwner retired)) resume
-      attempt<-traverse (\sid->do
-        previousLaunch<-evaluate (provider retired)
-        previousTimestamp<-traverse evaluate (lastMessageAt retired)
-        closed<-newIORef False
-        prepared<-evaluate (ResumeAttempt previousLaunch (providerName retired) (transcript retired) previousTimestamp closed)
-        pure (sid,prepared)) resume
+      (retired,cleared)<-retireProviderResources runtime "Agent session changed." d
+      retainedBody<-primaryTranscriptOwner retired
+      previousLaunch<-evaluate (provider retired)
+      previousTimestamp<-traverse evaluate (lastMessageAt retired)
+      closed<-newIORef False
+      attempt<-evaluate (SessionAttempt resume previousLaunch (providerName retired) (transcript retired) previousTimestamp closed)
       let previous=retired {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,
             queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),
-            retainedPrimaryBody=retainedBody,transcript=Transcript.emptyPrimaryTranscript,lastMessageAt=Nothing,
+            retainedPrimaryBody=Just retainedBody,transcript=Transcript.emptyPrimaryTranscript,lastMessageAt=Nothing,
             reads=maybe M.empty (const (sourceSnapshots d)) resume}
-      writeIORef ref (maybe (clearPrimaryExpansions previous) (const previous) resume)
-      start runtime attempt d
+      writeIORef ref previous
+      start runtime (Just attempt) cleared
 
 changeConversationSession _ _ _ original=pure original {status="Invalid conversation session receipt."}
 
@@ -788,14 +783,19 @@ clearPrimaryExpansions s=s {toolExpansions=S.filter ((/="").fst) (toolExpansions
 
 -- Direct prompts and already-enqueued queries carry no draft consumption right.
 submitPrimaryPrompt :: ConversationState -> State -> Maybe AR.PrimaryControl -> Text -> (Bool,Bool,Bool) -> Desktop -> IO Desktop
-submitPrimaryPrompt runtime@(ConversationState _ ref _ _) s control prompt (selectionFlag,fileFlag,diagnosticFlag) d=do
-  let context=contextText selectionFlag fileFlag diagnosticFlag d
-      full=prompt<>(if T.null context then "" else "\n\n"<>context)
-      next=appendPrimary [PrimaryMessage UserSpeaker (composerMarkdown prompt)] s {queuedPrompt=Just (full,control),reads=sourceSnapshots d}
-  writeIORef ref next
-  opened<-if isNothing (connection s) then start runtime Nothing d else sendQueued runtime d
-  latest<-readIORef ref
-  paint True latest opened
+submitPrimaryPrompt runtime@(ConversationState _ ref _ _) s control prompt (selectionFlag,fileFlag,diagnosticFlag) d
+  | isNothing (connection s) && isNothing (providerFactory s)=do
+      let reason="Agent provider plugin is unavailable; draft kept."
+      mapM_ (AR.rejectPrimaryControl reason) control
+      pure d {status=reason}
+  | otherwise=do
+      let context=contextText selectionFlag fileFlag diagnosticFlag d
+          full=prompt<>(if T.null context then "" else "\n\n"<>context)
+          next=appendPrimary [PrimaryMessage UserSpeaker (composerMarkdown prompt)] s {queuedPrompt=Just (full,control),reads=sourceSnapshots d}
+      writeIORef ref next
+      opened<-if isNothing (connection s) then start runtime Nothing d else sendQueued runtime d
+      latest<-readIORef ref
+      paint True latest opened
 
 isPrompt :: Phase -> Bool
 isPrompt Prompting=True
@@ -816,22 +816,21 @@ busy s=not (M.null (pending s)) || not (isNothing (queuedPrompt s)) || not (isNo
 primaryBusy :: State -> Bool
 primaryBusy s=busy s || M.member "" (agentControls s)
 
-start :: ConversationState -> Maybe (Text,ResumeAttempt) -> Desktop -> IO Desktop
-start (ConversationState _ ref _ agents) requestedResume d=mask_ $ do
+start :: ConversationState -> Maybe SessionAttempt -> Desktop -> IO Desktop
+start (ConversationState _ ref _ agents) attempt d=mask_ $ do
   s<-readIORef ref
   case providerFactory s of
     Nothing->pure d {status="Agent provider plugin is unavailable; draft kept."}
     Just _ | isNothing (conversationPresenter s) || isNothing (primaryInput s)->pure d {status=unavailableConversation}
     Just acquire->do
-      let resume=fst <$> requestedResume
-          attempt=snd <$> requestedResume
+      let resume=attempt >>= attemptResume
           (candidateLaunch,selectedDirectory)=case (resume,lastSession s) of
             (Just wanted,Just (savedProvider,savedDirectory,savedId)) | wanted==savedId->(savedProvider,savedDirectory)
             _->(provider s,maybe (startingDirectory d) treeRoot (sideTree d))
       launch<-evaluate (forceLaunch candidateLaunch)
       directory<-evaluate (force selectedDirectory)
       identity<-newProviderIdentity
-      closedFlag<-traverse (evaluate . resumeProviderClosed) attempt
+      closedFlag<-traverse (evaluate . attemptProviderClosed) attempt
       let emit event=do
             case event of
               AH.ProviderClosed->mapM_ (\closed->writeIORef closed True) closedFlag
@@ -854,16 +853,23 @@ start (ConversationState _ ref _ agents) requestedResume d=mask_ $ do
   where
     forceLaunch launch=force (executable launch,arguments launch,environment launch) `seq` launch
 
-abandonResume :: ConversationState -> Text -> Desktop -> IO Desktop
-abandonResume runtime@(ConversationState _ ref _ agents) reason d=do
+abandonSessionAttempt :: ConversationState -> Text -> Desktop -> IO Desktop
+abandonSessionAttempt runtime@(ConversationState _ ref _ agents) reason d=do
   AR.failPendingPrimary agents reason
-  retired<-retireProviderResources runtime reason
+  (retired,cleared)<-retireProviderResources runtime reason d
   writeIORef ref retired {queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),
     agentCapabilities=AH.Capabilities False False False []}
-  pure (dismissPermission d) {status=reason,agentReplying=False,agentSteering=False,agentSettings=[],agentContextUsage=Nothing}
+  pure cleared {status=reason,agentReplying=False,agentSteering=False,agentSettings=[],agentContextUsage=Nothing}
 
-resumeFailed :: ConversationState -> Text -> Desktop -> IO Desktop
-resumeFailed runtime reason d=message "Cannot start agent" (wrapMessage reason) <$> abandonResume runtime reason d
+sessionAttemptFailed :: ConversationState -> Text -> Desktop -> IO Desktop
+sessionAttemptFailed runtime reason d=providerStartError reason <$> abandonSessionAttempt runtime reason d
+
+-- A provider can fail while the human is deciding a child's permission. Keep
+-- the visible control alive so its disappearance cannot be mistaken for denial.
+providerStartError :: Text -> Desktop -> Desktop
+providerStartError reason d=case dialog d of
+  Nothing->message "Cannot start agent" (wrapMessage reason) d {status=reason}
+  Just _->d {status=reason}
 
 restorePrimaryDraft :: Text -> Desktop -> Desktop
 restorePrimaryDraft text d=case M.lookup "" (conversationViews d) of
@@ -902,25 +908,29 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
   s<-readIORef ref
   case promptPreparation s of
     Nothing->if isNothing (queuedPrompt s) then pollQueuedPrimaryEditor runtime s d else sendQueued runtime d
-    Just (StartingClient resume worker)->poll worker >>= \ready->case ready of
+    Just (StartingClient attempt worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
       Just result->case either (const (Left "Could not start the primary provider.")) id result of
-        Left err | Just _<-resume->resumeFailed runtime err d
+        Left err | Just _<-attempt->sessionAttemptFailed runtime err d
         Left err->do
           AR.failPrimaryControl agents err
+          cleared<-retirePrimaryApprovals ref d
           mapM_ (AR.retirePrimaryAcquisition agents) (connectionIdentity s)
           mapM_ (AR.retireProviderCalls agents) (connectionIdentity s)
           retired<-retireRequests ref
           writeIORef ref retired {queuedPrompt=Nothing,connectionIdentity=Nothing,
             queuedQueries=childQueries (queuedQueries retired),agentCapabilities=AH.Capabilities False False False []}
           completeConversationDelivery runtime (Left err)
-          pure (message "Cannot start agent" (wrapMessage err) d {status=err,agentReplying=False,
+          pure (providerStartError err cleared {agentReplying=False,
             agentSettings=[],agentSteering=False,agentContextUsage=Nothing})
         Right (root,driver)->do
-          closed<-maybe (pure False) (readIORef . resumeProviderClosed) resume
+          closed<-maybe (pure False) (readIORef . attemptProviderClosed) attempt
           let sid=AH.driverSessionKey driver; caps=AH.driverCapabilities driver
-              adopted=maybe s (const (clearPrimaryExpansions s)) resume
-          if closed then resumeFailed runtime "Agent disconnected while resuming the session." d else do
+              adopted=maybe s (const (clearPrimaryExpansions s)) attempt
+              disconnected=case attempt >>= attemptResume of
+                Just _->"Agent disconnected while resuming the session."
+                Nothing->"Agent disconnected while opening a new session."
+          if closed then sessionAttemptFailed runtime disconnected d else do
             writeIORef ref adopted {connection=Just driver,session=Just sid,project=root,promptPreparation=Nothing,
               retainedPrimaryBody=Nothing,deliveredContext=Nothing,agentCapabilities=caps,lastAgentSync=Nothing,
               lastSession=Just (provider s,root,sid)}
@@ -1028,9 +1038,9 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
               then modifyIORef' ref remember >> pure d {status="Agent configuration saved."}
               else do
                 cancelled<-performPrimary runtime "cancel" [] d
-                retired<-retireProviderResources runtime "Agent configuration changed."
-                writeIORef ref (remember retired) {provider=launch,connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),approvals=[],presented=Nothing,deferredApproval=False}
-                pure cancelled {agentSteering=False,agentSettings=[],agentContextUsage=Nothing,status="Agent configuration saved."}
+                (retired,cleared)<-retireProviderResources runtime "Agent configuration changed." cancelled
+                writeIORef ref (remember retired) {provider=launch,connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired)}
+                pure cleared {agentSteering=False,agentSettings=[],agentContextUsage=Nothing,status="Agent configuration saved."}
     Just (Configuring control worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
       Just result->do
@@ -1158,7 +1168,7 @@ primaryTranscriptOwner state=case retainedPrimaryBody state of
 
 displayedPrimaryTranscript :: State -> Transcript.PrimaryTranscript
 displayedPrimaryTranscript state=case promptPreparation state of
-  Just (StartingClient (Just attempt) _)->resumePreviousTranscript attempt
+  Just (StartingClient (Just attempt) _)->attemptPreviousTranscript attempt
   _->transcript state
 
 -- Capture every received source root, including closed/inert views. Painting
@@ -1304,19 +1314,19 @@ receiveProviderEvent runtime@(ConversationState _ ref _ agents) d owner event=do
   s<-readIORef ref
   if connectionIdentity s/=Just owner then pure d else case event of
     AH.ProviderClosed | Just (StartingClient (Just _) _)<-promptPreparation s->
-      -- The worker can still report an actionable launch or load error. A
+      -- The worker can still report an actionable startup error. A
       -- driver returned after this notification cannot be adopted.
       pure d
     AH.ProviderClosed->do
       cleared<-cancelQuestion runtime "Question requester disconnected." d
       AR.failPendingPrimary agents "Agent disconnected."
-      retired<-retireProviderResources runtime "Agent disconnected."
+      (retired,updated)<-retireProviderResources runtime "Agent disconnected." cleared
       writeIORef ref (appendPrimary [PrimaryDisconnect "Agent disconnected."] retired
         {connection=Nothing,connectionIdentity=Nothing,session=Nothing,pending=M.empty,
          currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,queuedPrompt=Nothing,
-         queuedQueries=childQueries (queuedQueries retired),approvals=[],presented=Nothing,deferredApproval=False,
+         queuedQueries=childQueries (queuedQueries retired),
          ownedTerminals=S.empty,terminalWaiters=M.empty})
-      pure (dismissPermission cleared) {status="Agent disconnected.",agentSteering=False}
+      pure updated {status="Agent disconnected.",agentSteering=False}
     _ | Just (StartingClient (Just _) _)<-promptPreparation s->pure d
     AH.ProviderCapabilities caps->do
       modifyIORef' ref (\state->state {agentCapabilities=caps})
@@ -1524,8 +1534,8 @@ retireRequests ref = mask $ \restore -> do
       keepDrafts=s {queuedQueries=filter keepQuery (queuedQueries s)}
       retired=case promptPreparation s of
         Just (StartingClient (Just attempt) _)->keepDrafts
-          {provider=resumePreviousLaunch attempt,providerName=resumePreviousName attempt,connectionIdentity=Nothing,
-           transcript=resumePreviousTranscript attempt,lastMessageAt=resumePreviousTimestamp attempt}
+          {provider=attemptPreviousLaunch attempt,providerName=attemptPreviousName attempt,connectionIdentity=Nothing,
+           transcript=attemptPreviousTranscript attempt,lastMessageAt=attemptPreviousTimestamp attempt}
         Just StartingClient{}->keepDrafts {connectionIdentity=Nothing}
         _->keepDrafts
   forM_ (fst =<< activeInput) (void . Editor.abortEditorSubmission)
@@ -1544,23 +1554,23 @@ retireRequests ref = mask $ \restore -> do
 
 -- Retire host authority synchronously, then join only the detached provider and
 -- console handles on the existing reaper. No State or desktop escapes to it.
-retireProviderResources :: ConversationState -> Text -> IO State
-retireProviderResources (ConversationState _ ref consoles agents) reason=do
+retireProviderResources :: ConversationState -> Text -> Desktop -> IO (State,Desktop)
+retireProviderResources (ConversationState _ ref consoles agents) reason d=do
+  cleared<-retirePrimaryApprovals ref d
   current<-readIORef ref
-  mapM_ (cancelApproval . snd) (approvals current)
   forM_ (concat (M.elems (terminalWaiters current))) (\(_,reply)->void (tryPutMVar reply (Left reason)))
   mapM_ (AR.retirePrimaryAcquisition agents) (connectionIdentity current)
   mapM_ (AR.retireProviderCalls agents) (connectionIdentity current)
   retired<-retireRequests ref
   tids<-evaluate (force (S.toList (ownedTerminals retired)))
   driver<-traverse evaluate (connection retired)
-  let detached=retired {approvals=[],presented=Nothing,deferredApproval=False,ownedTerminals=S.empty,terminalWaiters=M.empty}
+  let detached=retired {ownedTerminals=S.empty,terminalWaiters=M.empty}
       count=length tids+maybe 0 (const 1) driver
   next<-if count==0 then pure detached else do
     reaper<-async (mapM_ (C.releaseConsole consoles) tids >> mapM_ AH.driverStop driver)
     pure detached {retiringRequests=retiringRequests detached++[(count,reaper)]}
   writeIORef ref next
-  pure next
+  pure (next,cleared)
 
 pollFileCaptures :: ConversationState -> Desktop -> IO Desktop
 pollFileCaptures runtime@(ConversationState _ ref consoles _) original=do
@@ -1821,10 +1831,24 @@ cancelApproval approval=case approval of
 isApprovalDialog :: Int -> Desktop -> Bool
 isApprovalDialog token d = case dialog d of Just dg -> purpose dg==AgentDialog ("approval:"<>T.pack (show token)); _ -> False
 
-dismissPermission :: Desktop -> Desktop
-dismissPermission d=case dialog d of
-  Just dg | AgentDialog action<-purpose dg,"approval:" `T.isPrefixOf` action -> d {dialog=Nothing}
-  _ -> d
+-- The child provider owns its request cell independently of primary turnover.
+-- Remove a dialog only when it still presents the exact retired ticket.
+retirePrimaryApprovals :: IORef State -> Desktop -> IO Desktop
+retirePrimaryApprovals ref d=do
+  s<-readIORef ref
+  let (children,primary)=partition (isChild . snd) (approvals s)
+      retired=presented s >>= \token->token <$ lookup token primary
+  mapM_ (cancelApproval . snd) primary
+  writeIORef ref s {approvals=children,presented=if isNothing retired then presented s else Nothing,deferredApproval=False}
+  pure (maybe d (`dismissPermission` d) retired)
+  where
+    isChild ChildPermission{}=True
+    isChild _=False
+
+dismissPermission :: Int -> Desktop -> Desktop
+dismissPermission token d
+  | isApprovalDialog token d=d {dialog=Nothing}
+  | otherwise=d
 
 keepConversationPosition :: Desktop -> Desktop -> Desktop
 keepConversationPosition before after=after {windows=map keep (windows after)}
@@ -2162,10 +2186,10 @@ drainConversationAgents runtime@(ConversationState _ ref _ agents) d=do
     apply desktop AR.CancelPrimary=performPrimary runtime "cancel" [] desktop
     apply desktop AR.EndPrimary=do
       cleared<-cancelQuestion runtime "Agent session ended." desktop
-      _<-retireProviderResources runtime "Agent session ended."
+      (_,updated)<-retireProviderResources runtime "Agent session ended." cleared
       AR.failPendingPrimary agents "Agent session ended."
-      modifyIORef' ref (\state -> state {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries state),approvals=[],presented=Nothing})
-      pure cleared {status="Agent session ended."}
+      modifyIORef' ref (\state -> state {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries state)})
+      pure updated {status="Agent session ended."}
     apply desktop (AR.ProviderEvent identity event)=receiveProviderEvent runtime desktop identity event
     apply desktop (AR.ProviderContentEvent identity turn content)=receiveProviderContent runtime desktop identity turn content
     apply desktop (AR.NativeProviderRequest identity root operation reply)=incomingProvider runtime identity root operation reply desktop
@@ -2418,9 +2442,9 @@ pruneChildApprovals :: ConversationState -> Desktop -> IO Desktop
 pruneChildApprovals (ConversationState _ ref _ _) d=do
   s<-readIORef ref
   live<-filterM (approvalCurrent s . snd) (approvals s)
-  let expired=maybe False (\ident -> ident `notElem` map fst live) (presented s)
-  modifyIORef' ref (\state -> state {approvals=live,presented=if expired then Nothing else presented state})
-  pure (if expired then dismissPermission d else d)
+  let expired=presented s >>= \token->if token `elem` map fst live then Nothing else Just token
+  modifyIORef' ref (\state -> state {approvals=live,presented=if isNothing expired then presented state else Nothing})
+  pure (maybe d (`dismissPermission` d) expired)
 
 ensureConversationEditor :: ConversationState -> Text -> Text -> Desktop -> IO Desktop
 ensureConversationEditor (ConversationState _ ref _ _) target name d=readIORef ref >>= \s->ensureEditorWithState True s target name d
