@@ -8,7 +8,7 @@
 -- Stability   : experimental
 -- Portability : CPP, OverloadedStrings
 
-module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, namedLaunchChecks, agentDirectoryChecks, withConversationMenusFixture, humanMenuAction) where
+module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, namedLaunchChecks, agentDirectoryChecks, disconnectedQueueChecks, withConversationMenusFixture, humanMenuAction) where
 import AgentHubCheck (completedTurn,emptyTurnResult)
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Provider as Provider
@@ -38,7 +38,7 @@ import SourceWindowFixture (sourceFixtureBuffer)
 import Control.Concurrent (threadDelay)
 
 import Control.Concurrent.Async (withAsync,wait,cancel,poll)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryReadMVar)
 import qualified Control.Concurrent.STM as STM
 import Control.Exception (bracket, evaluate)
 import Control.DeepSeq (force)
@@ -51,7 +51,7 @@ import qualified Data.ByteString.Char8 as B8
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
-import Data.Maybe (mapMaybe, fromMaybe, listToMaybe)
+import Data.Maybe (mapMaybe, fromMaybe, listToMaybe, isJust)
 import Data.Time (UTCTime(..), fromGregorian, secondsToDiffTime, minutesToTimeZone, addUTCTime)
 import Data.List (find,findIndex,mapAccumL)
 import Data.IORef (newIORef,writeIORef,readIORef,modifyIORef')
@@ -936,6 +936,97 @@ resumePreservationChecks=withTextPresentation $ \presentation->
   where
     scoped name value action=bracket (lookupEnv name <* put value) put (const action)
       where put=maybe (unsetEnv name) (setEnv name)
+
+disconnectedQueueChecks :: IO ()
+disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
+  scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
+  scoped "XDG_DATA_HOME" (Just (root </> "data")) $
+  scoped "THC_EDIT_SESSION" Nothing $
+  C.withConsoles $ \consoles->do
+    let config=root </> "config" </> "thc-edit"
+        launchValue executable=object ["executable" .= (executable::T.Text),"arguments" .= ([]::[T.Text]),
+          "environment" .= object []]
+    createDirectoryIfMissing True config
+    BL.writeFile (config </> "agents.json") (encode (object ["selected" .= ("Default"::T.Text),
+      "launches" .= object ["Default" .= launchValue "default-fixture","Alternate" .= launchValue "alternate-fixture"]]))
+    failedStart<-newEmptyMVar
+    rejectStart<-newEmptyMVar
+    finishFirst<-newEmptyMVar
+    launches<-newIORef []
+    deliveries<-newIORef []
+    let caps=AH.Capabilities False False False []
+        acquire _ _ launch _ _ _ _ _=do
+          let executable=Provider.executable launch
+          modifyIORef' launches (++[executable])
+          if executable=="default-fixture" then putMVar failedStart () >> takeMVar rejectStart >> pure (Left "Fixture startup refused.")
+          else pure (Right (AH.AgentDriver root "queue-fixture" caps (const (pure (Right caps)))
+            (\turn message _ submission->do
+              admitted<-STM.atomically (Provider.claimProviderSubmission submission)
+              unless admitted (error "Queue fixture submission expired")
+              let text=AH.messageText message
+              modifyIORef' deliveries (++[(executable,text)])
+              if text=="first ordered query" then pure (Right (Provider.ProviderTurn turn
+                (Provider.ProviderReply (tryReadMVar finishFirst) (takeMVar finishFirst) (pure ())) (pure ())))
+              else completedTurn turn (pure (Right emptyTurnResult)))
+            (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))))
+        await runtime label predicate desktop=timeout 5000000 (loop desktop) >>= maybe (error label) pure
+          where loop d=do
+                  next<-Conversation.tickConversation runtime d
+                  ready<-predicate next
+                  if ready then pure next else threadDelay 1000 >> loop next
+        action runtime effects d=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d effects
+        select runtime name d=do
+          captured<-captureConversationOperation runtime d >>= either (error . T.unpack) pure
+          action runtime [ConversationSessionAction (Session.ConfigureConversation
+            (Session.operationReceipt captured) (Session.SelectProvider name))] d
+        edit text=draftAt (newBuffer text) (Selection (T.length text) (T.length text))
+        send runtime text=submit runtime QuerySubmit . edit text
+        startupFailed d=maybe False ((=="Cannot start agent").dialogTitle) (dialog d)
+
+    withConversationAt (Just acquire) (Just AgentTranscript.presentConversation)
+      (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
+      showing<-action runtime [AgentAction "show" []] (initialDesktop (80,25))
+      preparing<-select runtime "Default" showing
+      waiting<-send runtime "first startup query" preparing
+      check "query is initially captured behind disconnected options" (agentQueued waiting==1)
+      connecting<-await runtime "queued query must start the disconnected provider" (\_->isJust <$> tryReadMVar failedStart) waiting
+      check "starting a queued query keeps its original draft until provider delivery"
+        (contents (composerBuffer connecting)=="first startup query")
+      queued<-send runtime "queued before failure" connecting
+      check "new input is held during provider startup" (agentQueued queued==1)
+      putMVar rejectStart ()
+      refused<-await runtime "failed startup settles queued editor inputs" (pure . startupFailed) (edit "newer unsent draft" queued)
+      let cleared=fst (handleEvent (V.EvKey V.KEsc []) refused)
+      check "failed startup keeps the current draft and clears queued intent"
+        (contents (composerBuffer cleared)=="newer unsent draft" && agentQueued cleared==0 && not (agentReplying cleared))
+
+      switching<-select runtime "Alternate" cleared
+      oldTarget<-send runtime "query during switch" switching
+      switched<-await runtime "launch configuration switches" (pure . (=="Agent configuration saved.").status) oldTarget
+      attempts<-readIORef launches
+      check "switching launches keeps the captured draft for an explicit new submission"
+        (contents (composerBuffer switched)=="query during switch" && agentQueued switched==0 &&
+          attempts==["default-fixture"])
+      selectingAgain<-select runtime "Alternate" switched
+      first<-send runtime "first ordered query" selectingAgain
+      running<-await runtime "first queued query reaches alternate provider" (\d->do
+        sent<-readIORef deliveries
+        pure (sent==[("alternate-fixture","first ordered query")] && T.null (contents (composerBuffer d)))) first
+      second<-send runtime "second ordered query" running
+      accepted<-await runtime "second query queues behind held first turn" (pure . (\d->
+        agentQueued d==1 && T.null (contents (composerBuffer d)))) second
+      check "connected queue does not deliver the second request before the first settles" .
+        (==[("alternate-fixture","first ordered query")]) =<< readIORef deliveries
+      putMVar finishFirst (Right emptyTurnResult)
+      settled<-await runtime "queued requests complete in submission order" (\d->do
+        sent<-readIORef deliveries
+        pure (length sent==2 && not (agentReplying d) && agentQueued d==0)) accepted
+      check "fresh alternate provider receives only explicit queries in order" .
+        (==[("alternate-fixture","first ordered query"),("alternate-fixture","second ordered query")]) =<< readIORef deliveries
+      check "sending the ordered queue consumes only accepted drafts" (T.null (contents (composerBuffer settled)))
+  where
+    scoped name value=bracket (lookupEnv name <* set name value) (set name) . const
+    set name=maybe (unsetEnv name) (setEnv name)
 
 agentDirectoryChecks :: IO ()
 agentDirectoryChecks=bracket temporary removePathForcibly $ \root->

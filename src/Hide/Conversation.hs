@@ -900,11 +900,14 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
       Just result->case either (const (Left "Could not start the primary provider.")) id result of
         Left err | Just _<-resume->resumeFailed runtime err d
         Left err->do
-          mapM_ (AR.rejectPrimaryControl err) (snd =<< queuedPrompt s)
+          AR.failPrimaryControl agents err
           mapM_ (AR.retireProviderCalls agents) (connectionIdentity s)
-          writeIORef ref s {promptPreparation=Nothing,queuedPrompt=Nothing,connectionIdentity=Nothing}
+          retired<-retireRequests ref
+          writeIORef ref retired {queuedPrompt=Nothing,connectionIdentity=Nothing,
+            queuedQueries=childQueries (queuedQueries retired),agentCapabilities=AH.Capabilities False False False []}
           completeConversationDelivery runtime (Left err)
-          pure (message "Cannot start agent" (wrapMessage err) d {status=err,agentReplying=False})
+          pure (message "Cannot start agent" (wrapMessage err) d {status=err,agentReplying=False,
+            agentSettings=[],agentSteering=False,agentContextUsage=Nothing})
         Right (root,driver)->do
           closed<-maybe (pure False) (readIORef . resumeProviderClosed) resume
           let sid=AH.driverSessionKey driver; caps=AH.driverCapabilities driver
@@ -2121,7 +2124,14 @@ drainConversationAgents runtime@(ConversationState _ ref _ agents) d=do
             zone<-getCurrentTimeZone
             let admitted=stampReply now zone state
                 queuedInput=any (isQueuedEditor submitted) (queuedQueries state)
-            if queuedInput || busy state then do
+            if isNothing (connection state) then
+              -- A queued editor intent can outlive a disconnected preparation.
+              -- It becomes the startup query; admission still waits for delivery.
+              if busy state then AR.rejectPrimaryControl "Primary is preparing; draft kept." control >> pure desktop
+              else submitPrimaryPrompt runtime admitted
+                {queuedQueries=filter (not . isQueuedEditor submitted) (queuedQueries state)}
+                (Just control) text (False,False,False) desktop
+            else if queuedInput || busy state then do
               let queries=if queuedInput then map (\query->if isQueuedEditor submitted query then SubmittedQuery text else query) (queuedQueries state)
                           else queuedQueries state++[SubmittedQuery text]
                   accepted=appendPrimary [PrimaryMessage UserSpeaker (composerMarkdown text)] admitted {queuedQueries=queries}

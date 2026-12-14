@@ -261,6 +261,7 @@ tests = askOption $ \profile->withResource
   , testCase "Run" RunCheck.checks
   , testCase "Conversation.drafts" ConversationCheck.draftReceiptChecks
   , testCase "Conversation.completion" ConversationCheck.completionOrderChecks
+  , testCase "Conversation.disconnected-queue" ConversationCheck.disconnectedQueueChecks
   , testCase "Conversation.resume-preservation" ConversationCheck.resumePreservationChecks
   , testCase "Conversation.agent-directory" ConversationCheck.agentDirectoryChecks
   , testCase "Conversation.named-launches" ConversationCheck.namedLaunchChecks
