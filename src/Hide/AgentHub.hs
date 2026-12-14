@@ -19,7 +19,7 @@ module Hide.AgentHub
   ( AgentHub, AgentId(..), AgentSummary(..), agentSummaries, agentSummary, AgentConfigRef, agentConfigAgent, agentQueryTarget, agentConfiguration, agentConfigurationCurrent, agentControlPending, configureAgentAt, Actor(..), HubLimits(..), SpawnSpec(..), Context(..), Workspace(..)
   , AgentDriver(..), DriverEvent(..), StartProvider, StartRequest(..), PrivateSource(..), HubMessage(..)
   , Capabilities(..), ConfigChoice(..)
-  , AgentConversationView(..), AgentConversationHistory(..), agentConversationView
+  , AgentConversationView(..), AgentConversationHistory(..), AgentHistoryRef, agentConversationView, agentHistoryOwnerCurrent
   , AgentDirectoryRow(..), agentDirectoryRows, agentDirectoryRow
   , newAgentHub, newAgentHubWithLimits, closeAgentHub, spawnAgent, spawnAgentWithTask, reconnectAgent, registerAgent, updateExternalAgent, setExternalAgentBusy, cancelExternalAgentControls, renameAgent, renameAgentIfNamed
   , configureAgent, agentSteeringTurn, steerAgent, steerAgentAt, listAgents, statusAgent, sendAgent, sendAgentAt, waitAgent, cancelAgent, endAgent
@@ -57,10 +57,14 @@ data AgentConfigRef = AgentConfigRef !AgentId !Int !Int !Int deriving (Eq,Show)
 agentConfigAgent :: AgentConfigRef -> AgentId
 agentConfigAgent (AgentConfigRef ident _ _ _)=ident
 
+-- | A read-only transcript lifetime. Controls retain their own stricter
+-- configuration and cancellation receipts.
+data AgentHistoryRef = AgentHistoryRef !AgentId !Int deriving Eq
+
 -- | Changes to this small key require a new history source. Usage, queued
 -- counts and the current turn can change without affecting that source.
 data AgentConversationHistory = AgentConversationHistory
-  { conversationHistoryOwner :: !AgentConfigRef
+  { conversationHistoryOwner :: !AgentHistoryRef
   , conversationHistoryName :: !Text
   , conversationHistoryParent :: !(Maybe Text)
   , conversationHistoryStatus :: !Text
@@ -79,7 +83,6 @@ data AgentConversationView = AgentConversationView
   , agentViewCanSteer :: !Bool
   , agentViewBusy :: !Bool
   , agentViewLive :: !Bool
-  , agentViewHistorical :: !Bool
   }
 
 data AgentDirectoryRow = AgentDirectoryRow
@@ -754,6 +757,12 @@ entryCanReconnect :: Entry -> Bool
 entryCanReconnect entry=entryPhase entry==Recovered && not (entryExternal entry) &&
   isJust (entryKey entry) && supportsResume (entryCaps entry)
 
+-- | Admit a prepared history for this incarnation even after it stops.
+agentHistoryOwnerCurrent :: AgentHub -> AgentHistoryRef -> IO Bool
+agentHistoryOwnerCurrent (AgentHub _ _ ref) (AgentHistoryRef ident epoch)=do
+  state<-readTVarIO ref
+  pure (not (hubClosed state) && maybe False ((==epoch).entryEpoch) (M.lookup ident (hubEntries state)))
+
 -- | Snapshot display data and borrow the recent public suffix only when the
 -- caller's history key has changed. Public status/page authorization is the
 -- same; the internal view does not serialize events to calculate page sizes.
@@ -765,7 +774,7 @@ agentConversationView (AgentHub _ _ ref) actor ident previous=do
     entry<-maybe (Left "Unknown agent.") Right (M.lookup ident (hubEntries state))
     let phase=entryPhase entry
         live=phase `elem` [Idle,Running,Cancelling]
-        history=AgentConversationHistory (configurationRef entry) (spawnName (entrySpec entry))
+        history=AgentConversationHistory (AgentHistoryRef ident (entryEpoch entry)) (spawnName (entrySpec entry))
           (entryParentName state entry) (entryStatus entry) (entryNextEvent entry)
         recent
           | previous==Just history=Nothing
@@ -779,7 +788,7 @@ agentConversationView (AgentHub _ _ ref) actor ident previous=do
       , agentViewQueryBlock=queryBlock phase,agentViewCanReconnect=entryCanReconnect entry
       , agentViewCanSteer=isJust (eligibleSteeringTurn state entry)
       , agentViewBusy=phase `elem` [Starting,Running,Cancelling] || isJust (entryControl entry)
-      , agentViewLive=live,agentViewHistorical=phase `elem` [Recovered,Ended] }
+      , agentViewLive=live }
 
 -- Preserve the old exclusive ordinal cursor. A restored history can contain
 -- gaps, so taking the last hundred retained entries alone is insufficient.

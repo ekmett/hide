@@ -485,7 +485,7 @@ data QuestionProjection = QuestionProjection
 -- Captured incarnation, never a reusable provider/session display label.
 data BodyProvider
   = PrimaryBodyProvider !(StableName ProviderLaunch) !(Maybe (ProviderIdentity,Maybe Text))
-  | ChildBodyProvider !AH.AgentConfigRef
+  | ChildBodyProvider !AH.AgentHistoryRef
   | RecoveredBodyProvider !Unique
   deriving Eq
 

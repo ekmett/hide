@@ -547,6 +547,48 @@ checks=bracket temporary removePathForcibly $ \root ->
     let recoveredPath=root </> "newer-child.checkpoint"
         fakeDriver=AH.AgentDriver root "private-recovery-child" (AH.Capabilities False False False [])
           (\_ ->pure (Right (AH.Capabilities False False False []))) (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult))) (pure ()) (pure ()) (\_ _ _ _->pure (Left "unsupported"))
+    C.withConsoles $ \consoles->
+      withConversationAt Nothing (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput)
+        (Just ConversationInput.childInput) consoles root $ \conversation->withTextPresentation $ \presentation->do
+          let hub=AR.agentHub (conversationAgents conversation)
+              initial=initialDesktop (80,25)
+              adopt d effects=snd <$> conversationEffects conversation (\desktop _->pure (False,desktop)) d effects
+              showChild ident d=adopt d [AgentSidebarAction (ShowAgent ident)]
+              await marker d=timeout 5000000 (loop d) >>= maybe (fail ("Missing child history: "++T.unpack marker)) pure
+                where loop current=do
+                        next<-tickBody presentation conversation current
+                        if marker `T.isInfixOf` activeText next then pure next else threadDelay 10000 >> loop next
+              output text=object ["text" .= (text::T.Text)]
+          ended<-AH.registerAgent hub "Ended child" root fakeDriver >>= right
+          AH.recordAgentEvent hub ended "output" (output "history from an ended child")
+          _<-AH.endAgent hub AH.Human ended >>= right
+          endedView<-showChild ended initial >>= await "history from an ended child"
+          ensure "an ended child opens readable history with its name and no Query"
+            (conversationTitle endedView=="Ended child" && not (submitChatAvailable QuerySubmit endedView) &&
+              null (childAgentSettings endedView))
+          let draft=setComposerInput (newBuffer "draft kept for later") (Selection 1 5) True endedView
+              (requested,effects)=runCommand (SubmitChat QuerySubmit) draft
+          ensure "read-only child history leaves the draft editable"
+            (null effects && contents (composerBuffer requested)=="draft kept for later" &&
+              composerSelection requested==Selection 1 5)
+
+          active<-AH.registerAgent hub "Live then ended" root fakeDriver >>= right
+          AH.recordAgentEvent hub active "output" (output "first visible child message")
+          live<-showChild active initial >>= await "first visible child message"
+          AH.recordAgentEvent hub active "output" (output "final message before end")
+          _<-AH.endAgent hub AH.Human active >>= right
+          final<-await "final message before end" live
+          ensure "an ended visible child adopts its final events without replacing its name"
+            (conversationTitle final=="Live then ended" && not (submitChatAvailable QuerySubmit final))
+
+          failedChild<-AH.registerAgent hub "Disconnected child" root fakeDriver >>= right
+          emit<-AH.updateExternalAgent hub failedChild fakeDriver >>= right
+          emit (AH.ProviderUpdate "output" (output "last message before disconnect"))
+          emit AH.ProviderClosed
+          failedView<-showChild failedChild initial >>= await "last message before disconnect"
+          ensure "a disconnected child opens its final history without allowing Query"
+            (conversationTitle failedView=="Disconnected child" && not (submitChatAvailable QuerySubmit failedView))
+
     recoveredChild<-environment "THC_EDIT_SESSION" (Just (sessionId recoveryRecord)) $ C.withConsoles $ \consoles -> withConversationAt (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \conversation -> withTextPresentation $ \presentation->do
       let agents=conversationAgents conversation
           hub=AR.agentHub agents
@@ -600,6 +642,15 @@ checks=bracket temporary removePathForcibly $ \root ->
         sameDraft<-versionCurrent version (composerBuffer denied)
         ensure "unavailable child input cannot consume the recovered draft or create a submission"
           (null effects && sameDraft && composerSelection denied==composerSelection readonly && agentQueued denied==0)
+      (_,hubOnly)<-conversationEffects conversation (\d _->pure (False,d)) (initialDesktop (80,25))
+        [AgentSidebarAction (ShowAgent recoveredChild)]
+      let awaitHubHistory current=do
+            next<-tickBody presentation conversation current
+            if "older Hub history" `T.isInfixOf` activeText next then pure next
+              else threadDelay 10000 >> awaitHubHistory next
+      restoredHub<-timeout 5000000 (awaitHubHistory hubOnly) >>= maybe (fail "Recovered Hub-only history timed out") pure
+      ensure "a recovered child without a Desktop body reads its saved Hub history"
+        (conversationTitle restoredHub=="Recovered child" && not (submitChatAvailable QuerySubmit restoredHub))
     environment "THC_EDIT_SESSION" (Just (sessionId recoveryRecord)) $ C.withConsoles $ \consoles -> withConversationAt (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles root $ \conversation -> withTextPresentation $ \presentation->do
       recovered<-readCheckpoint recoveredPath (initialDesktop (80,25)) >>= right
       closedRetained<-tickBody presentation conversation recovered

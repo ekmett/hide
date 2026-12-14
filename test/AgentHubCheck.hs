@@ -301,7 +301,15 @@ checks=do
     oldEvents<-updateExternalAgent hub owner actual >>= right
     oldEvents (ProviderUsage 10 100)
     previousView<-agentConversationView hub Human owner Nothing >>= right
+    let historyOwner=conversationHistoryOwner (agentViewHistory previousView)
+    oldEvents (ProviderCapabilities (driverCapabilities actual))
+    settingsView<-agentConversationView hub Human owner (Just (agentViewHistory previousView)) >>= right
+    sameOwner<-agentHistoryOwnerCurrent hub historyOwner
+    ensure "a settings update recaptures history without retiring its body owner"
+      (sameOwner && isJust (agentViewRecentEvents settingsView) &&
+        conversationHistoryOwner (agentViewHistory settingsView)==historyOwner)
     newEvents<-updateExternalAgent hub owner actual >>= right
+    ensure "provider replacement retires the old history owner" . not =<< agentHistoryOwnerCurrent hub historyOwner
     newEvents (ProviderUpdate "output" (object ["text" .= ("current primary"::T.Text)]))
     newEvents (ProviderUsage 20 100)
     oldEvents (ProviderUpdate "output" (object ["text" .= ("stale primary"::T.Text)]))

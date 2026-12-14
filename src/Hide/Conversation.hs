@@ -1291,12 +1291,12 @@ captureConversationSources (ConversationState _ ref _ agents) desktop=do
           source<-captureConversationSource target primary (TranscriptPrimary (displayedPrimaryTranscript state)) (conversationSource view)
           pure view {conversationSource=Just source}
       | not (T.null target),Just (ChildTranscript history _ records)<-M.lookup target (childRecords state)=do
-          receipt<-AH.agentConfiguration (AR.agentHub agents) (AH.AgentId target)
-          case receipt of
-            Right (owner,_) | owner==AH.conversationHistoryOwner history->do
-              source<-captureConversationSource target (ChildBodyProvider owner) records (conversationSource view)
-              pure view {conversationSource=Just source}
-            _->pure view
+          let owner=AH.conversationHistoryOwner history
+          current<-AH.agentHistoryOwnerCurrent (AR.agentHub agents) owner
+          if current then do
+            source<-captureConversationSource target (ChildBodyProvider owner) records (conversationSource view)
+            pure view {conversationSource=Just source}
+            else pure view
       | otherwise=pure view
 
 -- Capture only immutable roots and small presentation/lifetime receipts. Every
@@ -1319,11 +1319,12 @@ conversationBodyRequests (ConversationState _ ref _ agents) desktop=do
           recovered=case conversationLogical view of
             Just logical | RecoveredBodyProvider{}<-logicalBodyProvider logical,not owns->Just logical
             _->Nothing
-      captured<-if T.null target then pure (Just primary) else do
-        receipt<-AH.agentConfiguration (AR.agentHub agents) (AH.AgentId target)
-        pure $ case (child,receipt) of
-          (Just (ChildTranscript history _ _),Right (owner,_)) | owner==AH.conversationHistoryOwner history->Just (ChildBodyProvider owner)
-          _->Nothing
+      captured<-if T.null target then pure (Just primary) else case child of
+        Just (ChildTranscript history _ _)->do
+          let owner=AH.conversationHistoryOwner history
+          current<-AH.agentHistoryOwnerCurrent (AR.agentHub agents) owner
+          pure (if current then Just (ChildBodyProvider owner) else Nothing)
+        Nothing->pure Nothing
       schema<-traverse (\q->evaluate (QuestionSchema (questionToken q) (questionText q) (questionChoices q))) question
       -- Retain the pending question lifetime until a question-free body is
       -- adopted, even if cancellation races its first preparation.
@@ -1986,7 +1987,9 @@ paintView :: Text -> Bool -> State -> Desktop -> IO Desktop
 paintView target opening state desktop
   | not opening && M.notMember target (conversationViews desktop)=pure desktop
   | otherwise=do
-      ready<-ensureEditorWithState opening state target (if T.null target then "Primary" else target) desktop
+      let name=if T.null target then "Primary"
+            else maybe target conversationName (M.lookup target (conversationViews desktop))
+      ready<-ensureEditorWithState opening state target name desktop
       pure $ if not (T.null target) then ready else ready {conversationViews=M.adjust (admitQuestion ready) target (conversationViews ready)}
   where
     admitQuestion ready view=case conversationBody view of
@@ -2520,7 +2523,7 @@ refreshChildConversation (ConversationState _ ref _ agents) d=do
               conversationViews=M.adjust (\shown->shown {conversationName=name}) target (conversationViews original)}
         -- Desktop and Hub checkpoints are independent. Keep a recovered view
         -- until a live/reconnected child owns its transcript again.
-        let frozen=isNothing previous && AH.agentViewHistorical view &&
+        let frozen=isNothing previous && not (AH.agentViewLive view) &&
               maybe False (\logical->case logicalBodyProvider logical of
                 RecoveredBodyProvider{}->True; _->False) (conversationLogicalBody target projected)
             missingPresenter=isNothing (conversationPresenter current) && maybe False
