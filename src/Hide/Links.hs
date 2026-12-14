@@ -165,7 +165,7 @@ prepareLink stream columns directory origin target=do
       let base=maybe directory takeDirectory origin
       case parseURIReference (T.unpack target) of
         Just uri | null (uriScheme uri), uriAuthority uri==Nothing, null (uriQuery uri)->do
-          decoded<-maybe (ioError (userError "Invalid path")) (pure . drop 1) (uriFilePath ("file:///"<>T.pack (uriPath uri)))
+          decoded<-maybe (ioError (userError "Invalid path")) pure (decodePath (uriPath uri))
           let path=if null decoded then fromMaybe base origin else if isAbsolute decoded then decoded else base </> decoded
           absolute<-canonicalizePath (normalise path)
           pure (absolute,T.pack (drop 1 (uriFragment uri)))

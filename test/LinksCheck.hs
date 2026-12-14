@@ -203,7 +203,7 @@ checks=bracket temporary removePathForcibly $ \root->do
             ordinary=frontend source M.empty
             applyKey chord mods=fst . Protocol.applyInput (Protocol.Key chord mods)
             backCaption state=[menuShortcut state item | item@(MenuItem _ _ HelpBack)<-menuItemsFor state helpSlot]
-            target state=documentMarkdownPath (doc state)==documentMarkdownPath (doc jumped)
+            stillAtDestination state=documentMarkdownPath (doc state)==documentMarkdownPath (doc jumped)
         check "Help shortcuts use the active platform's map"
           (lookup "Alt+Left" (focusedBindingChords stock)==Just "hide.help.back" &&
             restored (applyKey "ArrowLeft" [V.MAlt] stock) &&
@@ -211,11 +211,11 @@ checks=bracket temporary removePathForcibly $ \root->do
         check "Remapped Help Back uses its new chord and menu caption"
           (lookup "F11" (focusedBindingChords custom)==Just "hide.help.back" &&
             backCaption custom==["F11"] && restored (applyKey "F11" [] custom) &&
-            target (applyKey "ArrowLeft" [V.MAlt] custom) &&
+            stillAtDestination (applyKey "ArrowLeft" [V.MAlt] custom) &&
             boundKeyCommand V.KLeft [V.MAlt] rebound==Just (CursorLeft False) &&
-            target (applyKey "ArrowLeft" [V.MAlt] rebound))
+            stillAtDestination (applyKey "ArrowLeft" [V.MAlt] rebound))
         check "Unbinding Help Back removes the accelerator, leaving its menu command"
-          (backCaption disabled==[""] && target (applyKey "ArrowLeft" [V.MAlt] disabled) &&
+          (backCaption disabled==[""] && stillAtDestination (applyKey "ArrowLeft" [V.MAlt] disabled) &&
             restored (fst (Protocol.applyInput (Protocol.MenuCommand HelpBack) disabled)))
         if mac then check "Cocoa's Help Back accelerator follows the focused map"
           (nativeMenuShortcut stock HelpBack==("\xf702",4) &&
@@ -235,8 +235,8 @@ checks=bracket temporary removePathForcibly $ \root->do
           let next state=case focusedHelp state of
                 Just focus->fst (applyEditorLink (helpLinkOrigin state focus) prepared state)
                 Nothing->error "Missing focused Help"
-              navigated=iterate next jumped !! 6
-              afterFour=iterate (fst . handleEvent backKey) navigated !! 4
+              navigated=foldr (.) id (replicate 6 next) jumped
+              afterFour=foldr (.) id (replicate 4 (fst . handleEvent backKey)) navigated
           check "Help Back keeps only four prepared pages"
             (commandEnabled navigated HelpBack && not (commandEnabled afterFour HelpBack))
         Nothing->error "Missing Help origin after navigation"

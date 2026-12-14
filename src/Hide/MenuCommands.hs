@@ -142,11 +142,12 @@ withHelpSearchMenu :: DocsCommands -> MenuHost -> SidebarHost -> IO a -> IO a
 withHelpSearchMenu docs host sidebar use=withRegistry $ \registry->do
   search<-registerCommand registry (CommandDef "hide.help.search-submit" "Search documentation" hidden hidden $ \submitted (captured,query)->
     if sidebarOrigin submitted/=Plugin.HumanMenu then pure (Left (CommandRejected "Documentation search requires the human.")) else do
-      result<-searchEditorDocs docs (T.strip query)
+      let searchText=T.strip query
+      result<-searchEditorDocs docs searchText
       case result of
         Left err->pure (Left err)
         Right (root,value)->do
-          prepared<-prepareHelpSearch (sidebarColumns captured) (T.strip query) root value
+          prepared<-prepareHelpSearch (sidebarColumns captured) searchText root value
           pure (SidebarHelpSearch <$> prepared)) >>= required
   open<-registerCommand registry (CommandDef "hide.help.search" "Search documentation…" hidden hidden $ \captured ()->
     if sidebarOrigin captured/=Plugin.HumanMenu then pure (Left (CommandRejected "Documentation search requires the human.")) else
@@ -163,14 +164,15 @@ withHelpSearchMenu docs host sidebar use=withRegistry $ \registry->do
     required=either (ioError . userError . show) pure
 
 prepareHelpSearch :: Int -> T.Text -> FilePath -> Value -> IO (Either CommandError LinkResult)
-prepareHelpSearch columns query root value=case parseEither parseResults value of
+prepareHelpSearch viewportColumns query root value=case parseEither parseResults value of
   Left _->pure (Left (CommandRejected "Could not read documentation search results."))
   Right (entries,more)->do
     let styled=styledText (Syntax.Heading 1) "Documentation search\n\n"<>
           (if null entries then styledText Plain "No matches." else concat entries)<>
           (if more then styledText Plain "More matches are available. Use a more specific query." else [])
-    Right <$> prepareHelpSearchResults columns root styled
+    Right <$> prepareHelpSearchResults viewportColumns root styled
   where
+    needle=T.toCaseFold query
     parseResults=withObject "documentation search" $ \o->do
       entries<-(o .: "matches" :: Parser [Value]) >>= mapM entry
       more<-o .: "hasMore"
@@ -185,12 +187,12 @@ prepareHelpSearch columns query root value=case parseEither parseResults value o
         Left _->fail "Invalid documentation result path"
         Right _->do
           let suffix=":"<>T.pack (show line)
-              label=clean (max 1 (columns-T.length suffix)) (T.pack (takeFileName relative))<>suffix
-              (before,match)=T.breakOn (T.toCaseFold query) (T.toCaseFold text)
+              label=clean (max 1 (viewportColumns-T.length suffix)) (T.pack (takeFileName relative))<>suffix
+              (before,match)=T.breakOn needle (T.toCaseFold text)
               column=if T.null match then 0 else sourceColumn (T.length before) text
               target=helpSearchTarget relative line column heading
           pure (styledText (LinkStyle target Literal) label<>
-            styledText Plain ("\n"<>clean columns (T.strip (T.drop column text))<>"\n\n"))
+            styledText Plain ("\n"<>clean viewportColumns (T.strip (T.drop column text))<>"\n\n"))
     clean limit text=
       let visible=T.map (\c->if isControl c then ' ' else c) (T.take limit text)
       in T.copy (T.take (columnOffset visible limit) visible)

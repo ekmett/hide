@@ -148,9 +148,9 @@ helpSearchChecks=bracket temporary removePathForcibly $ \directory->
         case snd (handleEvent enter selected) of
           [FollowLink origin target]->do
             forM_ ["hide-doc:outside.md#L1:0","hide-doc:docs/%2e%2e/outside.md#L1:0","hide-doc:https://example.test/#L1:0"] $ \outside->do
-              (refused,packet)<-followEditorLink True selected origin outside
+              (unchanged,packet)<-followEditorLink True selected origin outside
               check "Help result targets cannot leave the bundled corpus"
-                (packet==Nothing && isResult refused && position refused==position selected)
+                (packet==Nothing && isResult unchanged && position unchanged==position selected)
             (linked,_)<-followEditorLink True selected origin target
             let (back,backEffects)=runCommand HelpBack linked
                 (backAgain,_)=runCommand HelpBack back
