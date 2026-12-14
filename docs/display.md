@@ -183,6 +183,10 @@ unchanged input target. Closing its dialog, editing or moving the selection,
 switching input focus, or reconnecting retires it; request Paste again. Direct
 terminal/browser paste and text composition still go to the current input.
 
+In the browser, Streamer mode blocks **Copy** and **Cut** in private dialog
+fields, including launch settings and saved session IDs. A blocked **Cut**
+leaves the text in the field.
+
 The browser frontend handles these shortcuts when its editor has focus:
 
 | Action | Windows/Linux | Mac |
