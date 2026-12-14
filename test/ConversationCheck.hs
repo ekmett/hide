@@ -268,11 +268,35 @@ submit runtime action d=let (next,effects)=runCommand (SubmitChat action) d in
 openChild :: ConversationState -> AH.AgentId -> Desktop -> IO Desktop
 openChild runtime ident d=snd <$> conversationEffects runtime (\value _->pure (False,value)) d [AgentSidebarAction (ShowAgent ident)]
 
+resumeMenuChecks :: IO ()
+resumeMenuChecks=withEditorFixture "" (initialDesktop (100,35)) $ \primary->
+  withEditorFixture "child" primary $ \fixtures->
+  withConversationMenusFixture Nothing fixtures $ \mounted->do
+    let bindings=either (error . T.unpack) id (configuredBindings []
+          (M.singleton "terminal" (M.singleton "global" (M.singleton "hide.agents.resume" ["Ctrl+Shift+F11"]))))
+        child=mounted {keyBindings=bindings}
+        primaryView=selectConversationView "" "Primary" child
+        toolsResume=case [cmd | (index,("Tools",_,_))<-zip [0..] menus,
+                          MenuItem "Resume session…" _ cmd<-menuItemsFor primaryView index] of
+          [cmd@RegisteredMenu{}]->cmd
+          _->error "Missing registered Resume session menu item"
+        shortcut=V.EvKey (V.KFun 11) [V.MCtrl,V.MShift]
+        enabled d=menuCommandAvailable d toolsResume && menuCommandAvailable d AgentResume
+        effects d=[snd (runCommand toolsResume d),snd (runCommand AgentResume d),snd (handleEvent shortcut d)]
+    check "child view disables Resume in Tools and at command dispatch"
+      (conversationTarget child=="child" && not (menuCommandAvailable child toolsResume) &&
+       not (menuCommandAvailable child AgentResume) && all null (effects child))
+    check "switching to Primary restores the same Resume menu and shortcut"
+      (conversationTarget primaryView=="" && enabled primaryView && case (toolsResume,effects primaryView) of
+        (RegisteredMenu reference _,actual)->all (==[InvokeMenu reference HideMenu.HumanMenu Nothing]) actual
+        _->False)
+
 -- Draft code is ordinary Markdown carried by the existing Buffer. Exercise
 -- user edits and submitted/copy payloads, without depending on bubble artwork.
 composerCodeChecks :: AllocationProfile -> IO ()
 composerCodeChecks profile=do
   questionInsertionChecks profile
+  resumeMenuChecks
   withEditorFixture "" (initialDesktop (100,35)) $ \primary->
     withEditorFixture "child" primary $ \fixtures->do
       let press key mods=fst . handleEvent (V.EvKey key mods)

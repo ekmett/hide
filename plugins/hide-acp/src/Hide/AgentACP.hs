@@ -39,7 +39,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Vector as V
 import System.Directory (canonicalizePath)
-import System.IO.Error (isDoesNotExistError)
+import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Timeout (timeout)
 import qualified Hide.ACP as A
 import Hide.Plugin.Agent
@@ -84,6 +84,8 @@ startACPProvider kind _identity launch endpoints context host request emit=safel
   client<-A.startClient launch root `catch` \err ->
     if isDoesNotExistError err
       then raise "ACP provider executable could not be found or started. Check Executable in Options > Agents on the host running Hide."
+    else if isPermissionError err
+      then raise "Permission denied starting the ACP provider. Check that Executable in Options > Agents can be run on the host running Hide."
       else throwIO err
   runtime<-Runtime client <$> newMVar M.empty <*> newTVarIO True <*> newTVarIO False <*> newIORef False
     <*> newIORef Nothing <*> pure (startResume request <|> (sourceSessionKey <$> startSource request)) <*> pure bearerKeys <*> pure emit <*> pure host

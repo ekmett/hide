@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE CPP, OverloadedStrings #-}
 -- |
 -- Module      : AgentACPCheck
 -- Copyright   : (c) 2026 Edward Kmett
@@ -71,6 +71,17 @@ checks=bracket temporary removePathForcibly $ \root -> do
     Left reason->check "missing provider gives actionable guidance without launch details"
       (reason=="ACP provider executable could not be found or started. Check Executable in Options > Agents on the host running Hide.")
     Right unexpected->driverStop unexpected >> error "missing provider started"
+#ifndef mingw32_HOST_OS
+  let deniedPath=root </> "non-executable-provider"
+      deniedLaunch=ProviderLaunch deniedPath ["private-argument"] [("TOKEN","private-value")]
+  writeFile deniedPath "#!/bin/sh\nexit 0\n"
+  getPermissions deniedPath >>= setPermissions deniedPath . setOwnerExecutable False
+  denied<-startChild deniedLaunch [] "" denyPermission request emit
+  case denied of
+    Left reason->check "non-executable provider gives actionable guidance without launch details"
+      (reason=="Permission denied starting the ACP provider. Check that Executable in Options > Agents can be run on the host running Hide.")
+    Right unexpected->driverStop unexpected >> error "non-executable provider started"
+#endif
   let unauthenticated=launch {environment=("AUTH_REQUIRED","yes"):environment launch}
   loginRequired<-startChild unauthenticated [] "" denyPermission request emit
   case loginRequired of

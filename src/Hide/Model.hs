@@ -774,12 +774,14 @@ commandEnabled d ExportBuffer = dialog d==Nothing && not (questionActive d) && m
 commandEnabled d Download = browserFrontend d && maybe False ((==Nothing) . documentLabel) (activeDocument d)
 commandEnabled d GoToMessage | menusActive d = maybe False (commandEnabled d . contributionCommand d) (find ((=="hide.messages.go-to") . Plugin.menuName . Plugin.menuReference) (contributedMenus d))
 commandEnabled d (DebugCommand "breakpoint") | menusActive d = maybe False (commandEnabled d . contributionCommand d) (find ((=="hide.debug.toggle-breakpoint") . Plugin.menuName . Plugin.menuReference) (contributedMenus d))
+commandEnabled d AgentResume | not (T.null (conversationTarget d)) = False
 commandEnabled d cmd | cmd `elem` [AgentNew,AgentResume,Conversation,AgentOptions,AgentGuidance,AgentCopyRaw,AgentCancel] = any ((==sessionCommandName cmd) . Plugin.menuName . Plugin.menuReference) (contributedMenus d) && dialog d==Nothing
 commandEnabled d Help | menusActive d = any ((=="hide.help.contents") . Plugin.menuName . Plugin.menuReference) (contributedMenus d)
 commandEnabled d (TreeCommand trace _) = dialog d==Nothing && maybe False (hitCurrent trace) (sideTree d)
 commandEnabled d (RegisteredMenu reference _) = dialog d==Nothing && case find ((==reference) . Plugin.menuReference) (contributedMenus d) of
   Nothing -> False
   Just item | Plugin.menuName (Plugin.menuReference item)=="hide.agents.model" -> conversationChoicesAvailable d
+  Just item | Plugin.menuName (Plugin.menuReference item)==sessionCommandName AgentResume -> commandEnabled d AgentResume
   Just item | Plugin.menuSlot item=="context.source" -> case sourceInvocationTarget d of
     Just target@SourceTarget{} -> contextTargetCurrent d {contextTarget=Just target} && maybe False (textBuffer . documentBuffer) (activeDocument d)
     _ -> False
