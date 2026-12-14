@@ -11,7 +11,7 @@
 -- The public API supplies checked arguments and codecs; this module owns path
 -- confinement, native file reads and traversal budgets. All IO runs on the
 -- invoking worker. Help and plugin tools use the same scoped operations.
-module Hide.Documentation (DocsContext, readCommand, listCommand, searchCommand) where
+module Hide.Documentation (DocsContext, readCommand, listCommand, searchCommand, readEditorDocument) where
 
 import Hide.FileIO (withFileRead)
 
@@ -99,6 +99,12 @@ resolveDoc root relative=do
 
 maxFileBytes :: Int
 maxFileBytes=1048576
+
+-- | Open a checked search hit through the same confined reader as the tools.
+readEditorDocument :: FilePath -> FilePath -> IO (Either Text Text)
+readEditorDocument root path=case readArguments "editor" path 1 1 of
+  Left err->pure (Left err)
+  Right checked->fmap snd <$> readDocument root (readPath checked)
 
 readDocument :: FilePath -> FilePath -> IO (Either Text (Int,Text))
 readDocument root path=do

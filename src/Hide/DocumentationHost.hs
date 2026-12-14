@@ -11,7 +11,7 @@
 -- path metadata before returning worker actions; filesystem discovery never
 -- holds the UI lock. Retirement applies to read, list and search alike, and
 -- Help uses the same read command as the linked plugin.
-module Hide.DocumentationHost (DocsCommands, withDocsCommands, docsServices, captureDocsContext, readDocs) where
+module Hide.DocumentationHost (DocsCommands, withDocsCommands, docsServices, captureDocsContext, readDocs, searchEditorDocs) where
 
 import Control.Exception (evaluate)
 import Control.Monad (unless, when)
@@ -45,6 +45,15 @@ withDocsCommands use=withRegistry $ \registry->do
 -- | Native Help and plugin reads share this exact registration.
 readDocs :: DocsCommands -> DocsContext -> ReadArguments -> IO (Either CommandError ReadPage)
 readDocs (DocsCommands registry command _ _)=invoke registry command
+
+-- The human Help menu has one fixed corpus and no user-supplied path.
+searchEditorDocs :: DocsCommands -> Text -> IO (Either CommandError (FilePath,Value))
+searchEditorDocs (DocsCommands registry _ _ command) query=case searchArguments "editor" query Nothing 0 24 False of
+  Left _->pure (Left (InvalidArguments "Enter 1–256 characters of search text."))
+  Right arguments->do
+    root<-corpusRoot "" "editor"
+    result<-invoke registry command (const (pure root)) arguments
+    pure ((,) root <$> result)
 
 -- | Closed capabilities expose bounded documentation operations, never corpus
 -- roots or arbitrary paths. Invoke on the caller's worker after policy admission.

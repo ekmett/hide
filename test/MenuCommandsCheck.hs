@@ -14,7 +14,7 @@ import Control.Exception (bracket,bracket_,finally)
 import Control.Concurrent.MVar
 import System.Directory (canonicalizePath,getCurrentDirectory,getTemporaryDirectory,createDirectory,removeFile,removePathForcibly)
 import System.Environment (lookupEnv,setEnv,unsetEnv)
-import Control.Monad (unless)
+import Control.Monad (forM_,unless)
 import Data.Aeson
 import qualified Data.Text as T
 import qualified Graphics.Vty as V
@@ -26,6 +26,7 @@ import qualified Data.Map.Strict as M
 import qualified Hide.App as App
 import Hide.Buffer (bufferLineAt,contents)
 import Hide.DocumentationHost
+import Hide.Accessibility (SemanticAudience(..),sourceSemantics)
 import System.FilePath ((</>))
 import System.IO (openTempFile,hClose)
 import qualified Data.Text.IO as TIO
@@ -34,11 +35,13 @@ import Hide.MenuCommands
 import Hide.Model
 import Hide.Plugin.Command (withRegistry,registerCommand,CommandDef(..),Codec(..))
 import qualified Hide.Plugin.Menu as Plugin
-import Hide.Links (followLink,prepareMarkdown)
+import Hide.Links (applyLink,followEditorLink,followLink,prepareMarkdown)
+import Hide.SidebarCommands (withSidebarCommands,sidebarEffects,tickSidebar)
 import MenuExtension
 import Data.Aeson.Types (parseEither)
-import Hide.GuestAccess (beginGuestInput)
+import Hide.GuestAccess (beginGuestInput,guestKeyboardAllowed,guestTransitionAllowed)
 import Hide.Protocol
+import qualified Hide.Protocol as Protocol
 import Hide.Frontend (decodeKey)
 import Hide.RemoteTerminal (terminalEventInput)
 import Hide.RemoteWindow
@@ -48,6 +51,73 @@ checks :: IO ()
 checks=bracket (lookupEnv "hide_datadir") (maybe (unsetEnv "hide_datadir") (setEnv "hide_datadir")) $ \_->do
   getCurrentDirectory >>= setEnv "hide_datadir"
   runChecks
+  helpSearchChecks
+
+helpSearchChecks :: IO ()
+helpSearchChecks=bracket temporary removePathForcibly $ \directory->
+  bracket (lookupEnv "hide_datadir" <* setEnv "hide_datadir" directory)
+    (maybe (unsetEnv "hide_datadir") (setEnv "hide_datadir")) $ \_->do
+    createDirectory (directory </> "docs")
+    let query="needle [literal](https://example.test)"
+        original=directory </> "docs" </> "contents.md"
+        guide=directory </> "docs" </> "start.md"
+    writeFile (directory </> "README.md") "# Test editor"
+    TIO.writeFile original "# Contents\n\n[Start](start.md)"
+    TIO.writeFile guide ("# Chapter\n\n"<>query<>"\n")
+    TIO.writeFile (directory </> "outside.md") (query<>" outside corpus")
+    canonicalGuide<-canonicalizePath guide
+    withSidebarCommands $ \sidebar->withDocsCommands $ \docs->withMenuCommands docs $ \host->
+      withHelpSearchMenu docs host sidebar $ do
+        metadata<-Plugin.menuSnapshot (menuContributions host)
+        reference<-case [ref | item<-metadata,let ref=Plugin.menuReference item,Plugin.menuName ref=="hide.help.search"] of
+          [ref]->pure ref
+          _->error "Missing Help search contribution"
+        prepared<-prepareMarkdown 76 original "" "# Contents\n\n[Start](start.md)"
+        let (opened,_)=applyLink prepared (initialDesktop (80,25))
+            tab=V.EvKey (V.KChar '\t') []
+            enter=V.EvKey V.KEnter []
+            initial=(fst (handleEvent tab opened)) {contributedMenus=metadata,menusActive=True}
+            core=sidebarEffects sidebar (\current requests->if null requests then pure (False,current) else error "Unexpected Help search effect")
+            tick current=tickMenus host core current >>= tickSidebar sidebar core
+            await label predicate start=timeout 5000000 (loop start) >>= maybe (error label) pure
+              where loop current=do
+                      updated<-tick current
+                      if predicate updated then pure updated else threadDelay 5000 >> loop updated
+            check label condition=unless condition (error label)
+            position state=(\w->(selection w,scrollRow w,scrollColumn w)) <$> activeWindow state
+            isResult state=maybe False documentPrivate (activeDocument state)
+        (_,denied)<-menuEffects host core initial [InvokeMenu reference Plugin.AgentMenu Nothing]
+        check "guest cannot open the documentation search form" (dialog denied==Nothing)
+        (_,pending)<-menuEffects host core initial [InvokeMenu reference Plugin.HumanMenu Nothing]
+        form<-await "Documentation search form did not open" ((/=Nothing) . dialog) pending
+        check "documentation search query is private" (not (guestKeyboardAllowed form))
+        let typed=fst (applyInput (Protocol.Paste query) form)
+            (submitted,request)=handleEvent enter typed
+        (_,running)<-core submitted request
+        results<-await "Documentation search result did not arrive" isResult running
+        let result=maybe (error "Missing Help result") id (activeDocument results)
+            excerpts=[sourceSemantics GuestSemantics results,sourceSemantics OwnerSemantics results {streamerMode=True}]
+        check "help search links only to the bundled corpus and renders snippets inertly"
+          (query `T.isInfixOf` contents (documentBuffer result) &&
+            map (\(_,_,target)->target) (documentLinks result)==["hide-doc:docs/start.md#chapter"] &&
+            all (==object ["present" .= False,"readOnly" .= True]) excerpts)
+        let selected=fst (handleEvent tab results)
+        case snd (handleEvent enter selected) of
+          [FollowLink origin target]->do
+            forM_ ["hide-doc:outside.md","hide-doc:docs/%2e%2e/outside.md","hide-doc:https://example.test/"] $ \outside->do
+              (refused,packet)<-followEditorLink True selected origin outside
+              check "Help result targets cannot leave the bundled corpus"
+                (packet==Nothing && isResult refused && position refused==position selected)
+            (linked,_)<-followEditorLink True selected origin target
+            let (back,backEffects)=runCommand HelpBack linked
+                (backAgain,_)=runCommand HelpBack back
+            guestBack<-guestTransitionAllowed linked back backEffects
+            check "opening a search result and going Back preserves both Help selections"
+              ((activeDocument linked >>= documentMarkdownPath)==Just canonicalGuide &&
+               position back==position selected && position backAgain==position initial &&
+               (activeDocument backAgain >>= documentMarkdownPath)==Just original)
+            check "guest cannot restore private search results through Help Back" (not guestBack)
+          _->error "Help search result could not be opened by keyboard"
 
 runChecks :: IO ()
 runChecks=withDocsCommands $ \docs->withRegistry $ \registry->withMenuCommands docs $ \host->do

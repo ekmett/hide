@@ -14,8 +14,9 @@
 -- installed as an immutable document. External resources travel as HTTP(S) URLs
 -- or bounded MIME-tagged bytes, never a remote filesystem path. Native openers
 -- receive argument vectors; their process exit is reaped asynchronously.
-module Hide.Links (helpDocumentPath, followLink, followEditorLink, prepareLink, prepareMarkdown, LinkResult, applyLink, applyEditorLink, openResource, validWebURL, openerCommand) where
+module Hide.Links (helpDocumentPath, followLink, followEditorLink, prepareLink, prepareMarkdown, prepareHelpSearchResults, helpSearchTarget, LinkResult, applyLink, applyEditorLink, openResource, validWebURL, openerCommand) where
 
+import Hide.Documentation (readEditorDocument)
 import Hide.FileIO (withFileRead)
 
 import Control.Concurrent (forkIO)
@@ -25,13 +26,13 @@ import Data.Aeson
 import Data.Aeson.Types (parseEither)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64 as B64
-import qualified Data.Map.Strict as M
 import Data.Char (isAlphaNum,toLower)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Network.URI (parseURIReference,uriScheme,uriAuthority,uriRegName,uriPath,uriFragment,uriQuery)
+import Network.URI (escapeURIString,isUnreserved,parseURIReference,uriScheme,uriAuthority,uriRegName,uriPath,uriFragment,uriQuery)
+import Paths_hide (getDataFileName)
 import System.Directory (canonicalizePath,getTemporaryDirectory)
 import System.FilePath ((</>),takeDirectory,takeExtension,isAbsolute,normalise)
 import System.Info (os)
@@ -42,11 +43,21 @@ import Hide.Buffer (bufferLength)
 import Hide.LSP (uriFilePath)
 import Hide.Markdown (renderMarkdownWithShellBlocks)
 import Hide.Model
-import Hide.Syntax (styledContents,splitStyledText)
+import Hide.Syntax (StyledText,styledContents,splitStyledText)
 
 -- | The bundled entry used by interactive Help and preview scenes.
 helpDocumentPath :: FilePath
 helpDocumentPath = "docs/README.md"
+
+helpFragment :: Text -> Text
+helpFragment=T.intercalate "-" . T.words . T.filter (\c->isAlphaNum c || c==' ' || c=='-' || c=='_') . T.toLower
+
+-- The private results page links through a closed editor-corpus operation.
+-- Never turn a search hit into a general filesystem or external-resource link.
+helpSearchTarget :: FilePath -> Maybe Text -> Text
+helpSearchTarget relative heading="hide-doc:"<>T.pack (escapeURIString (\c->isUnreserved c || c=='/') relative)<>
+  (if T.null fragment then "" else "#"<>T.pack (escapeURIString isUnreserved (T.unpack fragment)))
+  where fragment=maybe "" helpFragment heading
 
 -- | Accept control-free absolute HTTP(S) URLs with a nonempty host.
 validWebURL :: Text -> Bool
@@ -84,7 +95,16 @@ prepareLink stream columns directory origin target=do
     Left (_::IOException)->LinkExternal "Cannot open link: the target is missing, unreadable or unsupported." Nothing
     Right value->value
   where
-    run | validWebURL target=external (object ["type" .= ("open-resource"::Text),"url" .= target])
+    run | Just reference<-T.stripPrefix "hide-doc:" target=do
+            (relative,fragment)<-case parseURIReference (T.unpack reference) of
+              Just uri | null (uriScheme uri),uriAuthority uri==Nothing,null (uriQuery uri),
+                Just file<-decodePath (uriPath uri),not (isAbsolute file)->
+                  pure (file,maybe "" T.pack (decodePath (drop 1 (uriFragment uri))))
+              _->ioError (userError "Invalid documentation link")
+            root<-getDataFileName "README.md" >>= canonicalizePath . takeDirectory
+            text<-readEditorDocument root relative >>= either (const (ioError (userError "Invalid documentation target"))) pure
+            prepareMarkdown columns (root </> relative) fragment text
+        | validWebURL target=external (object ["type" .= ("open-resource"::Text),"url" .= target])
         | otherwise=do
           (path,fragment)<-localTarget
           -- Match ordinary image opening even when a supported image has an
@@ -111,6 +131,7 @@ prepareLink stream columns directory origin target=do
     imageMime bytes=imageContentFormat bytes >>= (`lookup` [("PNG","image/png"),("JPEG","image/jpeg")])
     external packet | stream=pure (LinkExternal "Opening link on the client." (Just packet))
                     | otherwise=do result<-openResource packet; pure (LinkExternal (either id (const "Opened in the browser.") result) Nothing)
+    decodePath path=drop 1 <$> uriFilePath ("file:///"<>T.pack path)
     localTarget=do
       let base=maybe directory takeDirectory origin
       case parseURIReference (T.unpack target) of
@@ -129,7 +150,7 @@ prepareMarkdown columns path fragment text=do
   let (styled,blocks)=renderMarkdownWithShellBlocks columns text
       opened=addHelpStyled styled (initialDesktop (columns+4,25))
       rows=map (styledContents . fst) (splitStyledText styled)
-      matching=[i | (i,line)<-zip [0..] rows, slug line==fragment]
+      matching=[i | (i,line)<-zip [0..] rows, helpFragment line==fragment]
       row=if T.null fragment then 0 else fromMaybe 0 (case matching of first:_ -> Just first; _ -> Nothing)
   case activeDocument opened of
     Nothing->ioError (userError "Missing help buffer")
@@ -140,8 +161,19 @@ prepareMarkdown columns path fragment text=do
       -- and the measured display text. Larger pages can still open normally.
       cacheable<-evaluate (T.length text<=262144 && bufferLength (documentBuffer prepared)<=262144)
       pure (LinkDocument prepared row path cacheable)
-  where
-    slug=T.intercalate "-" . T.words . T.filter (\c->isAlphaNum c || c==' ' || c=='-' || c=='_') . T.toLower
+
+-- | Prepare inert, private search output without parsing its snippets as
+-- Markdown. The bounded owner-built text is small enough for Help Back.
+prepareHelpSearchResults :: Int -> FilePath -> StyledText -> IO LinkResult
+prepareHelpSearchResults columns root styled=
+  case activeDocument (addHelpStyled styled (initialDesktop (columns+4,25))) of
+    Nothing->ioError (userError "Could not prepare documentation search results.")
+    Just document->do
+      let path=root </> "README.md"
+          prepared=document {documentMarkdownPath=Just path,documentPrivate=True}
+      _<-evaluate (bufferLength (documentBuffer prepared)+length (documentHighlight prepared)+
+        sum [start+end+T.length target | (start,end,target)<-documentLinks prepared])
+      pure (LinkDocument prepared 0 path True)
 
 -- | Install a prepared document or status notice, returning an optional client packet.
 applyLink :: LinkResult -> Desktop -> (Desktop,Maybe Value)

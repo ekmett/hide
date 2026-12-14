@@ -51,7 +51,7 @@ import Hide.Plugin.Canvas (isImageContent)
 import qualified Hide.WorkspaceRename as Rename
 import System.IO.Error (tryIOError)
 import Hide.GuestAccess (protectedPath,protectedFilePath,protectedBuffer)
-import Hide.Links (LinkResult,applyLink)
+import Hide.Links (LinkResult,applyLink,applyEditorLink)
 import Hide.PluginWindowHost (adoptWindowUpdate,adoptEditorWindowUpdate,applyEditorUpdate)
 import qualified Hide.Plugin.Window as PluginWindow
 import Hide.Model
@@ -78,13 +78,14 @@ data SidebarContext = SidebarContext
   , sidebarConversation :: !(Either Text (Conversation.ConversationTarget ConversationSessionReceipt))
   , sidebarConversationOperation :: !(Either Text (Conversation.ConversationOperationTarget ConversationSessionReceipt))
   , sidebarSelectedAgent :: !(Either Text Hide.AgentHub.AgentId)
-  , sidebarWardenAdvice :: !(Either Text (ConversationAdviceTarget,WardenBinding)) }
+  , sidebarWardenAdvice :: !(Either Text (ConversationAdviceTarget,WardenBinding))
+  , sidebarHelpLocation :: !(Maybe Int,Maybe LinkOrigin) }
 -- Supplier choice is a closed human intent, carried by the existing form worker.
 -- Adoption happens only after that exact form's submission receipt is consumed.
 data SystemOneChoice = ConfiguredSystemOne !SystemOne !(Maybe DecisionProvider)
   | BrowserSystemOne !SystemOne !SystemOneBrowser.BrowserOffer
 
-data SidebarReply = SidebarWardenAdvice !ConversationAdviceTarget !WardenAdvice !Buffer | SidebarWarden !WardenSettingsRef !WardenMode | SidebarSystemOne !SystemOneChoice | SidebarPopupForm !(Form.PreparedForm SidebarContext SidebarReply) | SidebarExportFile !Int !Text !BS.ByteString | SidebarPackageDebug !PackageBuildTarget !(Either Text FilePath) | SidebarBuild !BuildAction !PackageBuildTarget | SidebarRename !P.TreeRef !Rename.PreparedRename | SidebarForm !(Form.PreparedForm SidebarContext SidebarReply) | SidebarSession !SessionSidebarRequest | SidebarConversation !(Conversation.ConversationRequest ConversationSessionReceipt) | SidebarRecoveredSources !Int !FilePath !Recovery.RecoveredSources | SidebarExisting !FilePath !Int !Int !ContentVersion | SidebarDocument !FilePath !Document | SidebarPrepared !LinkResult | SidebarAgent !AgentSidebarRequest | SidebarDebug !DebugSidebarRequest | SidebarExistingImage !FilePath !Int !PluginWindow.WindowRef | SidebarImage !(Maybe FilePath) !PluginWindow.PreparedWindow | SidebarUpload !Document | SidebarWindow !PluginWindow.WindowUpdate | SidebarEditorWindow !(PluginWindow.EditorWindowUpdate SidebarContext SidebarReply) | SidebarEditorUpdate !Editor.EditorUpdate
+data SidebarReply = SidebarHelpSearch !Int !(Maybe Int) !(Maybe LinkOrigin) !LinkResult | SidebarWardenAdvice !ConversationAdviceTarget !WardenAdvice !Buffer | SidebarWarden !WardenSettingsRef !WardenMode | SidebarSystemOne !SystemOneChoice | SidebarPopupForm !(Form.PreparedForm SidebarContext SidebarReply) | SidebarExportFile !Int !Text !BS.ByteString | SidebarPackageDebug !PackageBuildTarget !(Either Text FilePath) | SidebarBuild !BuildAction !PackageBuildTarget | SidebarRename !P.TreeRef !Rename.PreparedRename | SidebarForm !(Form.PreparedForm SidebarContext SidebarReply) | SidebarSession !SessionSidebarRequest | SidebarConversation !(Conversation.ConversationRequest ConversationSessionReceipt) | SidebarRecoveredSources !Int !FilePath !Recovery.RecoveredSources | SidebarExisting !FilePath !Int !Int !ContentVersion | SidebarDocument !FilePath !Document | SidebarPrepared !LinkResult | SidebarAgent !AgentSidebarRequest | SidebarDebug !DebugSidebarRequest | SidebarExistingImage !FilePath !Int !PluginWindow.WindowRef | SidebarImage !(Maybe FilePath) !PluginWindow.PreparedWindow | SidebarUpload !Document | SidebarWindow !PluginWindow.WindowUpdate | SidebarEditorWindow !(PluginWindow.EditorWindowUpdate SidebarContext SidebarReply) | SidebarEditorUpdate !Editor.EditorUpdate
 
 data ChildJob = ChildJob !TreeRequest !Menu.MenuOrigin !(Async (Either CommandError (P.PreparedPage SidebarContext SidebarReply))) !Bool
 data ActionJob = ActionJob ![P.TreeHit] !CommandRef !Menu.MenuOrigin !Int !(Async (Either CommandError SidebarReply)) !Bool
@@ -182,7 +183,7 @@ retireTreeFromHost (SidebarHost _ ref _ _ _ _) owner d=do
   pure (fitTreeScroll d {sideTree=fmap (removeRoot owner) (sideTree d),contextMenu=Nothing,contextTarget=Nothing})
 
 context :: Menu.MenuOrigin -> Desktop -> SidebarContext
-context origin d=SidebarContext origin (maybe (startingDirectory d) treeRoot (sideTree d)) (startingDirectory d) Nothing (privateFilePaths d) (max 20 (min 76 (fst (screenSize d)-treeWidthOf d-4))) Nothing Nothing [] (fst (pendingFileExport d)) (sessionAttachment d) (Left "No captured conversation session.") (Left "No captured conversation operation.") (Left "No captured conversation agent.") (Left "Select an empty conversation draft to review Warden advice.")
+context origin d=SidebarContext origin (maybe (startingDirectory d) treeRoot (sideTree d)) (startingDirectory d) Nothing (privateFilePaths d) (max 20 (min 76 (fst (screenSize d)-treeWidthOf d-4))) Nothing Nothing [] (fst (pendingFileExport d)) (sessionAttachment d) (Left "No captured conversation session.") (Left "No captured conversation operation.") (Left "No captured conversation agent.") (Left "Select an empty conversation draft to review Warden advice.") (Nothing,Nothing)
 
 -- | Shallow immutable menu input for this same form owner. It retains no desktop,
 -- source contents or Undo. The menu owner supplies its captured session receipt.
@@ -190,6 +191,7 @@ sidebarInvocationContext :: Menu.MenuOrigin -> Desktop -> SidebarContext
 sidebarInvocationContext origin d=SidebarContext origin workspace workspace Nothing []
   (max 20 (min 76 (fst (screenSize d)-treeWidthOf d-4))) Nothing Nothing [] 0 (sessionAttachment d)
   (Left "No captured conversation session.") (Left "No captured conversation operation.") (Left "No captured conversation agent.") (Left "Select an empty conversation draft to review Warden advice.")
+  (windowId <$> activeWindow d,helpLinkOrigin d <$> focusedHelp d)
   where workspace=startingDirectory d
 metadata :: P.NodeDef c r -> (P.NodeInfo,Maybe CommandRef,[(Text,P.TreeMenuTarget)])
 metadata node=(P.nodeInfo node,fmap P.actionReference (P.nodeAction node),map P.menuTarget (P.nodeMenus node))
@@ -800,6 +802,7 @@ finishAction host@(SidebarHost _ ref _ cancellation _ _) core d=do
               Right (Right SidebarWardenAdvice{})->d {status="Warden advice requires its captured human menu owner."}
               Right (Right SidebarWarden{})->d {status="Warden settings require their submitted human form."}
               Right (Right SidebarSystemOne{})->d {status="Supplier selection requires its submitted human form."}
+              Right (Right SidebarHelpSearch{})->d {status="Documentation search requires its submitted human form."}
               Right (Right SidebarConversation{})->d {status="Conversation session result requires its menu owner."}
               Right (Right SidebarRename{})->d {status="Sidebar result expired."}
               Right (Right (SidebarPrepared value))->fst (applyLink value d)
@@ -1212,6 +1215,7 @@ forceFormReply reply@(SidebarSystemOne choice)=evaluate choice >> evaluate reply
 forceFormReply reply@SidebarRename{}=evaluate reply
 forceFormReply reply@SidebarPopupForm{}=evaluate reply
 forceFormReply reply@SidebarForm{}=evaluate reply
+forceFormReply reply@SidebarHelpSearch{}=evaluate reply
 forceFormReply reply@(SidebarConversation request)=do
   case request of
     Conversation.NewConversation{}->pure ()
@@ -1264,6 +1268,13 @@ finishFormJob host@(SidebarHost _ ref _ cancellation _ _) core d reference worke
         Right (Right (SidebarForm prepared)) | consumed,Nothing<-inputPopup state->adoptForm host True prepared d
         Right (Right (SidebarAgent request)) | consumed,acceptedFormRequest request->snd <$> core adopted [AgentSidebarAction request]
         Right (Right (SidebarSession request@SessionDeleted{})) | consumed->snd <$> core d [SessionSidebarAction request]
+        Right (Right (SidebarHelpSearch attachment window origin prepared)) | consumed->
+          if attachment/=sessionAttachment d || window/=(windowId <$> activeWindow d) ||
+             not (maybe True (linkOriginCurrent d) origin)
+            then pure d {status="Documentation search expired."}
+            else do
+              let (opened,_)=maybe (applyLink prepared d) (\link->applyEditorLink link prepared d) origin
+              pure opened {status="Documentation search results."}
         Right (Right (SidebarConversation request)) | consumed->snd <$> core d [ConversationSessionAction request]
         Right (Right (SidebarWarden settingsRef mode)) | consumed->do
           selected<-chooseWardenMode settingsRef mode

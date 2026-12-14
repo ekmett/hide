@@ -15,15 +15,16 @@
 -- contribution/command lifetime and host modal/layout state before installing a
 -- prepared document. No extension callback executes during admission or adoption.
 module Hide.MenuCommands
-  ( MenuHost, withMenuCommands, withConversationMenuCommands, menuSidebarCapabilities, menuContributions, menuAgentReferences, publishMenuFromHost, requestMenuRetirement, retireMenuFromHost, MenuContext(..), MenuReply(..), menuEffects, tickMenus
+  ( MenuHost, withMenuCommands, withConversationMenuCommands, withHelpSearchMenu, menuSidebarCapabilities, menuContributions, menuAgentReferences, publishMenuFromHost, requestMenuRetirement, retireMenuFromHost, MenuContext(..), MenuReply(..), menuEffects, tickMenus
   ) where
 
 import Control.Concurrent.STM (TBQueue, atomically, newTBQueueIO, writeTBQueue, tryReadTBQueue, TVar, newTVarIO, readTVar, readTVarIO, writeTVar, flushTBQueue)
 import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, poll)
 import Control.Exception (bracket, displayException, mask, evaluate)
 import Control.Monad (filterM,when)
+import Data.Char (isControl)
 import Data.Aeson
-import Data.Aeson.Types (parseEither)
+import Data.Aeson.Types (Parser,parseEither)
 import Data.IORef
 import Data.List (find, sortOn)
 import qualified Data.Text as T
@@ -34,15 +35,19 @@ import Hide.Files (FileState(..),loadFile)
 import Hide.Plugin.BufferHost (ContentVersion,captureVersion,versionCurrent)
 import Paths_hide (getDataDir,getDataFileName)
 import System.Directory (canonicalizePath)
+import System.FilePath (takeFileName)
 import Hide.DebuggerSidebarTypes
 import Hide.DownloadsWindowTypes
 import qualified Hide.Plugin.Tree as Tree
-import Hide.DocumentationHost (DocsCommands, readDocs)
+import Hide.DocumentationHost (DocsCommands, readDocs,searchEditorDocs)
 import qualified Hide.LSP as L
 import Hide.Plugin.Documentation
-import Hide.Links (LinkResult, applyLink, helpDocumentPath, prepareMarkdown)
+import Hide.Links (LinkResult, applyLink, helpDocumentPath, helpSearchTarget, prepareHelpSearchResults, prepareMarkdown)
 import Hide.BufferView (BufferView(..))
 import qualified Hide.Plugin.EditorHost as Editor
+import qualified Hide.Plugin.Form as Form
+import Hide.Syntax (Style(LinkStyle,Literal,Plain),styledText)
+import qualified Hide.Syntax as Syntax
 import Hide.SidebarCommands (SidebarHost,SidebarContext(..),SidebarReply(..),sidebarInvocationContext,adoptForm,adoptPopupForm)
 import Hide.Conversation (ConversationState,captureConversationSession,captureConversationOperation,captureConversationChoices,captureConversationAdvice,adoptConversationAdvice,conversationAgents)
 import qualified Hide.AgentHub as AgentHub
@@ -130,6 +135,62 @@ menuSidebarCapabilities host sidebar=Plugin.MenuPublisher publish (requestMenuRe
         Right reference->do
           published<-publishMenuFromHost host reference
           pure (reference <$ published)
+
+-- The existing form worker owns the private query, and the result carries only
+-- a captured frontend/page identity and a prepared read-only document.
+withHelpSearchMenu :: DocsCommands -> MenuHost -> SidebarHost -> IO a -> IO a
+withHelpSearchMenu docs host sidebar use=withRegistry $ \registry->do
+  search<-registerCommand registry (CommandDef "hide.help.search-submit" "Search documentation" hidden hidden $ \submitted (captured,query)->
+    if sidebarOrigin submitted/=Plugin.HumanMenu then pure (Left (CommandRejected "Documentation search requires the human.")) else do
+      result<-searchEditorDocs docs (T.strip query)
+      case result of
+        Left err->pure (Left err)
+        Right (root,value)->do
+          prepared<-prepareHelpSearch (sidebarColumns captured) root value
+          let (window,origin)=sidebarHelpLocation captured
+          pure (SidebarHelpSearch (sidebarAttachment captured) window origin <$> prepared)) >>= required
+  open<-registerCommand registry (CommandDef "hide.help.search" "Search documentation…" hidden hidden $ \captured ()->
+    if sidebarOrigin captured/=Plugin.HumanMenu then pure (Left (CommandRejected "Documentation search requires the human.")) else
+      fmap SidebarForm <$> Form.prepareForm Form.PrivateForm
+        (Form.InputFormSpec "Search documentation" "Search text" "" "Search")
+        (Form.formAction registry search ((,) captured) (\_ reply->pure reply))) >>= required
+  let publisher=menuSidebarCapabilities host sidebar
+      definition=Plugin.MenuDef "hide.help.search" "help" "contents" 1 "Search documentation…" "" False
+        (Plugin.menuAction registry open (const (Right ())) (\_ reply->pure reply))
+  bracket (Plugin.publishMenu publisher definition >>= required) (Plugin.withdrawMenu publisher) (const use)
+  where
+    hidden=Codec Null (const (Left "Documentation search uses the private form.")) (const Null)
+    required :: Show e => Either e a -> IO a
+    required=either (ioError . userError . show) pure
+
+prepareHelpSearch :: Int -> FilePath -> Value -> IO (Either CommandError LinkResult)
+prepareHelpSearch columns root value=case parseEither parseResults value of
+  Left _->pure (Left (CommandRejected "Could not read documentation search results."))
+  Right (entries,more)->do
+    let styled=styledText (Syntax.Heading 1) "Documentation search\n\n"<>
+          (if null entries then styledText Plain "No matches." else concat entries)<>
+          (if more then styledText Plain "More matches are available. Use a more specific query." else [])
+    Right <$> prepareHelpSearchResults columns root styled
+  where
+    parseResults=withObject "documentation search" $ \o->do
+      entries<-(o .: "matches" :: Parser [Value]) >>= mapM entry
+      more<-o .: "hasMore"
+      truncated<-o .: "searchTruncated"
+      pure (entries,more || truncated)
+    entry=withObject "documentation match" $ \o->do
+      relative<-o .: "path"
+      line<-o .: "line" :: Parser Int
+      text<-o .: "text"
+      heading<-o .:? "heading" >>= traverse (withObject "documentation heading" (.: "title"))
+      case readArguments "editor" relative 1 1 of
+        Left _->fail "Invalid documentation result path"
+        Right _->do
+          let file=T.pack (takeFileName relative)
+              label=clean (max 12 columns) (maybe file (\title->file<>" · "<>title) heading)
+              target=helpSearchTarget relative heading
+          pure (styledText (LinkStyle target Literal) label<>
+            styledText Plain ("\n"<>clean columns ("Line "<>T.pack (show line)<>"  "<>T.strip text)<>"\n\n"))
+    clean limit=T.copy . T.map (\c->if isControl c then ' ' else c) . T.take limit
 
 menuContributions :: MenuHost -> Plugin.Menus MenuContext MenuReply
 menuContributions (MenuHost menus _ _ _ _ _ _)=menus

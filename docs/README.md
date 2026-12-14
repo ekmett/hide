@@ -17,6 +17,10 @@ previous Help page and position.
 
 ## Getting started
 
+Choose **Help > Search documentation…** to find text across the bundled
+guides. In the results, use **Tab** and **Enter** to open a match. **Help > Back**
+returns to the results and restores your selection.
+
 Open the current project from a terminal with:
 
 ```sh
