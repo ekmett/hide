@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
 """Check persistent local sessions across browser and terminal frontends.
 
-Usage: python3 test/editor-session.py /absolute/path/to/hide
+Usage: python3 test/editor-session.py /absolute/path/to/hide [--help-search-only]
 Requires a POSIX pseudo-terminal and an executable built with browser support.
 Only sessions created for this test's temporary files are closed.
 """
@@ -293,6 +293,78 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         print('Live dialog search remap, removed old chord and action-specific projection passed')
         print('Live macOS-profile clipboard remaps, removed accelerator, and worker reload across browser transport passed')
 
+    def help_search():
+        original = source.read_bytes()
+        before = sessions.copy()
+        process, ws, display = web([str(source)])
+        created = sessions - before
+        assert len(created) == 1, created
+        serial = 0
+
+        def send(**fields):
+            nonlocal serial
+            serial += 1
+            event(ws, display, serial, **fields)
+
+        def excerpt():
+            return display.meta.get('semanticSource') or {}
+
+        def selection():
+            return (excerpt().get('help') or {}).get('selectedLink')
+
+        def menu_items():
+            return (display.meta.get('semanticMenu') or {}).get('nodes', [])
+
+        def current_item():
+            return next((node['id'] for node in menu_items() if node['current']), None)
+
+        send(type='frontend', mode=3, mac=False)
+        send(type='key', key='F1')
+        display.wait_frame(lambda: 'Editor guide' in excerpt().get('value', ''))
+        send(type='key', key='Tab')
+        display.wait_frame(lambda: selection() == 'Install hide')
+        contents_selection = selection()
+
+        send(type='key', key='h', mods=['alt'])
+        display.wait_frame(lambda: any(node['role'] == 'menu' and node['name'] == 'Help'
+                                       for node in menu_items()))
+        search_node = next(node for node in menu_items() if node['name'] == 'Search documentation…')
+        assert search_node['enabled'], search_node
+        for _ in menu_items():
+            previous = current_item()
+            if previous == search_node['id']:
+                break
+            send(type='key', key='ArrowDown')
+            display.wait_frame(lambda: current_item() != previous)
+        assert current_item() == search_node['id'], menu_items()
+        send(type='key', key='Enter')
+        expect_text(display, 'Search text')
+        send(type='text-input', text='a project compiler or an agent provider')
+        send(type='key', key='Enter')
+        display.wait_frame(lambda: 'Documentation search' in excerpt().get('value', '') and
+                           'editing.md · Your first session' in excerpt().get('value', ''))
+        send(type='key', key='Tab')
+        display.wait_frame(lambda: selection() == 'editing.md · Your first session')
+        result_selection = selection()
+
+        send(type='key', key='Enter')
+        display.wait_frame(lambda: 'Your first session' in excerpt().get('value', '') and
+                           'Documentation search' not in excerpt().get('value', ''))
+        send(type='key', key='ArrowLeft', mods=['alt'])
+        display.wait_frame(lambda: selection() == result_selection)
+        send(type='key', key='ArrowLeft', mods=['alt'])
+        display.wait_frame(lambda: selection() == contents_selection and
+                           'Editor guide' in excerpt().get('value', ''))
+        assert not display.meta['dirty'] and source.read_bytes() == original
+
+        send(type='command', command='hide.app.quit')
+        display.until('closed')
+        assert process.wait(timeout=10) == 0
+        wait_for(lambda: all(not (catalog / (ident + '.json')).exists() for ident in created))
+        sessions.difference_update(created)
+        assert source.read_bytes() == original
+        print('Live browser Help search opens the guide, restores selections with Back, and exits without editing the source')
+
     def wordstar_keys():
         target=root/'WordStar.hs'
         target.write_text('wordstar original\n')
@@ -313,6 +385,9 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         print('Live WordStar named Save remap and removed F2 accelerator passed')
 
     try:
+        help_search()
+        if sys.argv[2:] == ['--help-search-only']:
+            sys.exit(0)
         wordstar_keys()
         (root/'thc.toml').write_text('[editor.keybindings.macos.source]\n"hide.edit.copy" = ["Cmd+Shift+J"]\n"hide.edit.paste" = ["Cmd+Shift+K"]\n"hide.source.copy-location" = ["Cmd+Alt+Shift+U"]\n[editor.keybindings.macos.dialog]\n"hide.search.replace" = ["Cmd+Shift+Y"]\n')
         process, ws, display = web([str(source)])
