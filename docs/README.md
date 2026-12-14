@@ -4,7 +4,8 @@ SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0 -->
 # Editor guide
 
 In Help, press **Tab** or **Shift+Tab** to select a link and **Enter** to open
-it. **F6** or **Window > Next** cycles back to your other editor windows.
+it. **Alt+Left** or **Help > Back** returns to the previous Help page and position.
+**F6** or **Window > Next** switches between editor windows.
 
 - [Install hide](install.md)
 - [Open, edit and save your first file](editing.md#your-first-session)

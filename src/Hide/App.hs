@@ -52,7 +52,7 @@ import Hide.WardenMenu (parseWardenSettings,withWardenMenu)
 import Hide.WardenRuntime
 import Hide.MCPPermissions
 import Hide.ClipboardMCP
-import Hide.Links (followLink,helpDocumentPath)
+import Hide.Links (followLink,followEditorLink,helpDocumentPath)
 import Hide.Environment
 import Hide.ControlMCP
 import Control.Exception (evaluate, finally, catch, AsyncException(UserInterrupt), Exception, throwIO)
@@ -781,11 +781,9 @@ applyEffects = foldM apply . (False,)
           (opened,_)<-followLink False d (Just path) target
           pure (False,opened)
       | otherwise=pure (False,d {status="Sidebar link target expired."})
-    apply (_,d) (FollowLink origin target)
-      | not (linkOriginCurrent d origin)=pure (False,d {status="Link body expired."})
-      | otherwise=do
-          (opened,_)<-followLink False d (linkOriginPath origin) target
-          pure (False,opened)
+    apply (_,d) (FollowLink origin target)=do
+      (opened,_)<-followEditorLink False d origin target
+      pure (False,opened)
     apply (_,d) (RefreshGit path)=do
       repo<-repositoryStatus path
       pure (False,d {branchStatus=maybe "" (\r -> repoBranch r <> if repoDirty r then "*" else "") repo,branchAdded=maybe 0 repoAdded repo,branchDeleted=maybe 0 repoDeleted repo,branchRoot=fmap repoRoot repo,gitReview=case gitReview d of Just review | fmap repoRoot repo == Just (reviewRoot review) -> Just review; _ -> Nothing})

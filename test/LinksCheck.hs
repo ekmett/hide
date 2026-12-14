@@ -59,7 +59,7 @@ checks=bracket temporary removePathForcibly $ \root->do
       (dragged,_)=handleEvent (V.EvMouseDown (x+2) y V.BLeft []) pressed
       (_,dragEffects)=handleEvent (V.EvMouseUp (x+2) y (Just V.BLeft)) dragged
       (menu,_)=handleEvent (V.EvMouseDown x y V.BRight []) help
-  check "click activates on release, drag remains selection" (null startEffects && clickEffects==[FollowLink (SourceLink (Just (root </> "README.md"))) "docs/install.md"] && null dragEffects)
+  check "click activates on release, drag remains selection" (null startEffects && (case clickEffects of [FollowLink origin@HelpLink{} "docs/install.md"]->linkOriginCurrent help origin; _->False) && null dragEffects)
   check "context menu offers linked target" (case contextKind menu of LinkContext (OpenLink _ "docs/install.md")->True; _->False)
   let keyboardPath=root </> "keyboard.md"
       keyboardText="[First](docs/install.md)\n\n"<>T.replicate 70 "A paragraph between links.\n\n"<>
@@ -109,9 +109,52 @@ checks=bracket temporary removePathForcibly $ \root->do
           (replaced,_)=applyLink prepared lastLink
       check "Closed, replaced, or background Help cannot open a pending keyboard link"
         (not (linkOriginCurrent replaced origin) && not (linkOriginCurrent differentFocus origin))
-      (jumped,_)<-followLink True lastLink (linkOriginPath origin) target
+      let original=modifyActive (\window->window {scrollColumn=3}) lastLink
+          backKey=V.EvKey V.KLeft [V.MAlt]
+          snapshot state=(\window->(selection window,scrollRow window,scrollColumn window)) <$> activeWindow state
+      (jumped,_)<-followEditorLink True original origin target
       check "Keyboard Enter uses relative documentation and fragment navigation"
         (documentMarkdownPath (doc jumped)==Just (root </> "docs" </> "install.md") && offscreen jumped)
+      let (back,effects)=handleEvent backKey jumped
+          restored state=documentMarkdownPath (doc state)==Just keyboardPath && snapshot state==snapshot original
+          pending=helpLinkOrigin jumped <$> focusedHelp jumped
+          helpMenu=(length menus-1,1)
+          (menuBack,menuEffects)=handleEvent enter jumped {menu=Just helpMenu}
+          (underMenu,_)=handleEvent backKey jumped {menu=Just helpMenu}
+          (underDialog,_)=handleEvent backKey (message "Message" [] jumped)
+          (underContext,_)=handleEvent backKey (openContext (LinkContext (OpenLink origin target)) 1 1 jumped)
+          (contentsAgain,_)=applyLink prepared jumped
+          (reopened,_)=applyLink prepared (closeActive jumped)
+          source=addDocument Nothing (newBuffer "abc def") jumped
+          sourceWithoutHistory=source {helpHistory=helpHistory d}
+          positionAfter command state=snapshot (fst (handleEvent command state))
+      check "Back restores the precise Help selection and scroll position" (restored back && null effects)
+      check "Help Back menu restores the same page" (restored menuBack && null menuEffects)
+      check "Back invalidates queued links from both replaced Help publications"
+        (not (linkOriginCurrent back origin) && maybe False (not . linkOriginCurrent back) pending)
+      check "Back does not run under menus, dialogs, or context menus"
+        (all ((==documentMarkdownPath (doc jumped)) . documentMarkdownPath . doc) [underMenu,underDialog,underContext])
+      check "Fresh Contents and reopened Help have no Back history"
+        (all (not . (`commandEnabled` HelpBack)) [contentsAgain,reopened])
+      check "Back chord preserves ordinary source handling"
+        (positionAfter backKey source==positionAfter backKey sourceWithoutHistory)
+      let originalPrivate=modifyHelpDoc (\value->value {documentPrivate=True}) original
+      (privateHistory,_)<-followEditorLink True originalPrivate origin target
+      guestBack<-Protocol.applyGuestInput (Protocol.Key "ArrowLeft" [V.MAlt]) privateHistory
+      check "Guest Back cannot restore a private Help page" (case guestBack of Left _->True; _->False)
+      case pending of
+        Just current->do
+          (failed,_)<-followEditorLink True jumped current "missing.md"
+          check "Failed links leave history and the current page alone"
+            (snapshot failed==snapshot jumped && restored (fst (handleEvent backKey failed)))
+          let next state=case focusedHelp state of
+                Just focus->fst (applyEditorLink (helpLinkOrigin state focus) prepared state)
+                Nothing->error "Missing focused Help"
+              navigated=iterate next jumped !! 6
+              afterFour=iterate (fst . handleEvent backKey) navigated !! 4
+          check "Help Back keeps only four prepared pages"
+            (commandEnabled navigated HelpBack && not (commandEnabled afterFour HelpBack))
+        Nothing->error "Missing Help origin after navigation"
     _->error "Keyboard Help did not capture a scoped link"
   guest<-Protocol.applyGuestInput (Protocol.Key "Enter" []) firstLink
   check "Guest Enter cannot open a Help link" (case guest of Left _->True; _->False)

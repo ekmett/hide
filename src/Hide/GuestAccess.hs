@@ -48,6 +48,7 @@ import qualified Data.Vector as Vec
 import qualified Hide.TextLayout as Layout
 import Hide.Unicode (sourceGraphemesFrom,itemScalarCount,sourceItemAdvance)
 import Hide.Privacy (protectedFilePath,protectedFilePathParent)
+import qualified Data.Sequence as Seq
 
 -- | Trusted host attribution; never accept an origin claimed by input JSON.
 data InputOrigin = HumanInput | GuestInput deriving (Eq,Show)
@@ -321,7 +322,7 @@ guestTransitionAllowed before after effects
       if not (drafts && question) then pure False else
         foldM unchanged True (M.toList (buffers before))
   where
-    metadataUnchanged=guestEffectsAllowed effects && not (guestModalBlocked after) &&
+    metadataUnchanged=guestEffectsAllowed effects && not (guestModalBlocked after) && not restoresPrivateHelp &&
       streamerMode before==streamerMode after && chatSubmit before==chatSubmit after && privateFieldsUnchanged before after &&
       M.keys (editorDrafts before)==M.keys (editorDrafts after) &&
       editingInput before==editingInput after &&
@@ -329,6 +330,11 @@ guestTransitionAllowed before after effects
       agentSettings before==agentSettings after && childAgentSettings before==childAgentSettings after &&
       childAgentSteering before==childAgentSteering after && childQueryBlock before==childQueryBlock after &&
       childAgentContextUsage before==childAgentContextUsage after
+    restoresPrivateHelp=Seq.length (snd (helpHistory after))<Seq.length (snd (helpHistory before)) &&
+      case activeDocument after of
+        Just doc | documentLabel doc==Just "hide Help" ->
+          privateDocument after doc || maybe False (protectedPath after) (documentMarkdownPath doc)
+        _->False
     sameDraft False _=pure False
     sameDraft True (reference,old)=case M.lookup reference (editorDrafts after) of
       Nothing->pure False

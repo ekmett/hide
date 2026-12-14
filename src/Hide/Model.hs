@@ -226,7 +226,7 @@ markdownDocument doc=documentLabel doc==Nothing && textBuffer (documentBuffer do
 
 data Command = New | Open | Download | ExportBuffer | ChangeDir | Save | SaveAs | Close | Quit | Undo | Redo | Cut | Copy | Paste
   | Find | FindNext | FindPrevious | Replace | GoTo | SelectAll | Zoom | NextWindow | PreviousWindow | Cascade | Tile
-  | OpenLink LinkOrigin Text | SplitVertical | SplitHorizontal | ToggleTerminalPin | About | Help | EditorOptions | ChatInputOptions | Gallery
+  | OpenLink LinkOrigin Text | SplitVertical | SplitHorizontal | ToggleTerminalPin | About | Help | HelpBack | EditorOptions | ChatInputOptions | Gallery
   | InspectType | InspectSymbol | Definition | Complete | Problems | NextMessage | PreviousMessage | RestartHLS | RenameSymbol | CodeActions
   | ProjectBrowser | ToggleTree | GitDiff | GitCommit | GitFetch | GitPull | GitMerge | ReviewDisk
   | CompileTarget | MakeTarget | StopBuild | RunTarget | RunOptions | OpenTerminal | StopTerminal
@@ -420,7 +420,10 @@ data Desktop = Desktop
   , windowTabs :: [WindowTabs]
   , dragTabs :: Maybe [WindowTabs] -- Presentation snapshot for Escape, never recovered.
   , tabDropTarget :: Maybe Int -- Preview only; release validates the target again.
+  , helpHistory :: !(Bool,Seq.Seq HelpPage)
   } deriving (Eq,Show)
+
+data HelpPage = HelpPage !Document !Selection !Int !Int deriving (Eq,Show)
 
 data MenuItem = MenuItem Text Text Command deriving (Eq,Show)
 menus :: [(Text,Char,[MenuItem])]
@@ -441,7 +444,7 @@ menus =
   ,("Tools",'t',[mi "File tree" "Ctrl+B" ToggleTree,mi "Git diff..." "" GitDiff,mi "Approve changes..." "" GitCommit,mi "Inspect type" "Shift+F1" InspectType,mi "Inspect symbol" "Shift+F12" InspectSymbol,mi "Code actions..." "" CodeActions,mi "Messages" "" Problems,mi "Go to next" "Alt+F8" NextMessage,mi "Go to previous" "Alt+F7" PreviousMessage,mi "Restart language server" "" RestartHLS,mi "Conversation" "Ctrl+Shift+C" Conversation,mi "Agents..." "" AgentDirectory,mi "Conversation model..." "" AgentChoose,mi "Cancel reply" "" AgentCancel,mi "Resume session..." "" AgentResume,mi "New conversation" "Ctrl+Shift+N" AgentNew,mi "Copy raw conversation" "" AgentCopyRaw,mi "Widget gallery..." "" Gallery,mi "Project browser..." "" ProjectBrowser,mi "Downloads..." "" (DebugCommand "downloads")])
   ,("Options",'o',[mi "Preferences..." "" EditorOptions,mi "Environment..." "" EnvironmentOptions,mi "Chat input..." "" ChatInputOptions,mi "Autocomplete..." "" (AutocompleteCommand "settings"),mi "Agents..." "" AgentOptions,mi "Agent Permissions" "" AgentPermissions,mi "Agent Context..." "" AgentGuidance,mi "Reload keybindings" "" ReloadBindings,mi "Inspect keybindings" "" InspectBindings])
   ,("Window",'w',[mi "Agents..." "" AgentDirectory,mi "Tile" "" Tile,mi "Cascade" "" Cascade,mi "Split vertically" "" SplitVertical,mi "Split horizontally" "" SplitHorizontal,mi "Zoom" "F5" Zoom,mi "Pin / unpin terminal" "" ToggleTerminalPin,mi "Next" "F6" NextWindow,mi "Close" "Alt+F3" Close,mi "" "" (Disabled ""),mi "Current" "" (SetBufferView CurrentView),mi "Changes" "" (SetBufferView ChangesView),mi "Only Changes" "" (SetBufferView OnlyChangesView),mi "Side by Side" "" (SetBufferView SideBySideView),mi "Markdown" "" (SetBufferView MarkdownView)])
-  ,("Help",'h',[mi "Contents" "F1" Help,mi "About hide..." "" About])]
+  ,("Help",'h',[mi "Contents" "F1" Help,mi "Back" "Alt+Left" HelpBack,mi "About hide..." "" About])]
   where mi = MenuItem
 
 -- | The host-owned contribution slots shared by registration and frontend
@@ -475,6 +478,7 @@ keyLabelWidth text = displayColumn text (T.length text)
 
 menuShortcut :: Desktop -> MenuItem -> Text
 menuShortcut d (MenuItem _ key cmd)
+  | cmd==HelpBack = keyLabel d key
   | nativeMac d,RegisteredMenu ref _<-cmd,Plugin.menuName ref `elem` ["hide.agents.new","hide.agents.open"],Nothing<-effectiveBindings d=keyLabel d (if Plugin.menuName ref=="hide.agents.new" then "Cmd+Shift+N" else "Cmd+Shift+C")
   | Just _<-effectiveBindings d = keyLabel d (fromMaybe "" (listToMaybe (commandBindingKeys d cmd)))
   | nativeMac d = keyLabel d $ fromMaybe key (lookup cmd [(New,"Cmd+N"),(Open,"Cmd+O"),(Save,"Cmd+S"),(SaveAs,"Cmd+Shift+S"),(Close,"Cmd+W"),(Quit,"Cmd+Q"),(Undo,"Cmd+Z"),(Redo,"Cmd+Shift+Z"),(Copy,"Cmd+C"),(Cut,"Cmd+X"),(Paste,"Cmd+V"),(SelectAll,"Cmd+A"),(Find,"Cmd+F"),(Replace,"Cmd+Option+F"),(FindNext,"Cmd+G"),(FindPrevious,"Cmd+Shift+G"),(Conversation,"Cmd+Shift+C"),(AgentNew,"Cmd+Shift+N")])
@@ -626,6 +630,7 @@ commandDescription cmd = case cmd of
   SplitHorizontal -> "Create a view of the same buffer above or below."
   OpenLink _ target -> "Open "<>target
   About -> "Show information about hide, the Haskell IDE."; Help -> "Open the read-only help document."
+  HelpBack -> "Return to the previous Help page."
   EditorOptions -> "Change key bindings, cursor appearance, and graphical screen mode."; Gallery -> "Try the available dialog controls."
   InspectType -> "Ask HLS for type information at the cursor."
   InspectSymbol -> "Inspect the symbol at the cursor: its type, definitions and references."
@@ -796,6 +801,8 @@ commandEnabled d GoToMessage | menusActive d = maybe False (commandEnabled d . c
 commandEnabled d (DebugCommand "breakpoint") | menusActive d = maybe False (commandEnabled d . contributionCommand d) (find ((=="hide.debug.toggle-breakpoint") . Plugin.menuName . Plugin.menuReference) (contributedMenus d))
 commandEnabled d AgentResume | not (T.null (conversationTarget d)) = False
 commandEnabled d cmd | cmd `elem` [AgentNew,AgentResume,Conversation,AgentOptions,AgentGuidance,AgentCopyRaw,AgentCancel] = any ((==sessionCommandName cmd) . Plugin.menuName . Plugin.menuReference) (contributedMenus d) && dialog d==Nothing
+commandEnabled d HelpBack = not (Seq.null (snd (helpHistory d))) &&
+  isJust (focusedHelp d {menu=Nothing})
 commandEnabled d Help | menusActive d = any ((=="hide.help.contents") . Plugin.menuName . Plugin.menuReference) (contributedMenus d)
 commandEnabled d (TreeCommand trace _) = dialog d==Nothing && maybe False (hitCurrent trace) (sideTree d)
 commandEnabled d (RegisteredMenu reference _) = dialog d==Nothing && case find ((==reference) . Plugin.menuReference) (contributedMenus d) of
@@ -895,7 +902,7 @@ menuRect :: Desktop -> Int -> Rect
 menuRect d i=fst (menuLayoutFor d i)
 
 initialDesktop :: (Int,Int) -> Desktop
-initialDesktop size = Desktop size [] M.empty M.empty S.empty 1 Nothing Nothing Nothing "" Nothing ModernEditing Nothing "" Nothing "" Nothing "" False Nothing Nothing Nothing "" Nothing Nothing Nothing [] False 0 0 False Nothing 0 0 Nothing SourceContext Nothing M.empty MountedInput False False 0 True False False False Nothing Nothing [] 8 Nothing [] False SystemMode True [] Nothing [] False Nothing Nothing "" M.empty False (0,Nothing) [] Nothing CurrentView QuerySubmit Nothing 0 M.empty Nothing Nothing False False M.empty [] [] False Nothing False M.empty 0 (0,Nothing) S.empty False 0 Nothing "." [] Nothing Nothing
+initialDesktop size = Desktop size [] M.empty M.empty S.empty 1 Nothing Nothing Nothing "" Nothing ModernEditing Nothing "" Nothing "" Nothing "" False Nothing Nothing Nothing "" Nothing Nothing Nothing [] False 0 0 False Nothing 0 0 Nothing SourceContext Nothing M.empty MountedInput False False 0 True False False False Nothing Nothing [] 8 Nothing [] False SystemMode True [] Nothing [] False Nothing Nothing "" M.empty False (0,Nothing) [] Nothing CurrentView QuerySubmit Nothing 0 M.empty Nothing Nothing False False M.empty [] [] False Nothing False M.empty 0 (0,Nothing) S.empty False 0 Nothing "." [] Nothing Nothing (False,Seq.empty)
 
 activeWindow :: Desktop -> Maybe Window
 activeWindow d = listToMaybe (filter (windowVisible d) (windows d))
@@ -1433,7 +1440,7 @@ linkAt x y d=do
   if x<=l || x>=l+ww-1 || y<=t || y>=t+1+windowContentRows d doc w || row>=windowTextRows d w (bufferContent b) || not (windowTextContainsColumn d w (bufferContent b) row col)
     then Nothing else do
       (_,_,url)<-find (\(start,end,_)->position>=start && position<end) (documentLinks doc)
-      pure (OpenLink (SourceLink (documentMarkdownPath doc)) url)
+      pure (OpenLink (maybe (SourceLink (documentMarkdownPath doc)) (helpLinkOrigin d) (focusedHelp d)) url)
 
 -- A link action carries a passive immutable origin plus exact publication
 -- identity; the existing link worker resolves its base and validates on adoption.
@@ -1462,13 +1469,16 @@ focusedHelp d=do
   path<-documentMarkdownPath doc
   pure (w,bid,doc,path)
 
+helpLinkOrigin :: Desktop -> (Window,Int,Document,FilePath) -> LinkOrigin
+helpLinkOrigin d (w,bid,doc,path)=HelpLink (sessionAttachment d) (windowId w) bid (revision (documentBuffer doc)) path
+
 -- The worker has indexed rendered offsets. Input only seeks the adjacent
 -- range and moves the existing document caret to make it visible.
 helpLinkKey :: V.Key -> [V.Modifier] -> Desktop -> Maybe (Desktop,[Effect])
 helpLinkKey key mods d=do
   guard (key `elem` [V.KChar '\t',V.KBackTab,V.KEnter])
   guard (drag d==Nothing && dragOriginal d==Nothing)
-  (w,bid,doc,path)<-focusedHelp d
+  focus@(w,_,doc,_)<-focusedHelp d
   let links=documentHelpLinks doc
       range=selection w
       offset=caret range
@@ -1488,8 +1498,7 @@ helpLinkKey key mods d=do
     (V.KBackTab,[V.MShift])->selectLink True
     (V.KEnter,[])->do
       (_,(_,target))<-current
-      let origin=HelpLink (sessionAttachment d) (windowId w) bid (revision (documentBuffer doc)) path
-      pure (d,[FollowLink origin target])
+      pure (d,[FollowLink (helpLinkOrigin d focus) target])
     _->Nothing
 
 -- Docs: tools/docs-screenshots.hs shell-block-menu -> docs/site/screenshots/shell-block-menu.png (docs/conversations.md).
@@ -1772,6 +1781,7 @@ runCommandCore cmd source = Bifunctor.first (clampHexScroll source) $ go cmd (so
       Just (SidebarTarget trace) | contextTargetCurrent d,SourceLink (Just path)<-origin->(d,[FollowTreeLink trace path target])
       _ | linkOriginCurrent d origin->(d,[FollowLink origin target])
       _->(d {status="Link body expired."},[])
+    go HelpBack d = (restoreHelpPage d,[])
     go Help d = case find ((=="hide.help.contents") . Plugin.menuName . Plugin.menuReference) (contributedMenus d) of
       Just item -> go (contributionCommand d item) d
       Nothing | menusActive d -> (d {status="Help command is unavailable."},[])
@@ -1835,6 +1845,10 @@ closeActive d = case activeWindow d of
      buffers=case bufferId w of
        Just bid | not (any ((==Just bid) . bufferId) ws)->M.delete bid (buffers d)
        _->buffers d,
+     helpHistory=case bufferId w of
+       Just bid | not (any ((==Just bid) . bufferId) ws),
+                  Just doc<-M.lookup bid (buffers d),documentLabel doc==Just "hide Help"->(False,Seq.empty)
+       _->helpHistory saved,
      retiredPluginWindows=foldr S.delete (retiredPluginWindows d) references,
      pluginWindows=foldr M.delete (pluginWindows d) references,
      autocompleteWindow=if maybe False ((==windowContent w).PluginContent) (autocompleteWindow saved) then Nothing else autocompleteWindow saved,
@@ -2263,6 +2277,8 @@ dispatchEvent (V.EvResize sw sh) d =
 dispatchEvent ev d | prefix d/=Nothing, not (wordStarPrefixOwner d) = dispatchEvent ev d {prefix=Nothing}
 dispatchEvent (V.EvKey key mods) d
   | prefix d/=Nothing, terminalContextReserved d key mods = dispatchEvent (V.EvKey key mods) d {prefix=Nothing}
+  | key==V.KLeft,mods==[V.MAlt],menu d==Nothing,commandEnabled d HelpBack,
+    drag d==Nothing,dragOriginal d==Nothing = runCommand HelpBack d
   | bindingInputAvailable d, not (terminalContextReserved d key mods), Just bindings<-effectiveBindings d =
       case Bindings.bindingAction bindings key mods of
         Just cmd | dialog d/=Nothing, not (dialogCommandAllowed cmd d) -> unboundKey key mods d
@@ -5168,7 +5184,7 @@ addHelpStyled chars d=case activeWindow opened >>= bufferId of
       {documentLinks=links,documentHelpLinks=index}
 
 addHelp :: Text -> Desktop -> Desktop
-addHelp text d = addReadOnly "hide Help" text d
+addHelp text d = addReadOnly "hide Help" text d {helpHistory=(False,Seq.empty)}
 
 addReadOnly :: Text -> Text -> Desktop -> Desktop
 addReadOnly title text = addReadOnlyBuffer title (newBuffer text)
@@ -5179,6 +5195,30 @@ addReadOnlyBuffer :: Text -> Buffer -> Desktop -> Desktop
 addReadOnlyBuffer title prepared d = case [(bid,w) | (bid,doc)<-M.toList (buffers d),documentLabel doc==Just title,w<-windows d,bufferId w==Just bid] of
   (bid,w):_ -> focusWindow (windowId w) d {buffers=M.adjust (\doc -> restyle doc {documentBuffer=prepared {revision=revision (documentBuffer doc)+1}}) bid (buffers d)}
   [] -> let new=modifyActive (\w -> w {bufferView=CurrentView,reviewSelection=Nothing}) (addDocument Nothing prepared d) in new {buffers=M.adjust (\doc -> doc {documentLabel=Just title}) (nextId d) (buffers new)}
+
+-- History owns only prepared read-only pages and their viewport state. The link
+-- worker admits small pages, and this sequence retains at most four.
+installHelpPage :: Bool -> Bool -> Document -> Int -> FilePath -> Desktop -> Desktop
+installHelpPage remember cacheable doc row path d =
+  let history=case (remember,helpHistory d,focusedHelp d) of
+        (True,(True,prior),Just (w,_,old,_))->
+          Seq.take 4 (HelpPage old (selection w) (scrollRow w) (scrollColumn w) Seq.<| prior)
+        _->Seq.empty
+      opened=addHelp "" d
+  in history `seq` case activeWindow opened >>= bufferId of
+       Just bid | Just current<-M.lookup bid (buffers opened)->
+         let next=doc {documentBuffer=(documentBuffer doc) {revision=revision (documentBuffer current)}}
+         in modifyActive (\w->w {scrollRow=row,scrollColumn=0,selection=Selection 0 0}) opened
+           {buffers=M.insert bid next (buffers opened),helpHistory=(cacheable,history),status=T.pack path}
+       _->opened
+
+restoreHelpPage :: Desktop -> Desktop
+restoreHelpPage d=case (focusedHelp d,Seq.viewl (snd (helpHistory d))) of
+  (Just (_,bid,current,_),HelpPage doc chosen row column Seq.:< remaining)->
+    let restored=doc {documentBuffer=(documentBuffer doc) {revision=revision (documentBuffer current)+1}}
+    in modifyActive (\w->w {scrollRow=row,scrollColumn=column,selection=chosen}) d
+      {buffers=M.insert bid restored (buffers d),helpHistory=(True,remaining),status=""}
+  _->d
 
 -- Hit testing uses the same cell geometry as selection, including tabs and wide glyphs.
 hoverAt :: Int -> Int -> Desktop -> (Desktop,[Effect])

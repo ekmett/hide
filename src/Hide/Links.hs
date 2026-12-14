@@ -14,7 +14,7 @@
 -- installed as an immutable document. External resources travel as HTTP(S) URLs
 -- or bounded MIME-tagged bytes, never a remote filesystem path. Native openers
 -- receive argument vectors; their process exit is reaped asynchronously.
-module Hide.Links (helpDocumentPath, followLink, prepareLink, prepareMarkdown, LinkResult, applyLink, openResource, validWebURL, openerCommand) where
+module Hide.Links (helpDocumentPath, followLink, followEditorLink, prepareLink, prepareMarkdown, LinkResult, applyLink, applyEditorLink, openResource, validWebURL, openerCommand) where
 
 import Hide.FileIO (withFileRead)
 
@@ -38,7 +38,7 @@ import System.Info (os)
 import System.IO (hFileSize,openBinaryTempFile,hClose)
 import System.Process (createProcess,proc,waitForProcess,CreateProcess(..),StdStream(NoStream))
 import Hide.Plugin.Canvas (imageContentFormat)
-import Hide.Buffer (Buffer(revision),Selection(..),bufferLength)
+import Hide.Buffer (bufferLength)
 import Hide.LSP (uriFilePath)
 import Hide.Markdown (renderMarkdownWithShellBlocks)
 import Hide.Model
@@ -56,7 +56,7 @@ validWebURL text=not (T.any (<' ') text) && case parseURIReference (T.unpack tex
 
 -- Local document links stay on the server. External opens are emitted to the
 -- frontend: an HTTP(S) URL, or bounded, typed image/PDF bytes (never a host path).
-data LinkResult = LinkDocument Document Int FilePath | LinkExternal Text (Maybe Value)
+data LinkResult = LinkDocument Document Int FilePath !Bool | LinkExternal Text (Maybe Value)
 
 -- | Synchronous convenience composition of preparation and adoption.
 -- Interactive callers should separate the worker phase with prepareLink/applyLink.
@@ -64,6 +64,16 @@ followLink :: Bool -> Desktop -> Maybe FilePath -> Text -> IO (Desktop,Maybe Val
 followLink stream d origin target=do
   prepared<-prepareLink stream (max 20 (min 76 (fst (screenSize d)-treeWidthOf d-4))) (startingDirectory d) origin target
   pure (applyLink prepared d)
+
+-- | Synchronous frontend path. The remote worker validates the same origin
+-- again when it publishes its result.
+followEditorLink :: Bool -> Desktop -> LinkOrigin -> Text -> IO (Desktop,Maybe Value)
+followEditorLink stream d origin target
+  | not (linkOriginCurrent d origin)=pure (d {status="Link body expired."},Nothing)
+  | otherwise=do
+      prepared<-prepareLink stream (max 20 (min 76 (fst (screenSize d)-treeWidthOf d-4)))
+        (startingDirectory d) (linkOriginPath origin) target
+      pure (applyEditorLink origin prepared d)
 
 -- | Resolve and prepare a link outside the desktop lock. With streaming enabled,
 -- return external resources as client packets; otherwise invoke the local opener.
@@ -126,20 +136,27 @@ prepareMarkdown columns path fragment text=do
     Just doc->do
       let prepared=doc {documentMarkdownPath=Just path,documentShellBlocks=blocks}
       _<-evaluate (bufferLength (documentBuffer prepared)+length (documentHighlight prepared)+sum [a+b+T.length url | (a,b,url)<-documentLinks prepared]+length blocks+row)
-      pure (LinkDocument prepared row path)
+      -- Bound history admission by both the Markdown source (including targets)
+      -- and the measured display text. Larger pages can still open normally.
+      cacheable<-evaluate (T.length text<=262144 && bufferLength (documentBuffer prepared)<=262144)
+      pure (LinkDocument prepared row path cacheable)
   where
     slug=T.intercalate "-" . T.words . T.filter (\c->isAlphaNum c || c==' ' || c=='-' || c=='_') . T.toLower
 
 -- | Install a prepared document or status notice, returning an optional client packet.
 applyLink :: LinkResult -> Desktop -> (Desktop,Maybe Value)
-applyLink (LinkExternal notice packet) d=(d {status=notice},packet)
-applyLink (LinkDocument doc row path) d=
-  let opened=addHelp "" d
-      installed=case activeWindow opened of
-        Just w | Just bid<-bufferId w,Just previous<-M.lookup bid (buffers opened)->opened {buffers=M.insert bid doc {documentBuffer=(documentBuffer doc) {revision=revision (documentBuffer previous)}} (buffers opened)}
-        _->opened
-      positioned=modifyActive (\w->w {scrollRow=row,scrollColumn=0,selection=Selection 0 0}) installed
-  in (positioned {status=T.pack path},Nothing)
+applyLink = installLink False
+
+applyEditorLink :: LinkOrigin -> LinkResult -> Desktop -> (Desktop,Maybe Value)
+applyEditorLink origin prepared d
+  | not (linkOriginCurrent d origin)=(d,Nothing)
+  | HelpLink{}<-origin=installLink True prepared d
+  | otherwise=applyLink prepared d
+
+installLink :: Bool -> LinkResult -> Desktop -> (Desktop,Maybe Value)
+installLink _ (LinkExternal notice packet) d=(d {status=notice},packet)
+installLink remember (LinkDocument doc row path cacheable) d=
+  (installHelpPage remember cacheable doc row path d,Nothing)
 
 formats :: [(String,Text)]
 formats=[(".png","image/png"),(".jpg","image/jpeg"),(".jpeg","image/jpeg"),(".gif","image/gif"),(".webp","image/webp"),(".bmp","image/bmp"),(".svg","image/svg+xml"),(".pdf","application/pdf")]

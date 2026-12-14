@@ -65,7 +65,10 @@ excerpt while open.
 With focus in the Help editor, press **Tab** for the next link, **Shift+Tab** for
 the previous link, and **Enter** to open the selected link. The browser and macOS
 can announce a selection change when the full link label fits in the excerpt.
-Use the editor keyboard controls to follow the link.
+Use the editor keyboard controls to follow the link. **Alt+Left** or
+**Help > Back** restores the previous page, selection and scroll position.
+Help keeps up to four previous pages within its history size limit.
+**F1** opens Contents and starts a new Help history.
 
 On native Linux and Windows builds, the optional `accesskit` flag enables
 read-only menu accessibility through AT-SPI and UI Automation, respectively.

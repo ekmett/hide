@@ -47,7 +47,7 @@ import Hide.Files (filePath)
 import Hide.Font (loadFont)
 import Hide.Frontend (modeSize)
 import Hide.Sidebar (hitCurrent,treeFocused)
-import Hide.Links (prepareLink,applyLink,helpDocumentPath)
+import Hide.Links (prepareLink,applyLink,applyEditorLink,helpDocumentPath)
 import Paths_hide (getDataFileName)
 import Hide.Model hiding (Paste, message)
 import Hide.Protocol
@@ -317,7 +317,9 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
             if stopped s || stamp/=(owner s,generation s) || not (maybe True (\receipt->case receipt of
               Left trace->maybe False (\tree->treeFocused tree && hitCurrent trace tree) (sideTree (desktop s)) && dialog (desktop s)==Nothing && columns==max 20 (min 76 (fst (screenSize (desktop s))-treeWidthOf (desktop s)-4))
               Right source->linkOriginCurrent (desktop s) source) captured) then pure s else do
-              let (updated,packet)=applyLink prepared (desktop s)
+              let (updated,packet)=case captured of
+                    Just (Right source)->applyEditorLink source prepared (desktop s)
+                    _->applyLink prepared (desktop s)
               -- Bounded and live-only: the display drains these without replay.
               delivered<-case packet of
                 Nothing->pure True

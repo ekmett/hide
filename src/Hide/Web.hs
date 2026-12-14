@@ -23,7 +23,7 @@ module Hide.Web (runWeb
 import Hide.Model hiding (Paste)
 import Hide.SystemOneBrowser (SystemOneBrowser)
 #ifdef WITH_WEB
-import Hide.Links (followLink)
+import Hide.Links (followEditorLink)
 import Hide.Protocol
 import Hide.BrowserServer
 import qualified Hide.SystemOneBrowser as DecisionBrowser
@@ -177,9 +177,8 @@ runWeb inference scale effects tick initial = do
             if exit then send (object ["type" .= ("closed"::T.Text)]) >> void (tryPutMVar done ())
               else loop canvasEpoch nextTransfers pasteReads conn send queue inferenceQueue disconnected retainedFrame updated
       effect _ _ _ result@(True,_) _ = pure result
-      effect _ _ _ (_,d) (FollowLink origin _) | not (linkOriginCurrent d origin)=pure (False,d {status="Link body expired."})
       effect pasteReads _ send (_,d) (FollowLink origin target) = do
-        (opened,packet)<-followLink True d (linkOriginPath origin) target
+        (opened,packet)<-followEditorLink True d origin target
         mapM_ send packet
         refreshClipboardTargets pasteReads opened
         pure (False,opened)

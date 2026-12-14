@@ -195,6 +195,7 @@ builtinCommands =
   ,BuiltinCommand "hide.messages.page-down" (MessagesPage 1)
   ,BuiltinCommand "hide.help.contents" (Help)
   ,BuiltinCommand "hide.help.about" (About)
+  ,BuiltinCommand "hide.help.back" HelpBack
   ]
 
 -- | Small exact contribution identities admitted by the existing menu host.
