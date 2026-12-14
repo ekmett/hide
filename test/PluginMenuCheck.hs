@@ -133,7 +133,7 @@ checks=do
           (if receipt==20 then ["Default","Other"] else ["Default"])
           (if receipt==20 then ["Other"] else [])
           (if receipt==24 then Just "Invalid agents.json" else Nothing)
-          (receipt==22 || receipt==23) (receipt/=10))
+          (receipt==22 || receipt==23) EditLaunch (receipt==3) (receipt/=10))
         check label condition=unless condition (error label)
     ConversationMenus.withConversationMenus forms publisher captured operation SessionRequest cancelConversationAction $ do
       metadata<-menuSnapshot menus
@@ -163,7 +163,7 @@ checks=do
             (Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm)
           result<-Form.invokeFormAction prepared (HumanMenu,4) (Form.InputValues initial)
           check "provider form roundtrips launch privately against its original receipt"
-            (case result of Right (SessionRequest (ConfigureConversation 3 (SaveProvider "Default" launch)))->launch==originalLaunch; _->False)
+            (case result of Right (SessionRequest (ConfigureConversation 3 (SaveProvider EditLaunch "Default" launch)))->launch==originalLaunch; _->False)
           denied<-Form.invokeFormAction prepared (AgentMenu,3) (Form.InputValues initial)
           check "agent cannot submit a retained provider form" (case denied of Left CommandRejected{}->True; _->False)
           invalid<-Form.invokeFormAction prepared (HumanMenu,3)
@@ -175,6 +175,36 @@ checks=do
                 _->False
             _->False)
         _->error "Declared provider menu did not prepare its form"
+      single<-invokeMenu menus (reference "hide.agents.provider") (HumanMenu,21)
+      case single of
+        Right (SessionForm chooser)->do
+          check "the sole saved launch still has an Add option"
+            (case Form.formSpec chooser of
+              Form.ChoiceFormSpec _ _ options _ _->lookup "add" options==Just "Add launch…"
+              _->False)
+          created<-Form.invokeFormAction chooser (HumanMenu,25) (Form.TextValue "add")
+          case created of
+            Right (SessionForm form)->do
+              let values=M.fromList [("name",""),("executable",""),("arguments","[]"),("environment","{}")]
+              check "Add opens a private blank launch without inheriting settings"
+                (Form.formDisclosure (Form.formReference form)==Form.PrivateForm && case Form.formSpec form of
+                  Form.InputsFormSpec "Add agent launch" inputs _->
+                    M.fromList [(Form.inputId input,Form.inputInitial input) | input<-inputs]==values
+                  _->False)
+              let named=M.insert "name" "Default" values
+              invalidAdd<-Form.invokeFormAction form (HumanMenu,25) (Form.InputValues named)
+              case invalidAdd of
+                Right (SessionForm retry)->do
+                  result<-Form.invokeFormAction retry (HumanMenu,25)
+                    (Form.InputValues (M.insert "executable" "another-acp" named))
+                  check "correcting Add input retains create intent and the original receipt"
+                    (case result of
+                      Right (SessionRequest (ConfigureConversation 21 (SaveProvider CreateLaunch "Default" launch)))->
+                        launch==ProviderLaunch "another-acp" [] []
+                      _->False)
+                _->error "Invalid Add did not reopen its form"
+            _->error "Add did not open a launch form"
+        _->error "Single persisted launch did not show the chooser"
       invalid<-invokeMenu menus (reference "hide.agents.provider") (HumanMenu,24)
       case invalid of
         Right (SessionForm reload)->do
@@ -190,7 +220,7 @@ checks=do
       case chooser of
         Right (SessionForm prepared)->do
           check "saved agent chooser privately identifies the current launch separately from the choices" (case Form.formSpec prepared of
-            Form.ChoiceFormSpec _ "Current launch: Default" [("edit",_),("launch:Default","Use Default"),("launch:Other","Use Other"),("remove","Remove saved launch…")] "launch:Default" _->
+            Form.ChoiceFormSpec _ "Current launch: Default" [("edit",_),("add","Add launch…"),("launch:Default","Use Default"),("launch:Other","Use Other"),("remove","Remove saved launch…")] "launch:Default" _->
               Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm
             _->False)
           selected<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "launch:Other")
@@ -230,7 +260,7 @@ checks=do
               (case retry of
                 Right (SessionForm prepared)->Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm &&
                   case Form.formSpec prepared of
-                    Form.ChoiceFormSpec _ label [("edit","Retry unsaved launch…"),("launch:Default","Use Default")] "edit" _->label==prompt
+                    Form.ChoiceFormSpec _ label [("edit","Retry unsaved launch…"),("add","Add launch…"),("launch:Default","Use Default")] "edit" _->label==prompt
                     _->False
                 _->False)
       checkRetry 22 "Current launch: Default"

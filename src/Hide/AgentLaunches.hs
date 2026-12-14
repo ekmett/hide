@@ -18,7 +18,7 @@ import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
-import Hide.Plugin.ConversationSession (ProviderSelection(..),agentLaunchName)
+import Hide.Plugin.ConversationSession (LaunchSaveMode(..),ProviderSelection(..),agentLaunchName)
 import Hide.Plugin.Provider
 import Hide.RemoteEndpoint (withSessionLock)
 import Hide.SessionServices (persistPrivateSettings)
@@ -41,13 +41,13 @@ import qualified System.Posix.IO as Posix
 #endif
 
 data AgentLaunches = AgentLaunches
-  { selectedLaunchName :: !Text, namedLaunches :: !(M.Map Text ProviderLaunch) }
+  { selectedLaunchName :: !Text, namedLaunches :: !(M.Map Text ProviderLaunch), virtualDefault :: !Bool }
 
 defaultAgentLaunches :: AgentLaunches
-defaultAgentLaunches=singleLaunch (ProviderLaunch "codex-acp" [] [])
+defaultAgentLaunches=(singleLaunch (ProviderLaunch "codex-acp" [] [])) {virtualDefault=True}
 
 singleLaunch :: ProviderLaunch -> AgentLaunches
-singleLaunch=AgentLaunches "Default" . M.singleton "Default"
+singleLaunch launch=AgentLaunches "Default" (M.singleton "Default" launch) False
 
 selectedLaunch :: AgentLaunches -> ProviderLaunch
 selectedLaunch catalogue=namedLaunches catalogue M.! selectedLaunchName catalogue
@@ -78,7 +78,7 @@ parseCatalogue value=withObject "agent launches" (\fields->
       unless (M.member selected settings && M.size settings<=64 &&
         all (\name->agentLaunchName name==Right name) names &&
         S.size (S.fromList (map T.toCaseFold names))==length names) (fail "Invalid agent launch names or selection.")
-      pure (AgentLaunches selected settings)) value
+      pure (AgentLaunches selected settings False)) value
 
 readAgentLaunches :: FilePath -> IO (Either Text AgentLaunches)
 readAgentLaunches directory=do
@@ -226,7 +226,8 @@ updateAgentLaunches directory active editing expected selection=do
               then pure (Left (LaunchUpdateRejected catalogueTooLarge current))
               else do
                 saved<-persistPrivateSettings (directory </> "agents.json") value
-                pure (either (const (Left (LaunchUpdateRejected "Could not save agent launch settings." current))) (const (Right updated)) saved)
+                pure (either (const (Left (LaunchUpdateRejected "Could not save agent launch settings." current)))
+                  (const (Right updated {virtualDefault=False})) saved)
   pure $ case outcome of
     Left (_::IOException)->Left (LaunchUpdateUnavailable "Agent launch settings are busy or unavailable. Try again.")
     Right result->result
@@ -240,16 +241,16 @@ updateAgentLaunches directory active editing expected selection=do
         when (Just name==active) (Left "The current launch cannot be removed.")
         when (name==selectedLaunchName current) (Left "The saved default cannot be removed. Select a different launch first.")
         pure current {namedLaunches=M.delete name (namedLaunches current)}
-      SaveProvider input launch->do
+      SaveProvider mode input launch->do
         name<-agentLaunchName input
         unless (launchFitsCatalogue launch) (Left catalogueTooLarge)
         checked<-validateLaunch launch
         let names=namedLaunches current
-        if Just name==editing then unchanged current name else do
+        if mode==EditLaunch && Just name==editing then unchanged current name else do
           when (any ((==T.toCaseFold name) . T.toCaseFold) (M.keys names))
             (Left "That launch name is already saved. Select it before editing, or choose a new name.")
           when (M.size names>=64) (Left "The agent launch catalogue already has 64 entries.")
-        pure (AgentLaunches name (M.insert name checked names))
+        pure (AgentLaunches name (M.insert name checked names) False)
     unchanged current name=case M.lookup name expected of
       Just old | M.lookup name (namedLaunches current)==Just old->Right ()
       _->Left "This launch changed in another editor. Review the current settings before trying again."

@@ -12,12 +12,16 @@ click to open, or drag to select text. Relative Markdown and image links resolve
 from the conversation's project directory. Right-click a linked image and choose
 **Open** to view it.
 
+The conversation displays text from ACP replies and shows a notice when a reply
+contains only unsupported content such as an ACP image or audio block.
+
 ## Configure a provider
 
 Install and authenticate an Agent Client Protocol (ACP) provider that runs
 over standard input and output. This can be the agent's own executable in ACP
-mode or a separate adapter. When your current launch is the only saved launch,
-**Options > Agents…** opens its private **Agent launch** form. Enter a
+mode or a separate adapter. With the built-in launch and no saved settings,
+**Options > Agents…** opens the private **Agent launch** form. If you already
+have a saved launch, choose **Add launch…** for a blank setup. Enter a
 **Name**, the **Executable**, **Arguments** as
 a JSON array of strings, and **Environment** overrides as a JSON object with
 string values. Select **Save**.
@@ -52,9 +56,11 @@ host's `PATH`. Put each ACP flag or argument in its own JSON string under
 **Arguments**. Use `[]` when the program needs no arguments, and `{}` for
 **Environment** when it needs no overrides.
 
-Save under a new name to keep the previous launch, or save under the same
-name to update it. With multiple saved launches, **Options > Agents…** offers
-**Use** followed by each name and **Edit current launch…**. The private
+**Add launch…** starts with an empty executable, `[]` for arguments, and `{}`
+for environment overrides. Give it a new name. To reuse settings, open
+**Edit current launch…** and save under a new name. In the edit form, saving
+under the current name updates that launch. **Options > Agents…** offers
+**Use** followed by each saved name and **Edit current launch…**. The private
 chooser identifies the current launch by name when it matches a saved entry.
 Select a **Use** option and choose **Continue** to switch to that launch.
 To edit a saved launch, switch to it first, then reopen **Options > Agents…**

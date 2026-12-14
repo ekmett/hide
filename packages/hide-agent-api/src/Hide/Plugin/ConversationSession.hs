@@ -12,7 +12,7 @@
 -- request grants no authority: the host rechecks idle state and the original
 -- provider/configuration before retiring or starting any provider resources.
 module Hide.Plugin.ConversationSession
-  ( ConversationTarget(..), ConversationOperationTarget(..), ContextScope(..), ProviderSelection(..), agentLaunchName
+  ( ConversationTarget(..), ConversationOperationTarget(..), ContextScope(..), ProviderSelection(..), LaunchSaveMode(..), agentLaunchName
   , ConversationRequest(..)
   ) where
 
@@ -46,9 +46,14 @@ data ConversationOperationTarget receipt = ConversationOperationTarget
   , operationRemovableProviderNames :: ![Text]
   , operationProviderProblem :: !(Maybe Text)
   , operationProviderRetry :: !Bool
+  , operationProviderSaveMode :: !LaunchSaveMode
+  , operationProviderVirtualDefault :: !Bool
   , operationConfigurable :: !Bool }
 
-data ProviderSelection = SelectProvider !Text | SaveProvider !Text !ProviderLaunch | RemoveProvider !Text | ReloadProviderLaunches
+data LaunchSaveMode = CreateLaunch | EditLaunch
+  deriving Eq
+
+data ProviderSelection = SelectProvider !Text | SaveProvider !LaunchSaveMode !Text !ProviderLaunch | RemoveProvider !Text | ReloadProviderLaunches
   deriving Eq
 
 agentLaunchName :: Text -> Either Text Text

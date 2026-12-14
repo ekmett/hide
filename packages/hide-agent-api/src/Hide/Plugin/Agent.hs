@@ -129,6 +129,7 @@ data ProviderTerminals = ProviderTerminals
 -- Protocol IDs and human-author constructors are absent. Tool/plan payloads are
 -- scrubbed on the adapter worker before publication to the original host owner.
 data ProviderContent = ProviderMessage !Text !Text | ProviderTool !Value | ProviderPlan !Value
+  | ProviderOutputOmitted -- ^ The turn returned content the editor cannot display.
   deriving (Eq,Show)
 -- | Display-only text supplied by the provider's saved history. Roles carry
 -- no authority and no protocol identifiers are retained.

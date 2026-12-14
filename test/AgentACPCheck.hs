@@ -233,6 +233,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
   finalContentGate<-newIORef Nothing
   publicationFailure<-newIORef False
   primaryOutputChars<-newIORef 0
+  omittedTurns<-newIORef []
   primaryClosed<-newIORef False
   let primaryEmit ProviderClosed=do
         writeIORef primaryClosed True
@@ -246,6 +247,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
         forM_ gate $ \(entered,released)->putMVar entered () >> readMVar released
       content _ (ProviderMessage "Agent" chunk) | "xxx" `T.isPrefixOf` chunk=
         modifyIORef' primaryOutputChars (+T.length chunk)
+      content turn ProviderOutputOmitted=modifyIORef' omittedTurns (turn:)
       content _ _=pure ()
   identity<-newProviderIdentity
   primary<-startACPProvider PrimaryProvider identity
@@ -267,6 +269,24 @@ checks=bracket temporary removePathForcibly $ \root -> do
     handled<-drop beforeErrors <$> logs
     check "failed prompts are never resent or reconnected"
       (mapMaybe (field "method") handled==replicate 4 ("session/prompt"::T.Text))
+    beforeBlocks<-length <$> readIORef events
+    omittedTurn<-newProviderTurnId
+    omitted<-deliverAt running omittedTurn (prompt "blocks-only") >>= right "non-text prompt completion"
+    check "non-text-only prompt has a notice, an authentic stop reason, and no fake text"
+      (T.null (turnText omitted) && not (turnTruncated omitted) && turnStopReason omitted==Just "end_turn")
+    mixed<-deliver running (prompt "blocks-mixed") >>= right "mixed prompt completion"
+    check "mixed prompt preserves its text" (turnText mixed=="Visible answer")
+    forM_ ["blocks-foreign","blocks-empty","blocks-thought"] $ \message->do
+      result<-deliver running (prompt message) >>= right "empty prompt completion"
+      check "unrelated or absent blocks leave the result empty" (T.null (turnText result))
+    cancelledBlocks<-deliver running (prompt "blocks-cancelled")
+    check "cancelled non-text prompt keeps cancellation" (cancelledBlocks==Right (ProviderTurnCancelled "cancelled"))
+    failedBlocks<-deliver running (prompt "blocks-failed")
+    check "failed non-text prompt keeps the safe error" (failedBlocks==Left "ACP request failed.")
+    check "exactly one notice is delivered for the exact turn" . (==[Just omittedTurn]) =<< readIORef omittedTurns
+    blockEvents<-drop beforeBlocks <$> readIORef events
+    check "unsupported block payloads never enter the public event stream"
+      (map fst blockEvents==["output"] && map (field "text" . snd) blockEvents==[Just ("Visible answer"::T.Text)])
     earlier<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
       turn<-newProviderTurnId
       driverDeliver running turn (HubMessage 2 Human (T.replicate 70000 "x") True) [] submission >>= right "large primary prompt admission"
@@ -596,6 +616,15 @@ fixture=unlines
   , " elif method=='session/prompt':"
   , "  active=i; text=p['prompt'][-1]['text']"
   , "  if 'disconnect' in text: sys.exit(0)"
+  , "  elif text.startswith('blocks-'):"
+  , "   block={'sessionUpdate':'agent_message_chunk','content':{'type':'image','data':'private base64 payload','uri':'file:///private/image','mimeType':'image/png'}}"
+  , "   if text in ['blocks-only','blocks-mixed','blocks-cancelled','blocks-failed']: update(block)"
+  , "   if text=='blocks-only': update({'sessionUpdate':'agent_message_chunk','content':{'type':'resource_link','uri':'https://example.invalid/private','name':'private resource'}})"
+  , "   if text=='blocks-foreign': send({'method':'session/update','params':{'sessionId':'foreign','update':block}})"
+  , "   if text=='blocks-thought': update(dict(block,sessionUpdate='agent_thought_chunk'))"
+  , "   if text=='blocks-mixed': update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Visible answer'}})"
+  , "   if text=='blocks-failed': send({'id':i,'error':{'code':-32603,'message':'private provider diagnostic'}})"
+  , "   else: reply(i,{'stopReason':'cancelled' if text=='blocks-cancelled' else 'end_turn'})"
   , "  elif text in ['prompt-auth-required','prompt-method-missing','prompt-other-error']:"
   , "   code={'prompt-auth-required':-32000,'prompt-method-missing':-32601,'prompt-other-error':-32603}[text]"
   , "   send({'id':i,'error':{'code':code,'message':'private provider diagnostic','data':{'token':'private auth token'}}})"

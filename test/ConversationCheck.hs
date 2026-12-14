@@ -1314,7 +1314,7 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
               else threadDelay 1000 >> waitForDisk
       profile<-captureConversationOperation runtime profileDraft >>= either (error . T.unpack) pure
       preparingSave<-action runtime [ConversationSessionAction (Session.ConfigureConversation
-        (Session.operationReceipt profile) (Session.SaveProvider "Saved" savedLaunch))] profileDraft
+        (Session.operationReceipt profile) (Session.SaveProvider Session.EditLaunch "Saved" savedLaunch))] profileDraft
       queuedSave<-submit runtime QuerySubmit preparingSave
       check "query remains pending behind profile preparation" (agentQueued queuedSave==1)
       _<-timeout 5000000 waitForDisk >>= maybe (error "Profile write did not reach disk before disconnect") pure
@@ -1550,7 +1550,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
           -- This launch is comfortably below the scalar budget but its JSON
           -- representation expands each control character to a six-byte escape.
           let expands=Provider.ProviderLaunch "fixture" [replicate (180*1024) '\x01'] []
-          pending<-configure runtime (Session.SaveProvider "Oversized" expands) initial
+          pending<-configure runtime (Session.SaveProvider Session.EditLaunch "Oversized" expands) initial
           rejected<-wait runtime "oversized catalogue save is rejected" (T.isInfixOf "1 MiB" . status) pending
           after<-target runtime rejected
           check "oversized encoded save keeps the current launch and the submitted retry"
@@ -1578,7 +1578,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
             (either (T.isInfixOf "agents.json") (const False) child)
           check "invalid settings never acquire a fallback provider" . null =<< readIORef invoked
 
-          attempted<-configure runtime (Session.SaveProvider "Unsaved" retry) newRefused
+          attempted<-configure runtime (Session.SaveProvider Session.EditLaunch "Unsaved" retry) newRefused
           rejected<-wait runtime "failed save settles" unavailable attempted
           rejectedTarget<-target runtime rejected
           check "a failed save preserves entered launch settings"
@@ -1699,7 +1699,7 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
          "Default" `elem` Session.operationProviderNames afterRefusal)
       secondDefault<-save second ["Default"] initial
       secondChanged<-save second ["Default","changed","[]","{}"] secondDefault
-      pendingEdit<-submitLaunch first restored selected (Session.SaveProvider "Default" expectedRetry)
+      pendingEdit<-submitLaunch first restored selected (Session.SaveProvider Session.EditLaunch "Default" expectedRetry)
       (rejected,retry)<-awaitRetry first pendingEdit
       stillDrafted<-sameDraftRoot restored rejected
       check "conflicting launch edit preserves the submitted values and private draft"
@@ -1713,7 +1713,7 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
       check "a second concurrent change rejects selection without losing the unsaved launch"
         (Session.operationProvider retrySelection==expectedRetry && Session.operationProviderName retrySelection==Just "Default" &&
          "changed in another editor" `T.isInfixOf` status rejectedSelection)
-      pendingOverwrite<-submitLaunch first rejectedSelection retrySelection (Session.SaveProvider "Default" expectedRetry)
+      pendingOverwrite<-submitLaunch first rejectedSelection retrySelection (Session.SaveProvider Session.EditLaunch "Default" expectedRetry)
       (rejectedOverwrite,overwriteRetry)<-awaitRetry first pendingOverwrite
       check "reopening a retry does not authorize overwriting the newly saved launch"
         (Session.operationProvider overwriteRetry==expectedRetry && "already saved" `T.isInfixOf` status rejectedOverwrite)
@@ -1758,7 +1758,7 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
     withRuntime $ \first->withRuntime $ \second->do
       before<-current first initial
       _<-save second ["Default","other-editor","[]","{}"] initial
-      pending<-submitLaunch first initial before (Session.SaveProvider "Default" expectedRetry)
+      pending<-submitLaunch first initial before (Session.SaveProvider Session.EditLaunch "Default" expectedRetry)
       (rejected,_)<-awaitRetry first pending
       chooser<-humanMenuAction first AgentOptions Nothing rejected
       check "even a single saved launch remains selectable beside the private retry"
@@ -1767,6 +1767,31 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
             [ListBox _ choices _]->"Use Default" `elem` choices
             _->False
           _->False)
+    BL.writeFile file flat
+    withRuntime $ \runtime->do
+      original<-current runtime initial
+      check "a persisted single launch is distinct from the built-in default"
+        (not (Session.operationProviderVirtualDefault original))
+      collision<-submitLaunch runtime initial original (Session.SaveProvider Session.CreateLaunch "default" expectedRetry)
+      (rejected,retry)<-awaitRetry runtime collision
+      check "Add rejects a case-insensitive collision and retains create intent and inputs"
+        ("already saved" `T.isInfixOf` status rejected && Session.operationProviderSaveMode retry==Session.CreateLaunch &&
+          Session.operationProvider retry==expectedRetry && Session.operationCurrentProviderName retry==Just "Default")
+      duplicate<-submitLaunch runtime rejected retry (Session.SaveProvider (Session.operationProviderSaveMode retry) "Default" expectedRetry)
+      (stillRejected,_)<-awaitRetry runtime duplicate
+      unchanged<-BS.readFile file
+      check "retrying Add with the exact current name cannot overwrite that launch"
+        ("already saved" `T.isInfixOf` status stillRejected && unchanged==BL.toStrict flat)
+      added<-save runtime ["Fresh","fresh-provider","[]","{}"] stillRejected
+      selectedFresh<-current runtime added
+      saved<-decodeStrict' <$> BS.readFile file
+      let stored=saved >>= field "launches"
+      check "Add activates its own settings and keeps the original launch credentials"
+        (Session.operationCurrentProviderName selectedFresh==Just "Fresh" &&
+          (saved >>= field "selected")==Just ("Fresh"::T.Text) &&
+          (stored >>= field "Fresh" >>= field "executable")==Just ("fresh-provider"::T.Text) &&
+          (stored >>= field "Fresh" >>= field "environment")==Just (object []) &&
+          (stored >>= field "Default" >>= field "environment" >>= field "TOKEN")==Just ("fixture-value"::T.Text))
   where restoreConfig=maybe (unsetEnv "XDG_CONFIG_HOME") (setEnv "XDG_CONFIG_HOME")
 
 checks :: AllocationProfile -> IO ()

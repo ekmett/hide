@@ -415,7 +415,8 @@ settings** in **Options > Agents…**. Reload reads the catalogue and leaves the
 file untouched.
 
 Each launch stores its own executable, argument list, and environment
-overrides. The editor runs the executable directly and applies the overrides
+overrides. **Add launch…** starts with blank settings and requires a new name.
+The editor runs the executable directly and applies the overrides
 to the provider process. For launch setup and switching, see
 [Configure a provider](conversations.md#configure-a-provider).
 

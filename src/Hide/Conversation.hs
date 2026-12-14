@@ -268,7 +268,7 @@ data State = State
   , sessionIdentity :: !Unique
   , provider :: ProviderLaunch, providerName :: !(Maybe Text), providerSavedName :: !(Maybe Text)
   , providerCatalogue :: !(Either Text AgentLaunches)
-  , providerRetry :: !(Maybe (Text,ProviderLaunch))
+  , providerRetry :: !(Maybe LaunchDraft)
   , connection :: Maybe AH.AgentDriver, connectionIdentity :: Maybe ProviderIdentity, providerFactory :: Maybe StartAgentProvider,
     currentTurn :: Maybe ProviderTurnId, activeTurn :: Maybe ProviderTurn, queuedDelivery :: Maybe AR.PrimaryDelivery, session :: Maybe Text, project :: FilePath
   , pending :: M.Map Int Phase, queuedPrompt :: Maybe (Text,Maybe AR.PrimaryControl), transcript :: !Transcript.PrimaryTranscript, nextRecord :: !Int
@@ -633,11 +633,11 @@ captureConversationOperation (ConversationState _ ref _ _) d=do
     catalogueIdentity<-makeStableName catalog
     let currentSaved=providerSavedName s
         editing=case (currentSaved,providerRetry s) of
-          (Just name,Just (retryName,_)) | name/=retryName->Nothing
+          (Just name,Just (LaunchDraft mode retryName _)) | mode==Session.CreateLaunch || name/=retryName->Nothing
           _->currentSaved
-        (name,prefill)=case providerRetry s of
-          Just (retryName,retryLaunch)->(Just retryName,retryLaunch)
-          Nothing->(editing,launch)
+        (saveMode,name,prefill)=case providerRetry s of
+          Just (LaunchDraft mode retryName retryLaunch)->(mode,Just retryName,retryLaunch)
+          Nothing->(Session.EditLaunch,editing,launch)
     receipt<-evaluate (ConversationOperationReceipt (sessionIdentity s) identity (connectionIdentity s) sid root target copied
       (providerName s) (AgentLaunchSnapshot catalogueIdentity catalog editing))
     captured<-evaluate Session.ConversationOperationTarget
@@ -649,6 +649,8 @@ captureConversationOperation (ConversationState _ ref _ _) d=do
             Right candidate/=fmap selectedLaunchName (providerCatalogue s)]
       , Session.operationProviderProblem=providerProblem s
       , Session.operationProviderRetry=not (isNothing (providerRetry s))
+      , Session.operationProviderSaveMode=saveMode
+      , Session.operationProviderVirtualDefault=either (const False) virtualDefault (providerCatalogue s)
       , Session.operationConfigurable=not (primaryBusy s) }
     pure (Right captured)
 
@@ -673,10 +675,12 @@ operationCurrent receipt@(ConversationOperationReceipt _ _ _ _ _ target _ _ _) s
   pure (current && target==conversationTarget d && dialog d==Nothing)
 operationCurrent _ _ _=pure False
 
+data LaunchDraft = LaunchDraft !Session.LaunchSaveMode !Text !ProviderLaunch
+
 data HumanResult
   = HumanProvider !Bool !AgentLaunches !(Maybe Text) !Bool
   | HumanProviderRemoved !(Either LaunchUpdateFailure AgentLaunches) !(Maybe Text)
-  | HumanProviderFailed !LaunchUpdateFailure !(Maybe (Text,ProviderLaunch)) !(Maybe Text)
+  | HumanProviderFailed !LaunchUpdateFailure !(Maybe LaunchDraft) !(Maybe Text)
   | HumanContext !FilePath !Document
 
 launchFailure :: LaunchUpdateFailure -> Maybe Text -> State -> (Text,Either Text AgentLaunches,Maybe Text)
@@ -702,7 +706,7 @@ prepareHuman directory root launch request=case request of
       Session.RemoveProvider{}->HumanProviderRemoved outcome observedSaved
       _->case outcome of
         Left failure->HumanProviderFailed failure
-          (case selection of Session.SaveProvider name unsaved->Just (name,unsaved); _->Nothing) observedSaved
+          (case selection of Session.SaveProvider mode name unsaved->Just (LaunchDraft mode name unsaved); _->Nothing) observedSaved
         Right catalogue->HumanProvider (selection==Session.ReloadProviderLaunches) catalogue observedSaved (selectedLaunch catalogue==launch))
   Session.OpenConversationContext _ scope->do
     base<-B.resolveBuildRootFrom root
@@ -1530,6 +1534,8 @@ receiveProviderContent (ConversationState _ ref _ _) d owner turn content=do
       now<-getCurrentTime
       modifyIORef' ref (\state->recordToolUpdate update state {lastMessageAt=Just now})
     ProviderPlan update | turn==currentTurn s->modifyIORef' ref (appendPrimary [PrimaryPlan update])
+    ProviderOutputOmitted | turn==currentTurn s,turn/=Nothing->
+      modifyIORef' ref (appendPrimary [PrimaryPause "The agent returned content this editor cannot display."])
     _->pure ()
   pure d
 

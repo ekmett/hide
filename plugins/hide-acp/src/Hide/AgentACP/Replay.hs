@@ -118,4 +118,3 @@ redactReplay keys input=do
               (digits,after)=T.span hex rest
           in before:(if T.length digits>=48 then "[private]" else digits):redactHex after
     hex c=c>='0' && c<='9' || c>='a' && c<='f' || c>='A' && c<='F'
-
