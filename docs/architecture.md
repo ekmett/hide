@@ -24,7 +24,8 @@ The main implementation boundaries are:
 | Rendering | `Render`, `Syntax`, `TextLayout`, `Unicode`, `Font`, `Markdown` | Borrowed styled runs versus grapheme/cell composition |
 | Sessions and displays | `Remote`, `Protocol`, `Recovery`, `Session` | Persistent owner versus replaceable frontend attachment |
 | Language/build/debug | `Tooling`, `LSP`, `BuildJobs`, `Debugger`, `DAP` | Worker preparation versus checked adoption and reply waits |
-| Conversations | `Conversation`, `ConversationBody`, `TextPresentation`, `AgentHub` | Provider authority versus logical source and bounded viewport preparation |
+| Conversations | `Conversation`, `AgentRuntime`, `AgentHub`, `AgentLaunches`, `ConversationBody` | Host-owned launches and deliveries versus transcript and viewport preparation |
+| Help and accessibility | `DocumentationHost`, `MenuCommands`, `Links`, `Accessibility` | Confined document reads, checked navigation and bounded frontend projections |
 | Agent tools and policy | `EditorMCP`, `MCPPermissions`, `GuestAccess`, the `*MCP` modules | Serialized initiation versus outside-lock continuation; independent privacy checks |
 | Disk and Git | `Files`, `External`, `Reconcile`, `GitOperations` | Observed baselines versus current unsaved edits |
 
@@ -153,6 +154,24 @@ to the client. These live control messages are excluded from reply replay.
 Native clients invoke the OS opener with an argument vector; the browser opens
 a tab with an explicit click fallback when popup activation has expired.
 
+## Help and accessibility
+
+`MenuCommands` opens bundled Help and submits its private search form through
+`SidebarCommands`. `DocumentationHost` runs the bounded editor-corpus search.
+`Links` prepares the result page and link index on a worker, resolves result
+targets within the bundled corpus, and locates the match in the rendered guide.
+Adoption checks the frontend attachment and focused surface. Help Back restores
+the prepared page, selected link, and scroll position.
+
+`Accessibility` projects visible cells and control state under the viewer's
+privacy policy. Browser and macOS clients expose read-only Help excerpts and
+the current link label. The browser announces dialog focus from visible titles
+and control labels. Optional AccessKit on Linux and Windows exposes menus and
+Help excerpts. See the [frontend guide](display.md#accessible-views) and
+[semantic publication contract](design/accessibility.md#publication-actions-and-ownership).
+See the [browser fixture](https://github.com/ekmett/hide/blob/main/test/editor-session.py)
+for the Help search and Back journey through the display protocol.
+
 ## Background work
 
 Native and browser redraw gates compare explicit window and control metadata
@@ -248,6 +267,29 @@ editor-mediated conversation writes check the buffer and disk versions before
 applying changes. Git review fingerprints the saved repository and index before
 staging and committing. Embedded shells and ACP terminal requests share the
 libghostty-vt parser, grid and PTY backend.
+
+### Provider and transcript ownership
+
+`Hide.App` selects the linked provider factory through `hide-agent-api`.
+`Conversation` owns primary acquisition, human input and transcript adoption.
+`AgentRuntime` manages child acquisition, provider lifetime and the mailbox for
+primary Hub deliveries. `AgentHub` owns identities, ancestry, delivery tickets
+and bounded child history. `ConversationBody` and the
+linked `hide-agents` package present primary transcript batches and the child
+history tail through the editor's prepared text views. See
+[host ownership](design/haskell-plugins.md#hub-and-host-ownership) and the
+[transcript contract](design/haskell-plugins.md#prepared-transcript-content).
+
+`AgentLaunches` maintains the private host-wide named launch catalog.
+`Conversation` binds a primary conversation to its selected launch. Resume uses
+the concrete launch when one was saved with that session. During successful
+primary acquisition, the `hide-acp` adapter's `Hide.AgentACP` can collect history from `session/load` and
+publish a bounded batch through `ProviderHost.providerReplay`.
+`ConversationResume` stages the batch and `Conversation` adopts it once the
+acquisition succeeds and remains current. Child transcripts use the Hub's
+editor history. See [launch configuration](configuration.md#acp-launches),
+[provider replay](design/haskell-plugins.md#provider-history-on-resume) and the
+[standalone provider fixture](design/example-agent-provider.md).
 
 The design and implementation records remain under [design](design/) and
 [plans](plans/). They record decisions and earlier scope; the [user guide](README.md)

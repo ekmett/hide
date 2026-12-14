@@ -37,7 +37,6 @@ import System.Environment (getExecutablePath)
 import Hide.Session (SessionRecord(..))
 import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, poll, wait)
 import Control.Concurrent.STM (atomically)
-import qualified Control.Concurrent.STM as STM
 import qualified Hide.Plugin.Menu as Plugin
 import Control.Concurrent.MVar (MVar, tryPutMVar, isEmptyMVar, newMVar, withMVar, modifyMVar_)
 import Control.Monad (foldM, filterM, forM, forM_, void, when, unless)
@@ -51,6 +50,7 @@ import Data.Time (UTCTime, TimeZone, getCurrentTime, getCurrentTimeZone, diffUTC
 import Data.IORef
 import Data.Unique (Unique,newUnique)
 import Hide.ConversationSessionTypes
+import Hide.ConversationResume
 import qualified Hide.Plugin.ConversationSession as Session
 import Data.List (elemIndex,find,partition)
 import qualified Data.Map.Strict as M
@@ -69,7 +69,7 @@ import qualified Hide.Build as B
 import System.Mem.StableName (StableName, makeStableName)
 import Text.Read (readMaybe)
 import Hide.Plugin.Provider
-import Hide.Plugin.Agent (StartAgentProvider,ProviderKind(..),ProviderContent(..),ProviderHost(providerReplay),ProviderEndpoint(..),ProviderReplay(..),ReplayedMessage(..),providerReplayMessageLimit,providerReplayByteLimit,providerReplayEntryByteLimit,ProviderPermission(..),ProviderTerminal(..),ProviderTerminalOutput(..))
+import Hide.Plugin.Agent (StartAgentProvider,ProviderKind(..),ProviderContent(..),ProviderHost(providerReplay),ProviderEndpoint(..),ProviderReplay(..),ReplayedMessage(..),ProviderPermission(..),ProviderTerminal(..),ProviderTerminalOutput(..))
 import Hide.GuestAccess (sensitiveLabel, protectedPath, protectedBuffer)
 import Hide.Files (filePath)
 import qualified Hide.Files as Files
@@ -130,8 +130,6 @@ data SessionAttempt = SessionAttempt
   }
 
 data AcquiredPrimary = AcquiredPrimary !FilePath !AH.AgentDriver !(Maybe ProviderReplay)
-
-data StartupReplay = ReplayOpen | ReplayStaged !ProviderReplay | ReplaySealed
 
 data HumanPreparation
   = UpdatingLaunchCatalogue !Unique !(StableName ProviderLaunch) !(Maybe Text)
@@ -299,59 +297,6 @@ data State = State
   }
 -- | Provider/transcript ownership with injected session consoles.
 data ConversationState = ConversationState FilePath (IORef State) C.Consoles AR.AgentRuntime
-
-type ResumeRecord = (ProviderLaunch,FilePath,Text)
-
-data ResumeSaves = ResumeSaves
-  { resumeSavesClosed :: !Bool
-  , resumeSaveSerial :: !Integer
-  , resumeSavePending :: !(Maybe ResumeRecord)
-  , resumeSaveError :: !(Maybe Text)
-  }
-
-type ResumeWriter = STM.TVar ResumeSaves
-
--- One write may be active and the newest adopted record may be waiting.
--- Admitting a newer record also expires any feedback from older writes.
-withResumeWriter :: (ResumeRecord -> IO (Either Text ())) -> (ResumeWriter -> IO a) -> IO a
-withResumeWriter save action=do
-  writer<-STM.newTVarIO (ResumeSaves False 0 Nothing Nothing)
-  let work=do
-        next<-atomically $ do
-          state<-STM.readTVar writer
-          case resumeSavePending state of
-            Just record->do
-              STM.writeTVar writer state {resumeSavePending=Nothing}
-              pure (Just (resumeSaveSerial state,record))
-            Nothing | resumeSavesClosed state->pure Nothing
-            Nothing->STM.retry
-        forM_ next $ \(serial,record)->do
-          attempted<-try (save record) :: IO (Either IOException (Either Text ()))
-          case either (const (Left "Private settings are unavailable.")) id attempted of
-            Left err->atomically $ STM.modifyTVar' writer $ \state->
-              if resumeSaveSerial state==serial then state {resumeSaveError=Just err} else state
-            Right ()->pure ()
-          work
-      finish worker=do
-        atomically $ STM.modifyTVar' writer (\state->state {resumeSavesClosed=True})
-        wait worker
-  bracket (asyncWithUnmask (\unmask->unmask work)) finish (const (action writer))
-
-saveResumeRecord :: ResumeWriter -> ResumeRecord -> IO ()
-saveResumeRecord writer record=atomically $ STM.modifyTVar' writer $ \state->state
-  {resumeSaveSerial=resumeSaveSerial state+1,resumeSavePending=Just record,resumeSaveError=Nothing}
-
-pollResumeSave :: ResumeWriter -> Desktop -> IO Desktop
-pollResumeSave writer d=do
-  state<-STM.readTVarIO writer
-  case resumeSaveError state of
-    Nothing->pure d
-    Just _->do
-      notice<-atomically $ do
-        latest<-STM.readTVar writer
-        STM.writeTVar writer latest {resumeSaveError=Nothing}
-        pure (resumeSaveError latest)
-      pure (maybe d (\err->d {status="Session opened; could not save ID: "<>err}) notice)
 
 conversationAgents :: ConversationState -> AR.AgentRuntime
 conversationAgents (ConversationState _ _ _ agents)=agents
@@ -958,19 +903,16 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
         endpoints<-AR.primaryServers agents identity
         let request=AH.StartRequest (AR.primaryAgent agents) AH.Human
               (AH.SpawnSpec "Primary" "Conversation" root AH.Shared AH.Fresh Nothing Nothing) Nothing resume
-        replay<-newIORef ReplayOpen
-        let seal=atomicModifyIORef' replay (\state->(ReplaySealed,state))
         secrets<-evaluate (force (maybe [] pure resume++
           [T.pack token | endpoint<-endpoints,(key,token)<-environment (endpointLaunch endpoint),key=="THC_EDIT_MCP_TOKEN"]))
+        (captureReplay,sealReplay)<-newReplayCapture secrets
         let host=(AR.primaryProviderHost agents identity root)
-              {providerReplay=(\_->stageStartupReplay replay secrets) <$> resume}
-        acquired<-acquire PrimaryProvider identity launch endpoints "" host request emit `onException` void seal
-        staged<-seal
+              {providerReplay=captureReplay <$ resume}
+        acquired<-acquire PrimaryProvider identity launch endpoints "" host request emit `onException` void sealReplay
+        history<-sealReplay
         case acquired of
           Left err->retire >> pure (Left err)
-          Right driver->do
-            let history=case staged of ReplayStaged batch->Just batch; _->Nothing
-            pure (Right (AcquiredPrimary root driver history))) `onException` retire) `onException` retire
+          Right driver->pure (Right (AcquiredPrimary root driver history))) `onException` retire) `onException` retire
       writeIORef ref s {provider=launch,providerName=if sameLaunch then providerName s else Nothing,
         providerSavedName=if sameLaunch then providerSavedName s else Nothing,
         connectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt worker),
@@ -978,40 +920,6 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
       pure d {status="Connecting to agent provider...",agentSteering=False,agentReplying=True,agentContextUsage=Nothing,agentSettings=[]}
   where
     forceLaunch launch=force (executable launch,arguments launch,environment launch) `seq` launch
-
--- The provider callback runs off the editor thread. Check the bounded shape
--- and redact the known bindings even for an independent provider adapter.
-stageStartupReplay :: IORef StartupReplay -> [Text] -> ProviderReplay -> IO ()
-stageStartupReplay ref secrets batch=do
-  state<-readIORef ref
-  case state of
-    ReplayOpen->do
-      prepared<-evaluate (boundReplay secrets batch)
-      atomicModifyIORef' ref (\current->case current of
-        ReplayOpen->(ReplayStaged prepared,())
-        _->(current,()))
-    _->pure ()
-
-boundReplay :: [Text] -> ProviderReplay -> ProviderReplay
-boundReplay secrets (ProviderReplay messages omitted)=
-  let (prefix,extra)=splitAt providerReplayMessageLimit messages
-      (_,complete,dropped)=foldl' retain (0,[],omitted || not (null extra)) prefix
-  in ProviderReplay (reverse complete) dropped
-  where
-    keys=filter (not . T.null) secrets
-    retain (used,kept,dropped) message=
-      let (wrap,raw)=case message of
-            ReplayedUser text->(ReplayedUser,text)
-            ReplayedAssistant text->(ReplayedAssistant,text)
-          bounded=T.take (providerReplayEntryByteLimit+1) raw
-          visible=foldr (\key->T.replace key "[private]") bounded keys
-          size=BS.length (TE.encodeUtf8 visible)
-      in if T.length bounded>providerReplayEntryByteLimit || size>providerReplayEntryByteLimit ||
-          used+size>providerReplayByteLimit
-        then (used,kept,True)
-        else if size==0 then (used,kept,dropped)
-          else let entry=wrap (T.copy visible)
-               in entry `seq` (used+size,entry:kept,dropped)
 
 adoptReplay :: Maybe ProviderReplay -> State -> State
 adoptReplay Nothing state=state
@@ -1311,7 +1219,8 @@ tickConversation runtime@(ConversationState _ ref _ _) original = do
   childPrepared<-pollQueuedChildEditor runtime captured
   prepared<-pollPromptPreparation runtime childPrepared
   afterEvents<-readIORef ref
-  updated<-pollResumeSave (resumeWriter afterEvents) prepared
+  saveError<-takeResumeSaveError (resumeWriter afterEvents)
+  let updated=maybe prepared (\err->prepared {status="Session opened; could not save ID: "<>err}) saveError
   advanced<-case break ((=="").queryTarget) (queuedQueries afterEvents) of
     (_,EditorQuery{}:_) -> pure updated
     (before,query:rest) | not (primaryBusy afterEvents), not (isNothing (connection afterEvents)), session afterEvents/=Nothing -> do

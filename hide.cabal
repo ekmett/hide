@@ -170,6 +170,7 @@ library
   hs-source-dirs: src
   other-modules:
       Hide.ConversationBody
+    , Hide.ConversationResume
     , Hide.ConversationSessionTypes
     , Hide.AgentLaunches
     , Hide.Plugin.EditorHost
