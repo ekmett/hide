@@ -24,6 +24,15 @@ int main(void) {
         SDL_PumpEvents();
         if (!strcmp(command,"QUIT\n")) break;
         if (!strcmp(command,"FREE\n")) { thc_close();window_closed=1;puts("FREED");continue; }
+        if (!strcmp(command,"HELP\n") || !strcmp(command,"HELP NEXT\n")) {
+            const char *selected=!strcmp(command,"HELP\n")?"Install hide":"Keyboard controls";
+            assert(thc_accessibility_menu_begin(1,80,25));
+            assert(thc_accessibility_menu_item("help:1:1",-1,THC_AX_HELP_EXCERPT,
+                "Help λ\nInstall hide\nKeyboard controls",selected,2,2,40,10,1,0,-1));
+            assert(thc_accessibility_menu_end());
+            puts("PUBLISHED");
+            continue;
+        }
         thc_ax_menu_node nodes[]={
           {2,"menu:file",-1,THC_AX_MENU_ROOT,"File","",{8,16,200,100},1,0,-1},
           {3,"menu:file:open",0,THC_AX_MENU_ITEM,"Open fixture λ","Ctrl+O",{16,32,184,16},1,1,-1},

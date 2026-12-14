@@ -14,6 +14,11 @@ int thc_ax_platform_menu_publish(const thc_ax_menu_snapshot *value) {
 }
 static void root(void) { assert(thc_ax_menu_item("root",-1,THC_AX_MENU_ROOT,"Menu","",0,0,90,90,1,0,-1)); }
 static void item(const char *name) { assert(thc_ax_menu_item("item",0,THC_AX_MENU_ITEM,name,"Ctrl+O",1,1,20,1,1,1,-1)); }
+static int help(const char *text,const char *selected) {
+    return thc_ax_menu_begin(1,100,100) &&
+        thc_ax_menu_item("help:8:1",-1,THC_AX_HELP_EXCERPT,text,selected,1,1,90,80,1,0,-1) &&
+        thc_ax_menu_end();
+}
 int main(void) {
     char text[]="First";
     assert(thc_ax_menu_begin(1,100,100));root();item(text);text[0]='X';assert(thc_ax_menu_end());
@@ -47,6 +52,27 @@ int main(void) {
         assert(thc_ax_menu_item(identity,0,THC_AX_MENU_ITEM,unicode,"",1,1+i,60,1,1,i==0,-1));
     }
     assert(thc_ax_menu_end() && adopted->count==256);
+    char excerpt[]="Help λ\nFirst link\nSecond link";
+    assert(help(excerpt,"First link"));excerpt[0]='X';
+    assert(adopted->count==1 && adopted->nodes[0].role==THC_AX_HELP_EXCERPT);
+    assert(!strcmp(adopted->nodes[0].name,"Help λ\nFirst link\nSecond link"));
+    uint64_t help_token=adopted->nodes[0].token;
+    assert(help("Help λ\nFirst link\nSecond link","Second link"));
+    assert(adopted->nodes[0].token==help_token && !strcmp(adopted->nodes[0].shortcut,"Second link"));
+    assert(thc_ax_menu_begin(1,100,100));root();assert(thc_ax_menu_end());
+    assert(adopted->count==1 && adopted->nodes[0].role==THC_AX_MENU_ROOT);
+    assert(help("Help λ\nFirst link","First link") && adopted->nodes[0].token!=help_token);
+    assert(!help("Visible excerpt","Offscreen link") && !adopted->count);
+    assert(help("Visible excerpt",""));
+    assert(!help("Visible\xc0\x80","") && !adopted->count);
+    assert(help("Visible excerpt",""));
+    assert(!help("Visible\nlink","Visible\nlink") && !adopted->count);
+    char long_row[2050];
+    memset(long_row,'x',sizeof(long_row)-1);long_row[sizeof(long_row)-1]=0;
+    assert(!help(long_row,"") && !adopted->count);
+    char long_selection[258];
+    memset(long_selection,'x',sizeof(long_selection)-1);long_selection[sizeof(long_selection)-1]=0;
+    assert(!help(long_selection,long_selection) && !adopted->count);
     thc_ax_menu_clear();thc_ax_menu_snapshot_free(adopted);
-    puts("Bounded native menu copies, live identity, retirement and invalid replacement checks passed");
+    puts("Bounded native menu and Help copies, live identity, retirement and invalid replacement checks passed");
 }

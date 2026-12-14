@@ -19,6 +19,9 @@ module Hide.Window (runWindow, nativeMenuShortcut, nativeChordShortcut, nativeMe
   , check, utf8, nativeMenus, nativeMenusFor, installNativeMenus, updateDockWindows
   , c_accessibility, c_cancel_file_drag, c_arm_file_drag, c_system_dark, c_open, c_mode, c_scale, c_title, c_raise, c_close, c_size
   , emptySourceAccessibility, emptyDialogAccessibility, emptyMenuAccessibility, installNativeMenuAccessibility, installNativeCanvas, c_canvas_reset, c_canvas_begin, c_canvas_chunk, c_canvas_release, c_canvas_clear
+#ifdef WITH_ACCESSKIT
+  , installNativeHelpAccessibility
+#endif
   , c_begin, c_clip, c_glyph, c_unicode, c_pixelate_unicode, c_cursor, c_cursor_blink
   , c_crt_filter, c_power_mode, c_power_mode_burst, c_present, c_wait, c_event_age_ns, c_wake, c_text, c_clipboard, c_set_clipboard
 #ifdef darwin_HOST_OS
@@ -46,7 +49,7 @@ import Data.Aeson.Types (parseEither)
 import qualified Data.ByteString.Lazy as BL
 import qualified Hide.Plugin.Canvas as Canvas
 #ifdef WITH_ACCESSKIT
-import Data.Aeson (Value,withObject,(.:))
+import Data.Aeson (Value,withObject,(.:),(.:?))
 import Data.Aeson.Types (Parser)
 import Control.Exception (onException)
 #endif
@@ -188,9 +191,9 @@ emptyMenuAccessibility :: BS.ByteString
 emptyMenuAccessibility="{\"menu\":{\"present\":false,\"readOnly\":true,\"truncated\":false,\"nodes\":[]},\"size\":[40,12]}"
 
 #ifdef WITH_ACCESSKIT
--- Menu-only native transport. The model and remote validator own the checked
--- projection; C copies each bounded field before returning. macOS retains its
--- existing Cocoa JSON adapter, while AccessKit receives no unrelated snapshots.
+-- AccessKit receives bounded menu or Help snapshots. The model and remote
+-- validator own the projection, and C copies each field before returning.
+-- Cocoa uses its JSON adapter for the broader set of semantic surfaces.
 data NativeMenuItem = NativeMenuItem T.Text CInt CInt T.Text T.Text (Int,Int,Int,Int) Bool Bool (Maybe Bool)
 
 nativeMenuItems :: Value -> Parser (Bool,[NativeMenuItem])
@@ -231,6 +234,44 @@ publishNativeMenuAccessibility size@(cols,rows) value
               (boolean enabled) (boolean selected) (maybe (-1) boolean checked))
         check "Publish native menu accessibility" c_ax_menu_end) `onException` c_ax_menu_clear
   where boolean True=1;boolean False=0
+
+data NativeHelp = NativeHelp T.Text T.Text T.Text [Int]
+
+nativeHelp :: Value -> Parser (Maybe NativeHelp)
+nativeHelp=withObject "native Help excerpt" $ \o->do
+  present<-o .: "present"
+  help<-o .:? "help"
+  case (present,help) of
+    (True,Just metadata)->do
+      readOnly<-o .: "readOnly"
+      unless readOnly (fail "Help excerpt must be read-only")
+      ident<-o .: "id" :: Parser [T.Text]
+      revision<-o .: "revision" :: Parser Integer
+      selected<-withObject "Help link" (.: "selectedLink") metadata
+      Just <$> (NativeHelp (TE.decodeUtf8 (BL.toStrict (encode (ident,revision))))
+        <$> o .: "value" <*> pure (maybe "" id selected) <*> o .: "bounds")
+    _->pure Nothing
+
+publishNativeHelpAccessibility :: (Int,Int) -> Value -> IO ()
+publishNativeHelpAccessibility (cols,rows) value=case parseEither nativeHelp value of
+  Right Nothing->publish Nothing
+  Right (Just (NativeHelp ident text selected [x,y,w,h]))->publish (Just (ident,text,selected,x,y,w,h))
+  _->c_ax_menu_clear >> ioError (userError "Invalid native Help metadata")
+  where
+    publish help=(do
+      check "Begin native Help accessibility"
+        (c_ax_menu_begin (maybe 0 (const 1) help) (fromIntegral cols) (fromIntegral rows))
+      forM_ help $ \(ident,text,selected,x,y,w,h)->
+        utf8 ident $ \key->utf8 text $ \excerpt->utf8 selected $ \link->
+          check "Copy native Help accessibility"
+            (c_ax_menu_item key (-1) 4 excerpt link (fromIntegral x) (fromIntegral y) (fromIntegral w) (fromIntegral h) 1 0 (-1))
+      check "Publish native Help accessibility" c_ax_menu_end) `onException` c_ax_menu_clear
+
+installNativeHelpAccessibility :: BS.ByteString -> IO ()
+installNativeHelpAccessibility bytes=case eitherDecodeStrict' bytes >>= parseEither
+  (withObject "native Help wrapper" (\o->(,) <$> o .: "size" <*> o .: "source")) of
+    Left _->c_ax_menu_clear >> ioError (userError "Invalid native Help metadata")
+    Right (size,value)->publishNativeHelpAccessibility size value
 
 #endif
 
@@ -397,11 +438,16 @@ draw font canvasOwner d = allocaArray 16 $ \scratch -> do
         else BL.toStrict (encode (object ["menu" .= menuSemantics OwnerSemantics d,"size" .= screenSize d]))
   installNativeMenuAccessibility menuBytes
 #elif defined(WITH_ACCESSKIT)
-  publishNativeMenuAccessibility (screenSize d) (menuSemantics OwnerSemantics d)
+  if menu d==Nothing && not modal && contextMenu d==Nothing &&
+     maybe False ((==Just "hide Help") . documentLabel) (activeDocument d)
+    then publishNativeHelpAccessibility (screenSize d) (sourceSemantics OwnerSemantics d)
+    else publishNativeMenuAccessibility (screenSize d) (menuSemantics OwnerSemantics d)
 #endif
   updateNativeCanvas canvasOwner modal (screenSize d) scene
+#ifdef darwin_HOST_OS
   let sourceBytes=BL.toStrict (encode (object ["source" .= sourceSemantics OwnerSemantics d,"size" .= screenSize d]))
   BS.useAsCStringLen sourceBytes $ \(ptr,len)->check "Update local source accessibility" (c_accessibility ptr (fromIntegral len))
+#endif
   check "Present window frame" c_present
   where
     go :: Ptr Word16 -> Int -> Int -> [CellSpan] -> IO ()

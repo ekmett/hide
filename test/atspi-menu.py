@@ -98,11 +98,23 @@ try:
     command("CLOSE")
     await_value("closed menu clears children", lambda: root.get_child_count() == 0)
     await_value("closed menu retires references", lambda: defunct(reopened))
+    command("HELP")
+    help_text = "Help λ\nInstall hide\nKeyboard controls"
+    excerpt = await_value("Help excerpt discovery", lambda: next(
+        (node for node in children(root) if node.get_name() == help_text), None))
+    assert "Selected link: Install hide" in excerpt.get_description()
+    action = excerpt.get_action_iface()
+    assert action is None or action.get_n_actions() == 0
+    command("HELP NEXT")
+    await_value("selected Help link updates the live excerpt", lambda:
+                "Selected link: Keyboard controls" in excerpt.get_description())
+    command("OPEN")
+    await_value("opening a menu retires the Help excerpt", lambda: defunct(excerpt))
     command("FREE", "FREED")
     await_value("adapter shutdown retires root", lambda: defunct(root))
     command("QUIT", "")
     assert host.wait(timeout=5) == 0
-    print("SDL AT-SPI menu discovery, readonly state, replacement, privacy and shutdown passed")
+    print("SDL AT-SPI menu and Help discovery, read-only state, replacement, privacy and shutdown passed")
 finally:
     if host.poll() is None:
         host.terminate()

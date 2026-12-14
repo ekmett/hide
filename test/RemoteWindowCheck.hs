@@ -231,7 +231,7 @@ checks = do
 
   let help selected=object ["selectedLink" .= selected]
       helpFrame metadata=replace "help" metadata sourceValue
-      validHelp label=let value=helpFrame (help label) in case sourceFrame value of
+      validHelp label=let value=replace "value" (String (maybe "Help" id label<>"\nnext")) (helpFrame (help label)) in case sourceFrame value of
         Right decoded->case remoteSource decoded of
           Just bytes->eitherDecodeStrict' bytes==Right (object ["source" .= value,"size" .= ([80,25]::[Int])])
           _->False
@@ -243,7 +243,7 @@ checks = do
       ([helpFrame Null,helpFrame (String "bad"),helpFrame (object []),
         helpFrame (object ["selectedLink" .= ("Configuration"::T.Text),"url" .= ("/path"::T.Text)]),
         replace "present" (Bool False) (helpFrame (help (Just ("Configuration"::T.Text))))]
-        ++[helpFrame (help (Just label)) | label<-["","unsafe\n","unsafe\x0085",T.replicate 257 "😀"]]))
+        ++[helpFrame (help (Just label)) | label<-[""," ","outside excerpt","unsafe\n","unsafe\x0085",T.replicate 257 "😀"]]))
 
   let dialogId=["dialog"]::[T.Text]
       modalNode :: [T.Text] -> Maybe [T.Text] -> T.Text -> T.Text -> Maybe T.Text -> Value

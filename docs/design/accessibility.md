@@ -461,3 +461,28 @@ the complete editor open/show path, Narrator, source TextPattern, multi-DPI or
 protected dialogs. Windows builds need the matching
 C-binding development package exposed as `accesskit-c` through pkg-config; the
 normal build does not download a library or modify the user's profile.
+
+### Help excerpts on optional native adapters
+
+The Windows and Linux AccessKit adapters accept the shared, bounded Help
+snapshot alongside the painted-menu snapshot. The active Help viewport is a
+read-only label. Its description includes the keyboard-selected link when the
+entire label is visible. The snapshot carries visible text and label only.
+Use the editor's Tab, Shift+Tab and Enter commands to navigate and open links.
+
+Each frame publishes one native surface. A menu, dialog, new attachment or
+hidden Help viewport withdraws the previous Help node. The adapter gives a
+changed selection on the same Help page the existing node identity and uses a
+new identity after withdrawal. Malformed metadata clears the surface.
+
+The portable ownership fixture builds with a C compiler alone.
+
+```sh
+cc -std=c11 -DWITH_ACCESSKIT cbits/accessibility-menu.c \
+  test/native-menu-snapshot.c -o /tmp/hide-native-menu-snapshot
+/tmp/hide-native-menu-snapshot
+```
+
+The Linux AT-SPI fixture also checks Help discovery, selection changes, absence
+of actions and retirement when a menu opens. Native Help behavior in AT-SPI,
+UI Automation, and screen readers still requires platform verification.

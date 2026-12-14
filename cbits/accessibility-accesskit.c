@@ -1,14 +1,13 @@
 /* SPDX-FileCopyrightText: 2026 Edward Kmett
  * SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0 */
 #include "accessibility-accesskit.h"
-#ifdef _WIN32
 #include <stdio.h>
-#endif
 
 static accesskit_role node_role(thc_ax_menu_role role) {
     switch (role) {
     case THC_AX_MENU_ROOT: return ACCESSKIT_ROLE_MENU;
     case THC_AX_MENU_RADIO: return ACCESSKIT_ROLE_MENU_ITEM_RADIO;
+    case THC_AX_HELP_EXCERPT: return ACCESSKIT_ROLE_LABEL;
     default: return ACCESSKIT_ROLE_MENU_ITEM;
     }
 }
@@ -27,6 +26,16 @@ accesskit_tree_update *thc_ax_menu_accesskit_tree(const thc_ax_menu_snapshot *s)
         accesskit_node *node=accesskit_node_new(node_role(r->role));
         accesskit_node_set_label(node,r->name);
         accesskit_node_set_read_only(node);
+        accesskit_rect rect={r->bounds.x,r->bounds.y,r->bounds.x+r->bounds.width,r->bounds.y+r->bounds.height};
+        accesskit_node_set_bounds(node,rect);
+        if (r->role==THC_AX_HELP_EXCERPT) {
+            char description[1088];
+            snprintf(description,sizeof(description),"Read-only visible Help excerpt.%s%s",
+                *r->shortcut?" Selected link: ":"",r->shortcut);
+            accesskit_node_set_description(node,description);
+            accesskit_tree_update_push_node(update,r->token,node);
+            continue;
+        }
         if (*r->shortcut) accesskit_node_set_keyboard_shortcut(node,r->shortcut);
 #ifdef _WIN32
         /* The pinned UIA backend exposes radio checks through SelectionItem,
@@ -41,8 +50,6 @@ accesskit_tree_update *thc_ax_menu_accesskit_tree(const thc_ax_menu_snapshot *s)
         if (!r->enabled) accesskit_node_set_disabled(node);
         accesskit_node_set_selected(node,r->current!=0);
         if (r->checked>=0) accesskit_node_set_toggled(node,r->checked?ACCESSKIT_TOGGLED_TRUE:ACCESSKIT_TOGGLED_FALSE);
-        accesskit_rect rect={r->bounds.x,r->bounds.y,r->bounds.x+r->bounds.width,r->bounds.y+r->bounds.height};
-        accesskit_node_set_bounds(node,rect);
         /* The shared boundary validates one menu root and immediate children. */
         if (r->role==THC_AX_MENU_ROOT) for (size_t j=1;j<s->count;j++)
             if (s->nodes[j].role!=THC_AX_MENU_SEPARATOR)

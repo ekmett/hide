@@ -71,9 +71,10 @@ Help keeps up to four previous pages within its history size limit.
 **F1** opens Contents and starts a new Help history.
 
 On native Linux and Windows builds, the optional `accesskit` flag enables
-read-only menu accessibility through AT-SPI and UI Automation, respectively.
-The source and Help excerpts described above are available in the browser and
-native macOS frontends.
+read-only painted menus and visible Help excerpts through AT-SPI and UI
+Automation, respectively. The Help excerpt includes the selected link's label
+when it is fully visible. Ordinary source excerpts are available in the browser
+and native macOS frontends.
 
 Display metadata follows streamer mode. The structured views in `editor_screen`
 always apply the agent privacy policy, even when streamer mode is off. Private

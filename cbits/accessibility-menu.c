@@ -18,6 +18,35 @@ static char *copy_text(const char *text,size_t max_bytes,size_t *budget) {
     if (!value) return NULL;
     memcpy(value,text,length+1);*budget-=length;return value;
 }
+/* Validate UTF-8 and the semantic-source scalar limits before making a copy.
+ * Selected labels use the same scanner with line breaks disabled. */
+static char *copy_help_text(const char *text,int multiline,size_t *budget) {
+    if (!text) return NULL;
+    size_t length=0,scalars=0,line_length=0,lines=1;
+    while (text[length]) {
+        unsigned char lead=(unsigned char)text[length++];
+        unsigned scalar=lead,remaining=0,minimum=0;
+        if (lead>=0xc2 && lead<=0xdf) { scalar=lead&31;remaining=1;minimum=0x80; }
+        else if (lead>=0xe0 && lead<=0xef) { scalar=lead&15;remaining=2;minimum=0x800; }
+        else if (lead>=0xf0 && lead<=0xf4) { scalar=lead&7;remaining=3;minimum=0x10000; }
+        else if (lead>=0x80) return NULL;
+        while (remaining>0) {
+            --remaining;
+            unsigned char next=(unsigned char)text[length];
+            if ((next&0xc0)!=0x80) return NULL;
+            ++length;scalar=(scalar<<6)|(next&63);
+        }
+        if (scalar<minimum || scalar>0x10ffff || (scalar>=0xd800 && scalar<=0xdfff) ||
+            ++scalars>(multiline?32768:256) || length>*budget) return NULL;
+        if (scalar==10 && multiline) {
+            line_length=0;
+            if (++lines>256) return NULL;
+        } else if (scalar<32 || (scalar>=127 && scalar<=159) || ++line_length>2048) return NULL;
+    }
+    char *value=malloc(length+1);
+    if (!value) return NULL;
+    memcpy(value,text,length+1);*budget-=length;return value;
+}
 void thc_ax_menu_snapshot_free(thc_ax_menu_snapshot *value) {
     if (!value) return;
     for (size_t i=0;i<value->count;++i) {
@@ -42,10 +71,12 @@ thc_ax_menu_snapshot *thc_ax_menu_snapshot_clone(const thc_ax_menu_snapshot *sou
     for (size_t i=0;i<source->count;++i) {
         const thc_ax_menu_node *node=&source->nodes[i];
         thc_ax_rect r=node->bounds;
-        if (node->token<2 || node->role<THC_AX_MENU_ROOT || node->role>THC_AX_MENU_SEPARATOR ||
+        int help=node->role==THC_AX_HELP_EXCERPT;
+        if (node->token<2 || node->role<THC_AX_MENU_ROOT || node->role>THC_AX_HELP_EXCERPT ||
             !isfinite(r.x) || !isfinite(r.y) || !isfinite(r.width) || !isfinite(r.height) ||
             r.x<0 || r.y<0 || r.width<=0 || r.height<=0 || r.x+r.width>source->width || r.y+r.height>source->height ||
-            (i==0 ? node->parent!=-1 || node->role!=THC_AX_MENU_ROOT || node->current || !node->enabled : node->parent!=0 || node->role==THC_AX_MENU_ROOT) ||
+            (help ? source->count!=1 || node->parent!=-1 || node->current || !node->enabled :
+             i==0 ? node->parent!=-1 || node->role!=THC_AX_MENU_ROOT || node->current || !node->enabled : node->parent!=0 || node->role==THC_AX_MENU_ROOT) ||
             (node->role==THC_AX_MENU_RADIO ? node->checked<0 || node->checked>1 : node->checked!=-1) ||
             (node->role==THC_AX_MENU_SEPARATOR && (node->enabled || node->current)) ||
             (current+=!!node->current)>1) goto invalid;
@@ -55,9 +86,10 @@ thc_ax_menu_snapshot *thc_ax_menu_snapshot_clone(const thc_ax_menu_snapshot *sou
         }
         nodes[i]=*node;nodes[i].id=NULL;nodes[i].name=NULL;nodes[i].shortcut=NULL;
         nodes[i].id=copy_text(node->id,1024,&budget);
-        nodes[i].name=copy_text(node->name,1024,&budget);
-        nodes[i].shortcut=copy_text(node->shortcut,256,&budget);
+        nodes[i].name=help?copy_help_text(node->name,1,&budget):copy_text(node->name,1024,&budget);
+        nodes[i].shortcut=help?copy_help_text(node->shortcut,0,&budget):copy_text(node->shortcut,256,&budget);
         if (!nodes[i].id || !nodes[i].name || !nodes[i].shortcut || !nodes[i].id[0]) goto invalid;
+        if (help && *nodes[i].shortcut && !strstr(nodes[i].name,nodes[i].shortcut)) goto invalid;
         for (size_t j=0;j<i;++j) if (nodes[j].token==node->token || !strcmp(nodes[j].id,node->id)) goto invalid;
     }
     return value;
@@ -104,7 +136,10 @@ int thc_ax_menu_item(const char *id,int parent,int role,const char *name,const c
     }
     thc_ax_menu_node *node=(thc_ax_menu_node *)pending_menu->nodes+pending_menu->count++;
     memset(node,0,sizeof(*node));
-    node->id=copy_text(id,1024,&pending_text_budget);node->name=copy_text(name,1024,&pending_text_budget);node->shortcut=copy_text(shortcut,256,&pending_text_budget);
+    int help=role==THC_AX_HELP_EXCERPT;
+    node->id=copy_text(id,1024,&pending_text_budget);
+    node->name=help?copy_help_text(name,1,&pending_text_budget):copy_text(name,1024,&pending_text_budget);
+    node->shortcut=help?copy_help_text(shortcut,0,&pending_text_budget):copy_text(shortcut,256,&pending_text_budget);
     node->parent=parent;node->role=(thc_ax_menu_role)role;node->bounds=(thc_ax_rect){x,y,width,height};
     node->enabled=!!enabled;node->current=!!current;node->checked=checked;
     if (!node->id || !node->name || !node->shortcut) { thc_ax_menu_clear();return 0; }

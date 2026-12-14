@@ -12,7 +12,7 @@ extern "C" {
 /* These are inert presentation roles, never action permissions. */
 typedef enum {
     THC_AX_MENU_ROOT=0, THC_AX_MENU_ITEM=1,
-    THC_AX_MENU_RADIO=2, THC_AX_MENU_SEPARATOR=3
+    THC_AX_MENU_RADIO=2, THC_AX_MENU_SEPARATOR=3, THC_AX_HELP_EXCERPT=4
 } thc_ax_menu_role;
 typedef struct { double x,y,width,height; } thc_ax_rect;
 typedef struct {
@@ -20,8 +20,8 @@ typedef struct {
     const char *id;                 /* Opaque original projection identity. */
     int parent;                    /* -1 for menu root; otherwise node index. */
     thc_ax_menu_role role;
-    const char *name;
-    const char *shortcut;
+    const char *name;              /* Help: visible text, with line breaks. */
+    const char *shortcut;          /* Help: visible selected-link label or empty. */
     thc_ax_rect bounds;             /* Renderer-converted client pixels. */
     int enabled,current,checked;   /* checked: -1 absent, 0 false, 1 true. */
 } thc_ax_menu_node;

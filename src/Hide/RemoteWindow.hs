@@ -266,10 +266,13 @@ parseRemoteSource size@(cols,rows) value=withObject "source semantics" (\o->do
   present<-o .: "present"
   readOnly<-o .: "readOnly"
   unless readOnly (fail "Source excerpt must be read-only")
-  forM_ (KM.lookup "help" o) $ withObject "Help excerpt" $ \help->do
-    selected<-help .: "selectedLink" :: Parser (Maybe T.Text)
-    let valid label=not (T.null label) && T.length label<=256 && not (T.any isControl label)
-    unless (present && KM.size help==1 && maybe True valid selected) (fail "Invalid Help excerpt")
+  selectedLink<-case KM.lookup "help" o of
+    Nothing->pure Nothing
+    Just metadata->withObject "Help excerpt" (\help->do
+      selected<-help .: "selectedLink" :: Parser (Maybe T.Text)
+      let valid label=not (T.null (T.strip label)) && T.length label<=256 && not (T.any isControl label)
+      unless (present && KM.size help==1 && maybe True valid selected) (fail "Invalid Help excerpt")
+      pure selected) metadata
   if not present then pure Nothing else do
     ident<-o .: "id" :: Parser [T.Text]
     version<-o .: "revision" :: Parser Integer
@@ -288,7 +291,8 @@ parseRemoteSource size@(cols,rows) value=withObject "source semantics" (\o->do
     unless (identity && safe version && first>0 && safe (first+toInteger count-1) && safe column &&
       rectangle && count>=1 && count<=256 && T.length name<=256 &&
       not (T.any isControl name) && T.length text<=32768 &&
-      not (T.any control text) && T.count "\n" text==count-1 && all ((<=2048).T.length) (T.splitOn "\n" text)) (fail "Invalid source excerpt")
+      not (T.any control text) && T.count "\n" text==count-1 && all ((<=2048).T.length) (T.splitOn "\n" text) &&
+      maybe True (`T.isInfixOf` text) selectedLink) (fail "Invalid source excerpt")
     let bytes=BL.toStrict (BL.take 262145 (encode (object ["source" .= value,"size" .= size])))
     unless (BS.length bytes<=262144) (fail "Oversized source excerpt")
     pure (Just bytes)) value
@@ -760,6 +764,18 @@ runRemoteWindow backend scale (cols,rows) mode host peer = withFileExports $ \ex
           writeIORef installedCanvas Nothing
       installMenu value=do
         previous<-readIORef installedMenu
+#ifdef WITH_ACCESSKIT
+        let current
+              | isJust (remoteDialog value)=(Nothing,Nothing)
+              | isJust (remoteMenu value)=(remoteMenu value,Nothing)
+              | otherwise=(Nothing,remoteSource value)
+        when (previous/=Just current) $ do
+          case current of
+            (Just bytes,_)->installNativeMenuAccessibility bytes
+            (_,Just bytes)->installNativeHelpAccessibility bytes
+            _->installNativeMenuAccessibility emptyMenuAccessibility
+          writeIORef installedMenu (Just current)
+#else
         let current=remoteMenu value
         when (previous/=Just current) $ do
           let bytes=fromMaybe emptyMenuAccessibility current
@@ -768,6 +784,7 @@ runRemoteWindow backend scale (cols,rows) mode host peer = withFileExports $ \ex
           writeIORef installedSource Nothing
           writeIORef installedSidebar Nothing
           writeIORef installedCanvas Nothing
+#endif
       installSource value=do
         previous<-readIORef installedSource
         let current=remoteSource value
@@ -945,10 +962,15 @@ runRemoteWindow backend scale (cols,rows) mode host peer = withFileExports $ \ex
             c_menu_enabled (fromIntegral (i::Int)) (if enabled then 1 else 0)
 #endif
           installDialog value
+#ifdef WITH_ACCESSKIT
+          installMenu value
+#endif
           case remoteDialog value of
             Just _->pure ()
             Nothing->do
+#ifndef WITH_ACCESSKIT
               installMenu value
+#endif
               case remoteMenu value of
                 Just _->pure ()
                 Nothing->installSidebar value >> installCanvas value >> installSource value
