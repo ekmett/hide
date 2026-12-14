@@ -260,9 +260,10 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         # clicking the key span must retain the host's context clipboard route.
         send(type='frontend', mode=3, mac=True)
         send(type='mouse', action='down', x=30, y=4, button=2)
-        expect_text(display, 'Copy Location')
         def shortcut_hit():
-            for y, row in enumerate(display.rows):
+            for y, (row, text) in enumerate(zip(display.rows, display.text_rows())):
+                if 'Copy Location' not in text:
+                    continue
                 start, end, shortcut = None, None, ''
                 for x, fg, _, _, chunks in row or []:
                     if fg != 0xaa0000:
@@ -278,15 +279,34 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
                                   for chunk in chunks)
                     if shortcut == '⌥⇧⌘U':
                         return start + 2, y
-        if not shortcut_hit():
-            display.until('frame', lambda _: shortcut_hit() is not None)
+        display.wait_frame(lambda: shortcut_hit() is not None and not display.meta.get('bindingsActive'))
         x, y = shortcut_hit()
-        assert not display.meta.get('bindingsActive'), display.meta
+        popup_row = display.text_rows()[y]
         serial += 1
         ws.send(dict(seq=serial, type='mouse', action='down', x=x, y=y, button=0))
-        location = display.until('copy')
+        observed, acknowledged, location = [], False, None
+
+        def click_state():
+            return dict(point=(x, y), seq=serial, popup_row=popup_row, packets=observed,
+                        current_screen=display_text(display))
+
+        # Consume both consequences of the single click. Keep the acknowledgement
+        # for diagnosis even when the host never emits the clipboard reply.
+        try:
+            for _ in range(200):
+                packet = display.read()
+                kind = packet.get('type')
+                observed.append((kind, packet.get('seq')))
+                if kind == 'copy':
+                    location = packet
+                if kind == 'ack' and packet['seq'] == serial:
+                    acknowledged = True
+                if acknowledged and location is not None:
+                    break
+        except (TimeoutError, EOFError) as exc:
+            raise AssertionError(('Copy Location click did not complete', click_state())) from exc
+        assert acknowledged and location is not None, click_state()
         assert pathlib.Path(location['text'].rsplit(':',2)[0]).resolve() == source.resolve(), location
-        display.until('ack', lambda value: value['seq'] == serial)
         send(type='frontend', mode=3, mac=False)
         send(type='key', key='End')
         print('Live context Mac shortcut cells and shortcut-area clipboard click passed')
@@ -339,17 +359,19 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         assert current_item() == search_node['id'], menu_items()
         send(type='key', key='Enter')
         expect_text(display, 'Search text')
-        send(type='text-input', text='a project compiler or an agent provider')
+        query = 'a project compiler or an agent provider'
+        send(type='text-input', text=query)
         send(type='key', key='Enter')
         display.wait_frame(lambda: 'Documentation search' in excerpt().get('value', '') and
-                           'editing.md · Your first session' in excerpt().get('value', ''))
+                           re.search(r'editing\.md:\d+', excerpt().get('value', '')))
         send(type='key', key='Tab')
-        display.wait_frame(lambda: selection() == 'editing.md · Your first session')
+        display.wait_frame(lambda: re.fullmatch(r'editing\.md:\d+', selection() or ''))
         result_selection = selection()
 
         send(type='key', key='Enter')
-        display.wait_frame(lambda: 'Your first session' in excerpt().get('value', '') and
-                           'Documentation search' not in excerpt().get('value', ''))
+        display.wait_frame(lambda: query in ' '.join(' '.join(
+            excerpt().get('value', '').splitlines()[:3]).split()) and
+            'Documentation search' not in excerpt().get('value', ''))
         send(type='key', key='ArrowLeft', mods=['alt'])
         display.wait_frame(lambda: selection() == result_selection)
         send(type='key', key='ArrowLeft', mods=['alt'])
