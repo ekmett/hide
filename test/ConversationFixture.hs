@@ -17,7 +17,7 @@ import Data.Aeson.Types (parseMaybe)
 import qualified Data.ByteString as BS
 import Data.IORef (newIORef,readIORef,writeIORef)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe,isNothing)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Hide.Buffer (Buffer,Selection(..))
@@ -99,10 +99,11 @@ withHumanMenuAction runtime command value invoke original=withConversationMenuOw
         case value of
           Nothing->pure form
           Just values->do
+            let retryChoice choices=fromMaybe 0 (lookup "Retry unsaved launch…" (zip choices [0..]))
             editForm<-case (command,dialog form,values) of
               (AgentOptions,Just dg,_) | PluginChoiceForm{}<-purpose dg,length values>=3->
                 act (runCommand DialogAccept (form {dialog=Just dg {fields=
-                  [ListBox label choices 0 | ListBox label choices _<-fields dg]}})) >>= bounded "Agent edit form" . opened
+                  [ListBox label choices (retryChoice choices) | ListBox label choices _<-fields dg]}})) >>= bounded "Agent edit form" . opened
               _->pure form
             let fill dg=dg {fields=case (fields dg,values) of
                   ([ListBox label options _],[name]) | command==AgentOptions->
@@ -128,10 +129,10 @@ withHumanMenuAction runtime command value invoke original=withConversationMenuOw
                       ,Right expectedArguments<-eitherDecodeStrict' (TE.encodeUtf8 argv)
                       ,Right expectedEnvironment<-eitherDecodeStrict' (TE.encodeUtf8 env)
                       ,let expected=Provider.ProviderLaunch (T.unpack (T.strip commandText)) expectedArguments (M.toList expectedEnvironment)
-                      ,Session.operationProvider target==expected,Session.operationConfigurable target,not (Session.operationProviderRetry target)
-                      ,maybe True (\selected->Session.operationProviderName target==Just selected) name->pure next
-                    Right target | command==AgentOptions,[name]<-values,Session.operationProviderName target==Just name,
-                      Session.operationConfigurable target,not (Session.operationProviderRetry target)->pure next
+                      ,Session.operationProvider target==expected,Session.operationConfigurable target,isNothing (Session.operationProviderRetry target)
+                      ,maybe True (\selected->Session.operationCurrentProviderName target==Just selected) name->pure next
+                    Right target | command==AgentOptions,[name]<-values,Session.operationCurrentProviderName target==Just name,
+                      Session.operationConfigurable target->pure next
                     Right _ | command==AgentGuidance,_:expectedPath:_<-values
                       ,(filePath <$> (documentFile =<< activeDocument next))==Just (T.unpack expectedPath)->pure next
                     _->threadDelay 1000 >> adopted next

@@ -76,11 +76,11 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
             ] "Save")
           (Form.inputsFormAction registry configure (\fields->Right (receipt,mode,fields)) (\_ reply->pure reply))
         pure (Sidebar.formReply forms <$> prepared)
-      editProvider captured=
-        let launch=operationProvider captured
-        in providerForm (operationReceipt captured) (operationProviderSaveMode captured) "Agent launch"
-          (M.fromList [("name",maybe "" id (operationProviderName captured)),("executable",T.pack (executable launch)),
+      launchForm captured mode title name launch=providerForm (operationReceipt captured) mode title
+          (M.fromList [("name",name),("executable",T.pack (executable launch)),
             ("arguments",jsonText (arguments launch)),("environment",jsonText (M.fromList (environment launch)))] :: M.Map Text Text)
+      editProvider captured=launchForm captured EditLaunch "Agent launch"
+        (maybe "" id (operationCurrentProviderName captured)) (operationProvider captured)
       addProvider captured=providerForm (operationReceipt captured) CreateLaunch "Add agent launch"
         (M.fromList [("name",""),("executable",""),("arguments","[]"),("environment","{}")])
   configure<-command "hide.agents.configure" "Save agent launch" (\ctx (receipt,mode,fields)->case human ctx of
@@ -100,9 +100,11 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
     _->pure (Left (InvalidArguments "That launch is unavailable for removal.")))
   chooseProvider<-command "hide.agents.select" "Select agent launch" (\ctx (captured,choice)->case human ctx of
     Left err->pure (Left (CommandRejected err))
-    Right () | choice=="reload",isJust (operationProviderProblem captured)->
+    Right () | choice=="reload"->
       pure (Right (inject (ConfigureConversation (operationReceipt captured) ReloadProviderLaunches)))
     Right () | choice=="edit"->editProvider captured
+    Right () | choice=="retry",Just (mode,name,launch)<-operationProviderRetry captured->
+      launchForm captured mode "Retry unsaved launch" name launch
     Right () | choice=="add"->addProvider captured
     Right () | choice=="remove", names@(first:_)<-operationRemovableProviderNames captured->do
       prepared<-Form.prepareForm Form.PrivateForm
@@ -121,14 +123,16 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
         (Form.formAction registry chooseProvider (\choice->(captured,choice)) (\_ reply->pure reply))
       pure (Sidebar.formReply forms <$> prepared)
     Right captured | operationProviderVirtualDefault captured,
-      not (operationProviderRetry captured),isJust (operationCurrentProviderName captured)->editProvider captured
+      not (isJust (operationProviderRetry captured)),isJust (operationCurrentProviderName captured)->editProvider captured
     Right captured->do
       let names=operationProviderNames captured
-          editLabel=if operationProviderRetry captured then "Retry unsaved launch…" else "Edit current launch…"
-          choices=[("edit",editLabel),("add","Add launch…")]++[("launch:"<>name,"Use "<>name) | name<-names]++
+          hasRetry=isJust (operationProviderRetry captured)
+          choices=[("edit","Edit current launch…"),("add","Add launch…"),("reload","Reload launch settings")]++
+            [("retry","Retry unsaved launch…") | hasRetry]++[("launch:"<>name,"Use "<>name) | name<-names]++
             [("remove","Remove saved launch…") | not (null (operationRemovableProviderNames captured))]
           initial=case operationCurrentProviderName captured of
-            Just name | not (operationProviderRetry captured),name `elem` names->"launch:"<>name
+            _ | hasRetry->"retry"
+            Just name | name `elem` names->"launch:"<>name
             _->"edit"
           prompt=maybe "Choose an agent launch" ("Current launch: "<>) (operationCurrentProviderName captured)
       prepared<-Form.prepareForm Form.PrivateForm

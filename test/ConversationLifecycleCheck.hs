@@ -50,6 +50,15 @@ import System.Posix.Files (createNamedPipe)
 #endif
 import System.Timeout (timeout)
 
+retryLaunch :: Session.ConversationOperationTarget receipt -> Maybe Provider.ProviderLaunch
+retryLaunch target=(\(_,_,launch)->launch) <$> Session.operationProviderRetry target
+
+retryMode :: Session.ConversationOperationTarget receipt -> Maybe Session.LaunchSaveMode
+retryMode target=(\(mode,_,_)->mode) <$> Session.operationProviderRetry target
+
+retryName :: Session.ConversationOperationTarget receipt -> Maybe T.Text
+retryName target=(\(_,name,_)->name) <$> Session.operationProviderRetry target
+
 resumePersistenceChecks :: IO ()
 resumePersistenceChecks=bracket temporary removePathForcibly $ \root->
   scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
@@ -249,12 +258,13 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
       savedCatalogue<-BS.readFile catalogueFile
       BL.writeFile catalogueFile (encode (object ["selected" .= ("Alternate"::T.Text),
         "launches" .= object ["Default" .= launchValue "default-fixture",
-          "Alternate" .= launchValue "changed-elsewhere"]]))
+          "Alternate" .= launchValue "changed-elsewhere","Added" .= launchValue "new-in-another-editor"]]))
       refreshed<-reload replaced
       changedLaunch<-captureConversationOperation runtime refreshed >>= either (error . T.unpack) pure
       check "reload keeps the live launch without treating it as the externally edited saved launch"
         (Provider.executable (Session.operationProvider changedLaunch)=="alternate-fixture" &&
-          Session.operationCurrentProviderName changedLaunch==Nothing)
+          Session.operationCurrentProviderName changedLaunch==Nothing &&
+          Session.operationProviderNames changedLaunch==["Added","Alternate","Default"])
       BS.writeFile catalogueFile savedCatalogue
       restored<-reload refreshed
       matchingLaunch<-captureConversationOperation runtime restored >>= either (error . T.unpack) pure
@@ -281,10 +291,30 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
       afterSave<-captureConversationOperation runtime disconnectedSave >>= either (error . T.unpack) pure
       draftKept<-sameDraftRoot profileDraft disconnectedSave
       check "visible catalogue retains the committed profile and unchanged draft"
-        (Session.operationProviderName afterSave==Just "Saved" && Session.operationProvider afterSave==savedLaunch &&
+        (Session.operationCurrentProviderName afterSave==Just "Saved" && Session.operationProvider afterSave==savedLaunch &&
           Session.operationProviderNames afterSave==["Alternate","Default","Saved"] && draftKept && agentQueued disconnectedSave==0)
       check "profile adoption after disconnect does not start a provider" .
         (==["default-fixture","alternate-fixture","alternate-fixture"]) =<< readIORef launches
+
+      restarted<-send runtime "restart for private form edit" disconnectedSave >>= await runtime "replacement provider is active"
+        (\desktop->do started<-readIORef grants; pure (length started==4 && not (agentReplying desktop)))
+      form<-captureConversationOperation runtime restarted >>= either (error . T.unpack) pure
+      issued<-readIORef grants
+      (formOwner,_)<-case reverse issued of latest:_->pure latest; []->fail "Missing provider for the open form"
+      AR.publishProviderEvent agents formOwner ProviderAgent.ProviderClosed
+      offline<-await runtime "provider disconnects while the edit form is open" (pure . (=="Agent disconnected.") . status) restarted
+      let submittedEdit=Provider.ProviderLaunch "edited-offline" ["--kept"] []
+          submitEdit desktop=action runtime [ConversationSessionAction (Session.ConfigureConversation
+            (Session.operationReceipt form) (Session.SaveProvider Session.EditLaunch "Saved" submittedEdit))] desktop
+      stale<-submitEdit offline {sessionAttachment=sessionAttachment offline+1}
+      unchanged<-decodeStrict' <$> BS.readFile catalogueFile
+      check "an edit from another display attachment is rejected before writing"
+        ("expired" `T.isInfixOf` status stale &&
+          (unchanged >>= field "launches" >>= field "Saved" >>= field "executable")==Just ("saved-after-disconnect"::T.Text))
+      accepted<-submitEdit offline >>= await runtime "open edit saves after the captured provider disconnects"
+        (pure . (=="Agent configuration saved.") . status)
+      savedEdit<-captureConversationOperation runtime accepted >>= either (error . T.unpack) pure
+      check "the disconnected edit retains the typed values" (Session.operationProvider savedEdit==submittedEdit)
 
     withConversationAt Nothing (Just AgentTranscript.presentConversation)
       (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
@@ -419,7 +449,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
           after<-target runtime rejected
           check "oversized encoded save keeps the current launch and the submitted retry"
             (Session.operationCurrentProviderName after==Just "Repaired" &&
-              Session.operationProviderRetry after && Session.operationProvider after==expands)
+              retryLaunch after==Just expands)
           check "oversized encoded save leaves the previous catalogue bytes intact" . (==exactLimit) =<< BL.readFile path
         BS.writeFile path malformed
         withRuntime $ \runtime->do
@@ -446,12 +476,12 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
           rejected<-wait runtime "failed save settles" unavailable attempted
           rejectedTarget<-target runtime rejected
           check "a failed save preserves entered launch settings"
-            (Session.operationProviderRetry rejectedTarget && Session.operationProvider rejectedTarget==retry)
+            (retryLaunch rejectedTarget==Just retry)
           retryReload<-configure runtime Session.ReloadProviderLaunches rejected
           remained<-wait runtime "invalid file reload settles" unavailable retryReload
           remainedTarget<-target runtime remained
           check "failed reload preserves the retry and file bytes"
-            (Session.operationProviderRetry remainedTarget && Session.operationProvider remainedTarget==retry)
+            (retryLaunch remainedTarget==Just retry)
           check "invalid file is never overwritten" . (==malformed) =<< BS.readFile path
 
           BL.writeFile path saved
@@ -460,7 +490,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
           loadedTarget<-target runtime loaded
           check "reload selects the repaired profile and retains the unsaved retry"
             (Session.operationProviderProblem loadedTarget==Nothing && Session.operationCurrentProviderName loadedTarget==Just "Repaired" &&
-              Session.operationProviderRetry loadedTarget && Session.operationProvider loadedTarget==retry)
+              retryLaunch loadedTarget==Just retry)
           check "reloading neither writes nor starts a provider" . null =<< readIORef invoked
           check "reload leaves the repaired file bytes intact" . (==saved) =<< BL.readFile path
           sent<-submit runtime QuerySubmit loaded
@@ -498,7 +528,7 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
               next<-Conversation.tickConversation runtime desktop
               target<-captureConversationOperation runtime next
               case target of
-                Right captured | Session.operationProviderRetry captured->pure (next,captured)
+                Right captured | isJust (Session.operationProviderRetry captured)->pure (next,captured)
                 _->threadDelay 1000 >> wait next
         awaitNotice runtime notice d=timeout 5000000 (wait d) >>= maybe (error ("Missing launch notice: "++T.unpack notice)) pure
           where
@@ -567,7 +597,7 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
       (rejected,retry)<-awaitRetry first pendingEdit
       stillDrafted<-sameDraftRoot restored rejected
       check "conflicting launch edit preserves the submitted values and private draft"
-        (Session.operationProvider retry==expectedRetry && Session.operationProviderName retry==Just "Default" &&
+        (retryLaunch retry==Just expectedRetry && retryName retry==Just "Default" &&
          Session.operationCurrentProviderName retry==Nothing && stillDrafted &&
          "changed in another editor" `T.isInfixOf` status rejected && "Save under a new name" `T.isInfixOf` status rejected)
 
@@ -575,12 +605,19 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
       pendingSelection<-submitLaunch first rejected retry (Session.SelectProvider "Default")
       (rejectedSelection,retrySelection)<-awaitRetry first pendingSelection
       check "a second concurrent change rejects selection without losing the unsaved launch"
-        (Session.operationProvider retrySelection==expectedRetry && Session.operationProviderName retrySelection==Just "Default" &&
+        (retryLaunch retrySelection==Just expectedRetry && retryName retrySelection==Just "Default" &&
          "changed in another editor" `T.isInfixOf` status rejectedSelection)
-      pendingOverwrite<-submitLaunch first rejectedSelection retrySelection (Session.SaveProvider Session.EditLaunch "Default" expectedRetry)
+      reviewedChange<-save first ["Default"] rejectedSelection
+      currentAndRetry<-current first reviewedChange
+      check "selecting the newly saved launch retains the conflicting edit separately"
+        (Session.operationCurrentProviderName currentAndRetry==Just "Default" &&
+         Provider.executable (Session.operationProvider currentAndRetry)=="changed-again" &&
+         retryLaunch currentAndRetry==Just expectedRetry && retryMode currentAndRetry==Just Session.CreateLaunch)
+      mode<-maybe (fail "Missing retry save mode") pure (retryMode currentAndRetry)
+      pendingOverwrite<-submitLaunch first reviewedChange currentAndRetry (Session.SaveProvider mode "Default" expectedRetry)
       (rejectedOverwrite,overwriteRetry)<-awaitRetry first pendingOverwrite
       check "reopening a retry does not authorize overwriting the newly saved launch"
-        (Session.operationProvider overwriteRetry==expectedRetry && "already saved" `T.isInfixOf` status rejectedOverwrite)
+        (retryLaunch overwriteRetry==Just expectedRetry && "already saved" `T.isInfixOf` status rejectedOverwrite)
 
       selectedAlternate<-save second ["Alternate"] secondChanged
       updatedAlternate<-save second ["Alternate","new-alternate","[]","{}"] selectedAlternate
@@ -589,7 +626,7 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
       staleRemoval<-awaitNotice first "changed in another editor" removal
       fresh<-current first staleRemoval
       check "a stale removal preserves both the updated target and the retry"
-        ("Alternate" `elem` Session.operationProviderNames fresh && Session.operationProvider fresh==expectedRetry)
+        ("Alternate" `elem` Session.operationProviderNames fresh && retryLaunch fresh==Just expectedRetry)
       savedDefault<-save second ["Alternate"] independent
       blocked<-submitLaunch first staleRemoval fresh (Session.RemoveProvider "Alternate") >>=
         awaitNotice first "saved default cannot be removed"
@@ -602,7 +639,7 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
       afterRemoval<-current first removed
       rawRemoval<-decodeStrict' <$> BS.readFile file
       check "removal retains the independent saved default, other launches, and the full retry"
-        (Session.operationProvider afterRemoval==expectedRetry && Session.operationProviderRetry afterRemoval &&
+        (retryLaunch afterRemoval==Just expectedRetry &&
          Session.operationProviderNames afterRemoval==["Default","Independent"] &&
          (rawRemoval >>= field "selected")==Just ("Independent"::T.Text))
 
@@ -612,8 +649,8 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
       saved<-decodeStrict' <$> BS.readFile file
       let launches=saved >>= field "launches"
       check "Save As commits the full retried launch and preserves the newer file and composer draft"
-        (Session.operationProvider selectedCopy==expectedRetry && Session.operationProviderName selectedCopy==Just "Draft Copy" &&
-         not (Session.operationProviderRetry selectedCopy) && keptDraft &&
+        (Session.operationProvider selectedCopy==expectedRetry && Session.operationCurrentProviderName selectedCopy==Just "Draft Copy" &&
+         not (isJust (Session.operationProviderRetry selectedCopy)) && keptDraft &&
          (launches >>= field "Default" >>= field "executable")==Just ("changed-again"::T.Text) &&
          (launches >>= field "Default" >>= field "environment" >>= field "TOKEN")==Just ("new-value"::T.Text) &&
          (launches >>= field "Draft Copy" >>= field "environment" >>= field "TOKEN")==Just ("unsaved-value"::T.Text))
@@ -639,9 +676,9 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
       collision<-submitLaunch runtime initial original (Session.SaveProvider Session.CreateLaunch "default" expectedRetry)
       (rejected,retry)<-awaitRetry runtime collision
       check "Add rejects a case-insensitive collision and retains create intent and inputs"
-        ("already saved" `T.isInfixOf` status rejected && Session.operationProviderSaveMode retry==Session.CreateLaunch &&
-          Session.operationProvider retry==expectedRetry && Session.operationCurrentProviderName retry==Just "Default")
-      duplicate<-submitLaunch runtime rejected retry (Session.SaveProvider (Session.operationProviderSaveMode retry) "Default" expectedRetry)
+        ("already saved" `T.isInfixOf` status rejected && retryMode retry==Just Session.CreateLaunch &&
+          retryLaunch retry==Just expectedRetry && Session.operationCurrentProviderName retry==Just "Default")
+      duplicate<-submitLaunch runtime rejected retry (Session.SaveProvider Session.CreateLaunch "Default" expectedRetry)
       (stillRejected,_)<-awaitRetry runtime duplicate
       unchanged<-BS.readFile file
       check "retrying Add with the exact current name cannot overwrite that launch"

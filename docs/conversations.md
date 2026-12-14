@@ -65,7 +65,10 @@ chooser identifies the current launch by name when it matches a saved entry.
 Select a **Use** option and choose **Continue** to switch to that launch.
 To edit a saved launch, switch to it first, then reopen **Options > Agents…**
 and choose **Edit current launch…**. If the previous save failed, the chooser
-offers **Retry unsaved launch…** alongside the saved entries.
+offers **Retry unsaved launch…** separately. Switching launches keeps the
+retry draft. If another editor changed the saved launch, retry under a new
+name, or switch to that launch and open **Edit current launch…** to review it.
+Choose **Reload launch settings** to see changes saved by another editor.
 
 To remove an unused entry, choose **Remove saved launch…**, select the launch,
 and confirm **Remove**. The current launch and saved default are protected.

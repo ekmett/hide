@@ -272,6 +272,7 @@ data State = State
   , providerCatalogue :: !(Either Text AgentLaunches)
   , providerRetry :: !(Maybe LaunchDraft)
   , connection :: Maybe AH.AgentDriver, connectionIdentity :: Maybe ProviderIdentity, providerFactory :: Maybe StartAgentProvider,
+    latestConnectionIdentity :: !(Maybe ProviderIdentity),
     currentTurn :: Maybe ProviderTurnId, activeTurn :: Maybe ProviderTurn, queuedDelivery :: Maybe AR.PrimaryDelivery, session :: Maybe Text, project :: FilePath
   , pending :: M.Map Int Phase, queuedPrompt :: Maybe (Text,Maybe AR.PrimaryControl), transcript :: !Transcript.PrimaryTranscript, nextRecord :: !Int
   , retainedPrimaryBody :: !(Maybe (BodyProvider,Maybe Text))
@@ -342,7 +343,7 @@ withConversationResumeWriter persistResume warden factory presenter primary chil
     editors<-newIORef M.empty
     identity<-newUnique
     ref<-newIORef State
-      { conversationWarden=warden,sessionIdentity=identity,provider=launch,providerName=savedName,providerSavedName=savedName,providerCatalogue=catalogue,providerRetry=Nothing,connection=Nothing,connectionIdentity=Nothing,providerFactory=factory,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,project=root
+      { conversationWarden=warden,sessionIdentity=identity,provider=launch,providerName=savedName,providerSavedName=savedName,providerCatalogue=catalogue,providerRetry=Nothing,connection=Nothing,connectionIdentity=Nothing,latestConnectionIdentity=Nothing,providerFactory=factory,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,project=root
       , pending=M.empty,queuedPrompt=Nothing,transcript=Transcript.emptyPrimaryTranscript,nextRecord=0,retainedPrimaryBody=Nothing,reads=M.empty
       , approvals=[],presented=Nothing,deferredApproval=False,nextApproval=1,queuedQueries=[]
       , ownedTerminals=S.empty,terminalWaiters=M.empty,terminalPoll=Nothing,lastMessageAt=Nothing
@@ -581,24 +582,20 @@ captureConversationOperation (ConversationState _ ref _ _) d=do
     catalog<-evaluate (either (const M.empty) namedLaunches (providerCatalogue s))
     catalogueIdentity<-makeStableName catalog
     let currentSaved=providerSavedName s
-        editing=case (currentSaved,providerRetry s) of
-          (Just name,Just (LaunchDraft mode retryName _)) | mode==Session.CreateLaunch || name/=retryName->Nothing
-          _->currentSaved
-        (saveMode,name,prefill)=case providerRetry s of
-          Just (LaunchDraft mode retryName retryLaunch)->(mode,Just retryName,retryLaunch)
-          Nothing->(Session.EditLaunch,editing,launch)
+        retry=case providerRetry s of
+          Just (LaunchDraft mode name draft)->Just (mode,name,draft)
+          Nothing->Nothing
     receipt<-evaluate (ConversationOperationReceipt (sessionIdentity s) identity (connectionIdentity s) sid root target copied
-      (providerName s) (AgentLaunchSnapshot catalogueIdentity catalog editing))
+      (providerName s) (AgentLaunchSnapshot catalogueIdentity catalog currentSaved (latestConnectionIdentity s) (sessionAttachment d)))
     captured<-evaluate Session.ConversationOperationTarget
-      { Session.operationReceipt=receipt, Session.operationProvider=prefill
-      , Session.operationProviderName=name, Session.operationCurrentProviderName=currentSaved
+      { Session.operationReceipt=receipt, Session.operationProvider=launch
+      , Session.operationCurrentProviderName=currentSaved
       , Session.operationProviderNames=M.keys catalog
       , Session.operationRemovableProviderNames=
           [candidate | candidate<-M.keys catalog,Just candidate/=providerName s,
             Right candidate/=fmap selectedLaunchName (providerCatalogue s)]
       , Session.operationProviderProblem=providerProblem s
-      , Session.operationProviderRetry=not (isNothing (providerRetry s))
-      , Session.operationProviderSaveMode=saveMode
+      , Session.operationProviderRetry=retry
       , Session.operationProviderVirtualDefault=either (const False) virtualDefault (providerCatalogue s)
       , Session.operationConfigurable=not (primaryBusy s) }
     pure (Right captured)
@@ -624,10 +621,18 @@ operationCurrent receipt@(ConversationOperationReceipt _ _ _ _ _ target _ _ _) s
   pure (current && target==conversationTarget d && dialog d==Nothing)
 operationCurrent _ _ _=pure False
 
+launchOperationCurrent :: ConversationSessionReceipt -> State -> Desktop -> IO Bool
+launchOperationCurrent (ConversationOperationReceipt owner launch previousClient previousSession _ target _ name
+    (AgentLaunchSnapshot _ _ _ observedClient attachment)) s d
+  | observedClient==latestConnectionIdentity s, attachment==sessionAttachment d, target==conversationTarget d, dialog d==Nothing
+  , (previousClient==connectionIdentity s && previousSession==session s) ||
+      (isNothing (connectionIdentity s) && isNothing (session s))=operationLaunchCurrent owner launch name s
+launchOperationCurrent _ _ _=pure False
+
 data LaunchDraft = LaunchDraft !Session.LaunchSaveMode !Text !ProviderLaunch
 
 data HumanResult
-  = HumanProvider !Bool !AgentLaunches !(Maybe Text) !Bool
+  = HumanProvider !Session.ProviderSelection !AgentLaunches !(Maybe Text) !Bool
   | HumanProviderRemoved !(Either LaunchUpdateFailure AgentLaunches) !(Maybe Text)
   | HumanProviderFailed !LaunchUpdateFailure !(Maybe LaunchDraft) !(Maybe Text)
   | HumanContext !FilePath !Document
@@ -640,7 +645,7 @@ launchFailure failure observedSaved state=case failure of
 
 prepareHuman :: FilePath -> FilePath -> ProviderLaunch -> Session.ConversationRequest ConversationSessionReceipt -> IO (Either Text HumanResult)
 prepareHuman directory root launch request=case request of
-  Session.ConfigureConversation (ConversationOperationReceipt _ _ _ _ _ _ _ active (AgentLaunchSnapshot _ catalog editing)) selection->do
+  Session.ConfigureConversation (ConversationOperationReceipt _ _ _ _ _ _ _ active (AgentLaunchSnapshot _ catalog editing _ _)) selection->do
     outcome<-updateAgentLaunches directory active editing catalog selection
     let savedName catalogue=case active of
           Just name | M.lookup name (namedLaunches catalogue)==Just launch->Just name
@@ -655,8 +660,16 @@ prepareHuman directory root launch request=case request of
       Session.RemoveProvider{}->HumanProviderRemoved outcome observedSaved
       _->case outcome of
         Left failure->HumanProviderFailed failure
-          (case selection of Session.SaveProvider mode name unsaved->Just (LaunchDraft mode name unsaved); _->Nothing) observedSaved
-        Right catalogue->HumanProvider (selection==Session.ReloadProviderLaunches) catalogue observedSaved (selectedLaunch catalogue==launch))
+          (case selection of
+            Session.SaveProvider mode name unsaved->
+              let stillEditable=Just name==editing && case failure of
+                    LaunchUpdateRejected _ latest->M.lookup name catalog==M.lookup name (namedLaunches latest)
+                    LaunchUpdateUnavailable{}->True
+                    LaunchCatalogueUnreadable{}->False
+                  draft=LaunchDraft (if stillEditable then mode else Session.CreateLaunch) name unsaved
+              in draft `seq` Just draft
+            _->Nothing) observedSaved
+        Right catalogue->HumanProvider selection catalogue observedSaved (selectedLaunch catalogue==launch))
   Session.OpenConversationContext _ scope->do
     base<-B.resolveBuildRootFrom root
     path<-if scope==Session.GlobalContext then permissionConfigPath else projectConfigPath base
@@ -677,7 +690,9 @@ applyConversationOperation :: ConversationState -> Session.ConversationRequest C
 applyConversationOperation runtime@(ConversationState directory ref _ _) request d=do
   s<-readIORef ref
   let receipt=case request of Session.NewConversation r->r;Session.ResumeConversation r _->r;Session.OpenConversation r->r;Session.ConfigureConversation r _->r;Session.OpenConversationContext r _->r;Session.CopyRawConversation r->r
-  current<-operationCurrent receipt s d
+  current<-case request of
+    Session.ConfigureConversation{}->launchOperationCurrent receipt s d
+    _->operationCurrent receipt s d
   if not current then pure d {status="Conversation operation expired; invoke it again."} else case request of
     Session.OpenConversation (ConversationOperationReceipt _ _ _ _ _ target _ _ _)
       | Just window<-find (\w->conversationTargetFor d w==Just target) (windows d)->do
@@ -920,7 +935,7 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
           Right driver->pure (Right (AcquiredPrimary root driver history))) `onException` retire) `onException` retire
       writeIORef ref s {provider=launch,providerName=if sameLaunch then providerName s else Nothing,
         providerSavedName=if sameLaunch then providerSavedName s else Nothing,
-        connectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt metadata worker),
+        connectionIdentity=Just identity,latestConnectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt metadata worker),
         retainedPrimaryBody=maybe Nothing (const (retainedPrimaryBody s)) attempt}
       pure d {status="Connecting to agent provider...",agentSteering=False,agentReplying=True,agentContextUsage=Nothing,agentSettings=[]}
   where
@@ -1127,13 +1142,18 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
                   Left failure->launchFailure failure observedSaved latest
             modifyIORef' ref (\state->state {providerCatalogue=catalogue,providerSavedName=saved})
             pure d {status=notice}
-          Right (HumanProvider reloaded catalogue saved sameLaunch)->do
-            let launch=selectedLaunch catalogue
+          Right (HumanProvider selection catalogue saved sameLaunch)->do
+            let reloaded=selection==Session.ReloadProviderLaunches
+                launch=selectedLaunch catalogue
                 selected=Just (selectedLaunchName catalogue)
                 notice=if reloaded then "Agent launch settings reloaded." else "Agent configuration saved."
                 remember state=state {providerCatalogue=Right catalogue,providerName=selected,providerSavedName=selected,
-                  providerRetry=if reloaded then providerRetry state else Nothing}
-            if reloaded && not (isNothing (connection latest))
+                  providerRetry=case (selection,providerRetry state) of
+                    (Session.SaveProvider{},_)->Nothing
+                    (Session.SelectProvider{},Just (LaunchDraft _ name draft)) | not sameLaunch || selected/=providerName state->
+                      Just (LaunchDraft Session.CreateLaunch name draft)
+                    (_,retry)->retry}
+            if reloaded && not (null (executable (provider latest)))
               then modifyIORef' ref (\state->state {providerCatalogue=Right catalogue,providerSavedName=saved}) >> pure d {status=notice}
               else if sameLaunch
                 then modifyIORef' ref remember >> pure d {status=notice}

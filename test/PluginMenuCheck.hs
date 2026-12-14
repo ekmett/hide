@@ -127,13 +127,13 @@ checks=do
         publisher=MenuPublisher (contributeMenu menus) (void . retireMenu menus)
         captured (_,receipt)=Right (ConversationTarget receipt True "private-resume-id")
         originalLaunch=ProviderLaunch "codex-acp" ["--stdio"] [("TOKEN","private-value")]
+        unsavedLaunch=ProviderLaunch "unsaved-acp" [] [("TOKEN","unsaved-private-value")]
         operation (_,receipt)=Right (ConversationOperationTarget receipt originalLaunch
-          (Just (if receipt==22 || receipt==23 then "Unsaved" else "Default"))
           (if receipt==23 then Nothing else Just "Default")
           (if receipt==20 then ["Default","Other"] else ["Default"])
           (if receipt==20 then ["Other"] else [])
           (if receipt==24 then Just "Invalid agents.json" else Nothing)
-          (receipt==22 || receipt==23) EditLaunch (receipt==3) (receipt/=10))
+          (if receipt==22 || receipt==23 then Just (CreateLaunch,"Unsaved",unsavedLaunch) else Nothing) (receipt==3) (receipt/=10))
         check label condition=unless condition (error label)
     ConversationMenus.withConversationMenus forms publisher captured operation SessionRequest cancelConversationAction $ do
       metadata<-menuSnapshot menus
@@ -220,12 +220,16 @@ checks=do
       case chooser of
         Right (SessionForm prepared)->do
           check "saved agent chooser privately identifies the current launch separately from the choices" (case Form.formSpec prepared of
-            Form.ChoiceFormSpec _ "Current launch: Default" [("edit",_),("add","Add launch…"),("launch:Default","Use Default"),("launch:Other","Use Other"),("remove","Remove saved launch…")] "launch:Default" _->
+            Form.ChoiceFormSpec _ "Current launch: Default" [("edit",_),("add","Add launch…"),("reload","Reload launch settings"),("launch:Default","Use Default"),("launch:Other","Use Other"),("remove","Remove saved launch…")] "launch:Default" _->
               Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm
             _->False)
           selected<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "launch:Other")
           check "choosing a saved launch injects only its name and the original receipt" (case selected of
             Right (SessionRequest (ConfigureConversation 20 (SelectProvider "Other")))->True
+            _->False)
+          reloaded<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "reload")
+          check "a valid saved catalogue can be explicitly reloaded" (case reloaded of
+            Right (SessionRequest (ConfigureConversation 20 ReloadProviderLaunches))->True
             _->False)
           removal<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "remove")
           case removal of
@@ -260,9 +264,21 @@ checks=do
               (case retry of
                 Right (SessionForm prepared)->Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm &&
                   case Form.formSpec prepared of
-                    Form.ChoiceFormSpec _ label [("edit","Retry unsaved launch…"),("add","Add launch…"),("launch:Default","Use Default")] "edit" _->label==prompt
+                    Form.ChoiceFormSpec _ label [("edit","Edit current launch…"),("add","Add launch…"),("reload","Reload launch settings"),("retry","Retry unsaved launch…"),("launch:Default","Use Default")] "retry" _->label==prompt
                     _->False
                 _->False)
+            case retry of
+              Right (SessionForm prepared)->do
+                let readExecutable response=case response of
+                      Right (SessionForm form)->case Form.formSpec form of
+                        Form.InputsFormSpec _ inputs _->lookup "executable" [(Form.inputId field,Form.inputInitial field) | field<-inputs]
+                        _->Nothing
+                      _->Nothing
+                edit<-Form.invokeFormAction prepared (HumanMenu,receipt) (Form.TextValue "edit")
+                draft<-Form.invokeFormAction prepared (HumanMenu,receipt) (Form.TextValue "retry")
+                check "Edit and Retry open distinct prefill values"
+                  (readExecutable edit==Just "codex-acp" && readExecutable draft==Just "unsaved-acp")
+              _->error "Expected a chooser for the unsaved launch"
       checkRetry 22 "Current launch: Default"
       checkRetry 23 "Choose an agent launch"
       contextual<-invokeMenu menus (reference "hide.agents.context") (HumanMenu,5)

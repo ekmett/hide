@@ -412,7 +412,8 @@ If `agents.json` is missing, the editor offers the built-in launch. An
 unreadable or invalid file blocks launches that depend on those settings.
 Repair or move the file on the editor host, then choose **Reload launch
 settings** in **Options > Agents…**. Reload reads the catalogue and leaves the
-file untouched.
+file untouched. It also refreshes the saved choices when another editor changes
+the catalogue. Your current launch and unsaved retry stay available.
 
 Each launch stores its own executable, argument list, and environment
 overrides. **Add launch…** starts with blank settings and requires a new name.

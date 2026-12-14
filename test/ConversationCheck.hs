@@ -2668,7 +2668,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
       configured<-send runtime "options" [] loaded
       local<-captureConversationOperation runtime loaded >>= either (error . T.unpack) pure
       check "saved provider selection is local to the resumed editor"
-        (Provider.executable (Session.operationProvider local)=="python3" && Session.operationProviderName local==Nothing &&
+        (Provider.executable (Session.operationProvider local)=="python3" && Session.operationCurrentProviderName local==Nothing &&
           case dialog configured of
             Just dg->any (\value->case value of ListBox _ choices _->"Use Default" `elem` choices; _->False) (fields dg)
             _->False)

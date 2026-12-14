@@ -29,9 +29,10 @@ data ConversationSessionReceipt = ConversationSessionReceipt
   deriving Eq
 
 -- Private immutable launch table. Receipt comparisons inspect only its identity.
-data AgentLaunchSnapshot = AgentLaunchSnapshot !(StableName (Map Text ProviderLaunch)) !(Map Text ProviderLaunch) !(Maybe Text)
+data AgentLaunchSnapshot = AgentLaunchSnapshot !(StableName (Map Text ProviderLaunch)) !(Map Text ProviderLaunch) !(Maybe Text) !(Maybe ProviderIdentity) !Int
 instance Eq AgentLaunchSnapshot where
-  AgentLaunchSnapshot a _ x==AgentLaunchSnapshot b _ y=a==b && x==y
+  AgentLaunchSnapshot a _ x owner attachment==AgentLaunchSnapshot b _ y other attached=
+    a==b && x==y && owner==other && attachment==attached
 
 -- | Exact empty composer selected by a human menu invocation. These immutable
 -- keys retain neither its Buffer/Undo nor a Desktop. Advice preparation has no
