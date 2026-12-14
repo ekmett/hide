@@ -508,6 +508,8 @@ test-suite editor-tests
     , DebuggerSourcePolicyCheck
     , RunCheck
     , ConversationCheck
+    , ConversationFixture
+    , ConversationLifecycleCheck
     , AgentFilesCheck
     , TerminalCheck
     , ConsolesCheck

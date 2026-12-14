@@ -8,7 +8,8 @@
 -- Stability   : experimental
 -- Portability : CPP, OverloadedStrings
 
-module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, resumePersistenceChecks, namedLaunchChecks, launchCatalogueChecks, agentDirectoryChecks, disconnectedQueueChecks, withConversationMenusFixture, humanMenuAction) where
+module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, agentDirectoryChecks, withConversationMenusFixture, humanMenuAction) where
+import ConversationFixture
 import AgentHubCheck (completedTurn,emptyTurnResult)
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Provider as Provider
@@ -40,12 +41,10 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync,wait,cancel,poll)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryReadMVar)
 import qualified Control.Concurrent.STM as STM
-import Control.Exception (IOException, bracket, evaluate, finally, try)
+import Control.Exception (bracket, evaluate)
 import Control.DeepSeq (force)
 import Control.Monad (unless, when, forM_, foldM, void)
 import Data.Aeson hiding (Number)
-import Data.Aeson.Types (parseMaybe)
-import qualified Data.Aeson.Key as K
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B8
 import qualified Data.ByteString.Lazy as BL
@@ -62,11 +61,10 @@ import qualified Data.Text.Encoding as TE
 import qualified Graphics.Vty as V
 import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
-import System.FilePath ((</>),takeDirectory)
-import System.IO (hClose,openTempFile)
+import System.FilePath ((</>))
 #ifndef mingw32_HOST_OS
 import Control.Concurrent.Async (Async)
-import System.IO (hFlush)
+import System.IO (hClose,hFlush)
 import Control.Concurrent.MVar (MVar, isEmptyMVar)
 import qualified Hide.Plugin.Command as Command
 import Hide.Plugin.Input (InputDeclaration(..))
@@ -92,7 +90,6 @@ import Hide.Accessibility (SemanticAudience(..),dialogSemantics)
 import qualified Hide.AgentTranscript as AgentTranscript
 import Hide.Plugin.Transcript (BodyItemId(..))
 import qualified Hide.ConversationInput as ConversationInput
-import qualified Hide.ConversationMenus as ConversationMenus
 import qualified Hide.ConversationChoices as ConversationChoices
 import Hide.Autocomplete (withAutocomplete)
 import qualified Hide.AgentDirectoryHost as AgentDirectoryHost
@@ -116,110 +113,8 @@ import Hide.Commands (configuredBindings)
 import Hide.Markdown (renderMarkdown)
 import Hide.Syntax (Style(..),StyledText,StyledRow(..),Sigils(..),styledText,styledContents,styledLength,splitStyledText,graphemeText)
 import Hide.Terminal (terminalAvailable)
-import Hide.Session (checkpointPath,newSessionRecord,sessionId)
-import Hide.AgentAccess (grantAgentAccess,resolveAgentAccess)
+import Hide.Session (checkpointPath)
 import Hide.Recovery (writeCheckpoint,readCheckpoint)
-
-draftBuffer :: Buffer -> Desktop -> Desktop
-draftBuffer b d=setComposerInput b (composerSelection d) (composerFocused d) d
-
-draftAt :: Buffer -> Selection -> Desktop -> Desktop
-draftAt b selected d=setComposerInput b selected True d
-
--- Exercise the real plugin declarations through the existing menu/form owners.
--- A lifecycle call completes on its own typed host request, independently of
--- provider startup, HUD text and another check's resources. Resume inspection
--- alone starts no provider; its returned form is private even after scope end.
-sessionMenuAction :: ConversationState -> Command -> Maybe T.Text -> Desktop -> IO Desktop
-sessionMenuAction runtime command value=humanMenuAction runtime command (fmap (:[]) value)
-
-humanMenuAction :: ConversationState -> Command -> Maybe [T.Text] -> Desktop -> IO Desktop
-humanMenuAction runtime command value=withHumanMenuAction runtime command value (runCommand command)
-
--- Scope the actual first-party declarations for pure menu/protocol checks too.
--- Nothing omits only the conversation interpreter; metadata still comes from
--- the same live plugin registrations as the worker-backed action checks.
-withConversationMenusFixture :: Maybe ConversationState -> Desktop -> (Desktop -> IO a) -> IO a
-withConversationMenusFixture runtime original use=withConversationMenuOwners runtime $ \_ menuOwner->do
-  metadata<-HideMenu.menuSnapshot (MenuHost.menuContributions menuOwner)
-  use original {contributedMenus=metadata,menusActive=True,agentMenuRefs=MenuHost.menuAgentReferences menuOwner}
-
-withConversationMenuOwners :: Maybe ConversationState -> (SidebarHost.SidebarHost -> MenuHost.MenuHost -> IO a) -> IO a
-withConversationMenuOwners runtime use=SidebarHost.withSidebarCommands $ \forms->withDocsCommands $ \docs->
-  (maybe (MenuHost.withMenuCommands docs) (MenuHost.withConversationMenuCommands docs) runtime) $ \menuOwner->
-  ConversationMenus.withConversationMenus (SidebarHost.sidebarCapabilities forms)
-    (MenuHost.menuSidebarCapabilities menuOwner forms) SidebarHost.sidebarConversation SidebarHost.sidebarConversationOperation SidebarHost.SidebarConversation HideMenu.cancelConversationAction (use forms menuOwner)
-
-withHumanMenuAction :: ConversationState -> Command -> Maybe [T.Text] -> (Desktop -> (Desktop,[Effect])) -> Desktop -> IO Desktop
-withHumanMenuAction runtime command value invoke original=withConversationMenuOwners (Just runtime) $ \forms menuOwner->do
-      result<-newIORef False
-      let core d requests=do
-            changed<-conversationEffects runtime (\desktop _->pure (False,desktop)) d requests
-            when (any lifecycle requests) (writeIORef result True)
-            pure changed
-          lifecycle (AgentAction "cancel" [])=True
-          lifecycle ConversationSessionAction{}=True
-          lifecycle _=False
-          effects=SidebarHost.sidebarEffects forms (MenuHost.menuEffects menuOwner core)
-          tick d=MenuHost.tickMenus menuOwner effects d >>= SidebarHost.tickSidebar forms effects >>= Conversation.tickConversation runtime
-          submitted d=do
-            next<-tick d
-            completed<-readIORef result
-            if completed then pure next else threadDelay 1000 >> submitted next
-          opened d=do
-            next<-tick d
-            case dialog next of
-              Just dg | (case purpose dg of PluginInputForm{}->True;PluginInputsForm{}->True;PluginChoiceForm{}->True;_->False)->pure next
-              _->threadDelay 1000 >> opened next
-          bounded label action=timeout 5000000 action >>= maybe (error ("Session menu did not complete: "++label)) pure
-          act (d,requests)=snd <$> effects d requests
-      metadata<-HideMenu.menuSnapshot (MenuHost.menuContributions menuOwner)
-      let initial=original {contributedMenus=metadata,menusActive=True,agentMenuRefs=MenuHost.menuAgentReferences menuOwner}
-      queued<-act (invoke initial)
-      if command `elem` [AgentNew,Conversation,AgentCancel] then bounded "Conversation action" (submitted queued) else do
-        form<-bounded ("Form for "++show command) (opened queued)
-        case value of
-          Nothing->pure form
-          Just values->do
-            editForm<-case (command,dialog form,values) of
-              (AgentOptions,Just dg,_) | PluginChoiceForm{}<-purpose dg,length values>=3->
-                act (runCommand DialogAccept (form {dialog=Just dg {fields=
-                  [ListBox label choices 0 | ListBox label choices _<-fields dg]}})) >>= bounded "Agent edit form" . opened
-              _->pure form
-            let fill dg=dg {fields=case (fields dg,values) of
-                  ([ListBox label options _],[name]) | command==AgentOptions->
-                    [ListBox label options (case [index | (index,option)<-zip [0..] options,option=="Use "<>name] of
-                      index:_->index
-                      []->error "Missing named agent launch")]
-                  ([ListBox label options _],scope:_)->[ListBox label options (if scope=="global" then 0 else 1)]
-                  (initialName:inputs,[commandText,argv,env]) | command==AgentOptions->initialName:zipWith inputValue inputs [commandText,argv,env]
-                  (inputs,_)->zipWith inputValue inputs values}
-                inputValue (Input label _ _) text=SelectedInput label text (Selection (T.length text) (T.length text))
-                inputValue (SelectedInput label _ _) text=SelectedInput label text (Selection (T.length text) (T.length text))
-                inputValue existing _=existing
-                typed=editForm {dialog=fmap fill (dialog editForm)}
-                expectedLaunch=case values of
-                  [commandText,argv,env]->Just (Nothing,commandText,argv,env)
-                  [name,commandText,argv,env]->Just (Just name,commandText,argv,env)
-                  _->Nothing
-                adopted d=do
-                  next<-tick d
-                  captured<-captureConversationOperation runtime next
-                  case captured of
-                    Right target | command==AgentOptions,Just (name,commandText,argv,env)<-expectedLaunch
-                      ,Right expectedArguments<-eitherDecodeStrict' (TE.encodeUtf8 argv)
-                      ,Right expectedEnvironment<-eitherDecodeStrict' (TE.encodeUtf8 env)
-                      ,let expected=Provider.ProviderLaunch (T.unpack (T.strip commandText)) expectedArguments (M.toList expectedEnvironment)
-                      ,Session.operationProvider target==expected,Session.operationConfigurable target,not (Session.operationProviderRetry target)
-                      ,maybe True (\selected->Session.operationProviderName target==Just selected) name->pure next
-                    Right target | command==AgentOptions,[name]<-values,Session.operationProviderName target==Just name,
-                      Session.operationConfigurable target,not (Session.operationProviderRetry target)->pure next
-                    Right _ | command==AgentGuidance,_:expectedPath:_<-values
-                      ,(filePath <$> (documentFile =<< activeDocument next))==Just (T.unpack expectedPath)->pure next
-                    _->threadDelay 1000 >> adopted next
-            accepted<-act (runCommand DialogAccept typed)
-            admitted<-bounded "Conversation form submission" (submitted accepted)
-            if command `elem` [AgentOptions,AgentGuidance] then bounded "Conversation operation adoption" (adopted admitted) else pure admitted
 
 -- Keep the existing menu/form owners alive across both dropdown levels.
 withChoiceMenus :: ConversationState -> Desktop
@@ -267,9 +162,6 @@ modelChoiceChecks=withEditorFixture "" (initialDesktop (100,35)) $ \fixture->
     directory=AgentDirectory.AgentDirectory (pure []) (const (pure (Left "No agent"))) (const (pure (Left "No agent")))
       (pure Nothing) (\_ _->pure (Left "No completion provider"))
 
-sameDraftRoot :: Desktop -> Desktop -> IO Bool
-sameDraftRoot before after=captureVersion (composerBuffer before) >>= \version->versionCurrent version (composerBuffer after)
-
 -- Input checks attach the authenticated token to their already-admitted
 -- immutable body; setting ChatQuestion alone grants no editing authority.
 questionOwner :: Int -> Desktop -> Desktop
@@ -281,14 +173,6 @@ questionOwner token desktop=desktop {conversationViews=M.adjust authorize "" (co
       InstalledBody reference _->view {conversationBody=InstalledBody reference
         (Just (BodyControlReceipt body columns (wideSectionTitles desktop) Nothing (HostBodyControls (Just token) Nothing Nothing [])))}
       _->error "Missing inline question fixture lifetime"
-
-editorEffect :: ChatSubmit -> Desktop -> Effect
-editorEffect action d=SubmitEditor (fromMaybe (error "Missing editor mount") (activeEditorMount d))
-  (if action==QuerySubmit then Editor.DefaultEditor else Editor.AlternateEditor) HideMenu.HumanMenu
-
-submit :: ConversationState -> ChatSubmit -> Desktop -> IO Desktop
-submit runtime action d=let (next,effects)=runCommand (SubmitChat action) d in
-  snd <$> conversationEffects runtime (\value _->pure (False,value)) next effects
 
 openChild :: ConversationState -> AH.AgentId -> Desktop -> IO Desktop
 openChild runtime ident d=snd <$> conversationEffects runtime (\value _->pure (False,value)) d [AgentSidebarAction (ShowAgent ident)]
@@ -878,7 +762,11 @@ resumePreservationChecks=withTextPresentation $ \presentation->
           case startId of
             Nothing->do
               attempt<-atomicModifyIORef' freshStarts (\count->(count+1,count))
-              if attempt==0 then pure (Right driver) else do
+              if attempt==0 then do
+                metadata emit "initial-update" 20
+                gate (pure ())
+                pure (Right driver)
+              else do
                 content<-maybe (error "New fixture is missing its content callback") pure (ProviderAgent.providerContent host)
                 when (attempt<4) (content Nothing (toolUpdate "candidate-new"))
                 metadata emit "early-new" 5
@@ -930,7 +818,13 @@ resumePreservationChecks=withTextPresentation $ \presentation->
       withConversationAt (Just acquire) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
         shown<-action runtime "show" [] (initialDesktop (100,40))
         sent<-action runtime "send" ["0","initial","false","false","false"] shown
-        completed<-await runtime "initial transcript completed" (\d->not (agentReplying d) && hasOld d) sent
+        (_,releaseInitial)<-timeout 3000000 (takeMVar entered) >>= maybe (error "First query did not enter gated startup") pure
+        starting<-tickPresented presentation runtime sent
+        check "implicit startup keeps its candidate metadata private" (agentReplying starting && noMetadata starting)
+        releaseInitial
+        completed<-await runtime "initial transcript completed" (\d->not (agentReplying d) && hasOld d) starting
+        check "implicit startup adopts settings and usage newer than the driver snapshot"
+          (hasMetadata "initial-update" 20 completed)
         let drafted=draftAt (newBuffer "keep this unsent draft") (Selection 5 9) completed
             originalSource=primarySource completed
             awaitPending sid d=do
@@ -1104,267 +998,6 @@ resumePreservationChecks=withTextPresentation $ \presentation->
     scoped name value action=bracket (lookupEnv name <* put value) put (const action)
       where put=maybe (unsetEnv name) (setEnv name)
 
-awaitResumeRecord :: FilePath -> T.Text -> IO (Maybe Value)
-awaitResumeRecord path expected=timeout 5000000 loop >>= maybe (error "Resume record was not saved") pure
-  where
-    loop=do
-      loaded<-try (BS.readFile path) :: IO (Either IOException BS.ByteString)
-      let record=either (const Nothing) decodeStrict' loaded
-      if (record >>= field "sessionId")==Just expected then pure record else threadDelay 1000 >> loop
-
-resumePersistenceChecks :: IO ()
-resumePersistenceChecks=bracket temporary removePathForcibly $ \root->
-  scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
-  scoped "XDG_DATA_HOME" (Just (root </> "data")) $
-  scoped "THC_EDIT_SESSION" Nothing $
-  C.withConsoles $ \consoles->do
-    firstSave<-newEmptyMVar
-    newestSave<-newEmptyMVar
-    releaseFirst<-newEmptyMVar
-    releaseNewest<-newEmptyMVar
-    exiting<-newEmptyMVar
-    attempts<-newIORef []
-    let caps=AH.Capabilities False False False []
-        acquire _ _ _ _ _ _ request _=pure $ case AH.startResume request of
-          Just "failed"->Left "Fixture startup refused."
-          requested->Right (AH.AgentDriver root (fromMaybe "first" requested) caps
-            (const (pure (Right caps))) (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult)))
-            (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering")))
-        persistResume path launch cwd ident=do
-          modifyIORef' attempts (++[ident])
-          case ident of
-            "first"->putMVar firstSave () >> takeMVar releaseFirst >> pure (Left "Outdated write failure.")
-            "latest"->do
-              putMVar newestSave path
-              takeMVar releaseNewest
-              persistPrivateSettings path (object ["sessionId" .= ident,"cwd" .= cwd,
-                "provider" .= object ["executable" .= Provider.executable launch]])
-            _->pure (Left "Unexpected queued record.")
-        await label io=timeout 5000000 io >>= maybe (error label) pure
-        waitFor runtime predicate d=do
-          next<-Conversation.tickConversation runtime d
-          if predicate next then pure next else threadDelay 1000 >> waitFor runtime predicate next
-        activate runtime command sid d=do
-          pending<-sessionMenuAction runtime command sid d
-          await "conversation adoption should continue while a resume write is blocked" $
-            waitFor runtime (\desktop->not (agentReplying desktop) && status desktop=="Conversation ready.") pending
-        releaseGates=void (tryPutMVar releaseFirst ()) >> void (tryPutMVar releaseNewest ())
-        run=Conversation.withConversationResumeWriter persistResume Nothing (Just acquire)
-          (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
-            first<-activate runtime AgentNew Nothing (initialDesktop (80,25))
-            await "first write reached the gate" (takeMVar firstSave)
-            second<-activate runtime AgentResume (Just "queued") first
-            latest<-activate runtime AgentResume (Just "latest") second
-            captured<-captureConversationSession runtime latest >>= either (error . T.unpack) pure
-            check "Resume uses the latest adopted ID while its sidecar is still pending"
-              (Session.conversationResumeId captured=="latest")
-            failed<-sessionMenuAction runtime AgentResume (Just "failed") latest
-            rolledBack<-await "failed resume rolls back while persistence is blocked" $
-              waitFor runtime (maybe False ((=="Cannot start agent") . dialogTitle) . dialog) failed
-            kept<-captureConversationSession runtime rolledBack >>= either (error . T.unpack) pure
-            check "failed startup leaves the latest adopted ID intact" (Session.conversationResumeId kept=="latest")
-            putMVar releaseFirst ()
-            path<-await "latest write reached its gate" (takeMVar newestSave)
-            noticed<-Conversation.tickConversation runtime rolledBack
-            check "failure of an older write does not replace the current status"
-              (not ("Outdated write failure" `T.isInfixOf` status noticed))
-            putMVar exiting path
-    withAsync run $ \worker->flip finally releaseGates $ do
-      -- The final save remains gated until the scoped runtime is on its way out.
-      -- Releasing it lets normal shutdown finish and makes the sidecar readable.
-      path<-await "latest save is queued for shutdown" (takeMVar exiting)
-      putMVar releaseNewest ()
-      await "shutdown drained the latest resume record" (wait worker)
-      check "only the in-flight record and latest adopted record reach persistence" . (==["first","latest"]) =<< readIORef attempts
-      saved<-decodeStrict' <$> BS.readFile path
-      check "normal shutdown leaves the latest adopted record on disk"
-        ((saved >>= field "sessionId")==Just ("latest"::T.Text))
-  where
-    scoped name value action=bracket (lookupEnv name <* put value) put (const action)
-      where put=maybe (unsetEnv name) (setEnv name)
-
-disconnectedQueueChecks :: IO ()
-disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
-  scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
-  scoped "XDG_DATA_HOME" (Just (root </> "data")) $
-  scoped "THC_EDIT_SESSION" Nothing $
-  C.withConsoles $ \consoles->do
-    let config=root </> "config" </> "thc-edit"
-        launchValue executable=object ["executable" .= (executable::T.Text),"arguments" .= ([]::[T.Text]),
-          "environment" .= object []]
-    createDirectoryIfMissing True config
-    BL.writeFile (config </> "agents.json") (encode (object ["selected" .= ("Default"::T.Text),
-      "launches" .= object ["Default" .= launchValue "default-fixture","Alternate" .= launchValue "alternate-fixture"]]))
-    failedStart<-newEmptyMVar
-    rejectStart<-newEmptyMVar
-    finishFirst<-newEmptyMVar
-    launches<-newIORef []
-    grants<-newIORef []
-    deliveries<-newIORef []
-    let caps=AH.Capabilities False False False []
-        acquire _ owner launch endpoints _ _ _ _=do
-          let executable=Provider.executable launch
-              tokens=[T.pack token | endpoint<-endpoints,(key,token)<-Provider.environment (ProviderAgent.endpointLaunch endpoint),
-                key=="THC_EDIT_MCP_TOKEN"]
-          token<-case tokens of [value]->pure value; _->error "No bearer for acquiring provider"
-          modifyIORef' grants (++[(owner,token)])
-          modifyIORef' launches (++[executable])
-          if executable=="default-fixture" then putMVar failedStart () >> takeMVar rejectStart >> pure (Left "Fixture startup refused.")
-          else pure (Right (AH.AgentDriver root "queue-fixture" caps (const (pure (Right caps)))
-            (\turn message _ submission->do
-              admitted<-STM.atomically (Provider.claimProviderSubmission submission)
-              unless admitted (error "Queue fixture submission expired")
-              let text=AH.messageText message
-              modifyIORef' deliveries (++[(executable,text)])
-              if text=="first ordered query" then pure (Right (Provider.ProviderTurn turn
-                (Provider.ProviderReply (tryReadMVar finishFirst) (takeMVar finishFirst) (pure ())) (pure ())))
-              else completedTurn turn (pure (Right emptyTurnResult)))
-            (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))))
-        await runtime label predicate desktop=timeout 5000000 (loop desktop) >>= maybe (error label) pure
-          where loop d=do
-                  next<-Conversation.tickConversation runtime d
-                  ready<-predicate next
-                  if ready then pure next else threadDelay 1000 >> loop next
-        action runtime effects d=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d effects
-        select runtime name d=do
-          captured<-captureConversationOperation runtime d >>= either (error . T.unpack) pure
-          action runtime [ConversationSessionAction (Session.ConfigureConversation
-            (Session.operationReceipt captured) (Session.SelectProvider name))] d
-        edit text=draftAt (newBuffer text) (Selection (T.length text) (T.length text))
-        send runtime text=submit runtime QuerySubmit . edit text
-        startupFailed d=maybe False ((=="Cannot start agent").dialogTitle) (dialog d)
-
-    record<-newSessionRecord Nothing ["--",root]
-    scoped "THC_EDIT_SESSION" (Just (sessionId record)) $
-      withConversationAt (Just acquire) (Just AgentTranscript.presentConversation)
-      (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
-      let agents=conversationAgents runtime
-          primary=AR.primaryAgent agents
-          access=AR.agentAccess agents
-      independent<-grantAgentAccess access primary
-      showing<-action runtime [AgentAction "show" []] (initialDesktop (80,25))
-      preparing<-select runtime "Default" showing
-      waiting<-send runtime "first startup query" preparing
-      check "query is initially captured behind disconnected options" (agentQueued waiting==1)
-      connecting<-await runtime "queued query must start the disconnected provider" (\_->isJust <$> tryReadMVar failedStart) waiting
-      check "starting a queued query keeps its original draft until provider delivery"
-        (contents (composerBuffer connecting)=="first startup query")
-      [(oldOwner,oldToken)]<-readIORef grants
-      check "the gated startup has an authorized bearer" . (==Just primary) =<< resolveAgentAccess access oldToken
-      queued<-send runtime "queued before failure" connecting
-      check "new input is held during provider startup" (agentQueued queued==1)
-      putMVar rejectStart ()
-      refused<-await runtime "failed startup settles queued editor inputs" (pure . startupFailed) (edit "newer unsent draft" queued)
-      check "failed acquisition revokes its own bearer" . (==Nothing) =<< resolveAgentAccess access oldToken
-      check "failed acquisition preserves independent access" . (==Just primary) =<< resolveAgentAccess access independent
-      let cleared=fst (handleEvent (V.EvKey V.KEsc []) refused)
-      check "failed startup keeps the current draft and clears queued intent"
-        (contents (composerBuffer cleared)=="newer unsent draft" && agentQueued cleared==0 && not (agentReplying cleared))
-
-      switching<-select runtime "Alternate" cleared
-      oldTarget<-send runtime "query during switch" switching
-      switched<-await runtime "launch configuration switches" (pure . (=="Agent configuration saved.").status) oldTarget
-      attempts<-readIORef launches
-      check "switching launches keeps the captured draft for an explicit new submission"
-        (contents (composerBuffer switched)=="query during switch" && agentQueued switched==0 &&
-          attempts==["default-fixture"])
-      selectingAgain<-select runtime "Alternate" switched
-      first<-send runtime "first ordered query" selectingAgain
-      running<-await runtime "first queued query reaches alternate provider" (\d->do
-        sent<-readIORef deliveries
-        pure (sent==[("alternate-fixture","first ordered query")] && T.null (contents (composerBuffer d)))) first
-      second<-send runtime "second ordered query" running
-      accepted<-await runtime "second query queues behind held first turn" (pure . (\d->
-        agentQueued d==1 && T.null (contents (composerBuffer d)))) second
-      check "connected queue does not deliver the second request before the first settles" .
-        (==[("alternate-fixture","first ordered query")]) =<< readIORef deliveries
-      putMVar finishFirst (Right emptyTurnResult)
-      settled<-await runtime "queued requests complete in submission order" (\d->do
-        sent<-readIORef deliveries
-        pure (length sent==2 && not (agentReplying d) && agentQueued d==0)) accepted
-      check "fresh alternate provider receives only explicit queries in order" .
-        (==[("alternate-fixture","first ordered query"),("alternate-fixture","second ordered query")]) =<< readIORef deliveries
-      check "sending the ordered queue consumes only accepted drafts" (T.null (contents (composerBuffer settled)))
-
-      [_,(liveOwner,liveToken)]<-readIORef grants
-      cancelled<-action runtime [AgentAction "cancel" []] settled
-      check "ordinary cancellation preserves the live acquisition bearer" . (==Just primary) =<< resolveAgentAccess access liveToken
-      target<-captureConversationSession runtime cancelled >>= either (error . T.unpack) pure
-      replacement<-action runtime [ConversationSessionAction (Session.NewConversation (Session.conversationReceipt target))] cancelled
-      check "explicit replacement revokes the outgoing bearer before startup completes" . (==Nothing) =<< resolveAgentAccess access liveToken
-      replaced<-await runtime "replacement completes with the same session key" (\d->do
-        issued<-readIORef grants
-        pure (length issued==3 && not (agentReplying d))) replacement
-      [_,_,(freshOwner,freshToken)]<-readIORef grants
-      AR.publishProviderEvent agents oldOwner ProviderAgent.ProviderClosed
-      AR.publishProviderEvent agents liveOwner ProviderAgent.ProviderClosed
-      check "late close of an older acquisition preserves the new bearer" . (==Just primary) =<< resolveAgentAccess access freshToken
-      check "replacement preserves independent access to the stable agent" . (==Just primary) =<< resolveAgentAccess access independent
-
-      let catalogueFile=config </> "agents.json"
-          reload d=do
-            captured<-captureConversationOperation runtime d >>= either (error . T.unpack) pure
-            pending<-action runtime [ConversationSessionAction (Session.ConfigureConversation
-              (Session.operationReceipt captured) Session.ReloadProviderLaunches)] d
-            await runtime "live launch catalogue reload completes"
-              (pure . (=="Agent launch settings reloaded.") . status) pending
-      savedCatalogue<-BS.readFile catalogueFile
-      BL.writeFile catalogueFile (encode (object ["selected" .= ("Alternate"::T.Text),
-        "launches" .= object ["Default" .= launchValue "default-fixture",
-          "Alternate" .= launchValue "changed-elsewhere"]]))
-      refreshed<-reload replaced
-      changedLaunch<-captureConversationOperation runtime refreshed >>= either (error . T.unpack) pure
-      check "reload keeps the live launch without treating it as the externally edited saved launch"
-        (Provider.executable (Session.operationProvider changedLaunch)=="alternate-fixture" &&
-          Session.operationCurrentProviderName changedLaunch==Nothing)
-      BS.writeFile catalogueFile savedCatalogue
-      restored<-reload refreshed
-      matchingLaunch<-captureConversationOperation runtime restored >>= either (error . T.unpack) pure
-      check "reload rediscovers an equal saved launch for the live provider"
-        (Session.operationCurrentProviderName matchingLaunch==Just "Alternate")
-      check "catalogue-only reload preserves the live acquisition" . (==Just primary) =<< resolveAgentAccess access freshToken
-
-      let profileDraft=edit "keep my draft after disconnect" restored
-          savedLaunch=Provider.ProviderLaunch "saved-after-disconnect" ["--fixture"] []
-          waitForDisk=do
-            catalogue<-decodeStrict' <$> BS.readFile (config </> "agents.json")
-            if (catalogue >>= field "selected")==Just ("Saved"::T.Text) then pure ()
-              else threadDelay 1000 >> waitForDisk
-      profile<-captureConversationOperation runtime profileDraft >>= either (error . T.unpack) pure
-      preparingSave<-action runtime [ConversationSessionAction (Session.ConfigureConversation
-        (Session.operationReceipt profile) (Session.SaveProvider Session.EditLaunch "Saved" savedLaunch))] profileDraft
-      queuedSave<-submit runtime QuerySubmit preparingSave
-      check "query remains pending behind profile preparation" (agentQueued queuedSave==1)
-      _<-timeout 5000000 waitForDisk >>= maybe (error "Profile write did not reach disk before disconnect") pure
-      -- Provider events drain before the worker result is polled, even if the write finished.
-      AR.publishProviderEvent agents freshOwner ProviderAgent.ProviderClosed
-      disconnectedSave<-await runtime "persisted profile is adopted after provider disconnect"
-        (pure . (=="Agent configuration saved.") . status) queuedSave
-      afterSave<-captureConversationOperation runtime disconnectedSave >>= either (error . T.unpack) pure
-      draftKept<-sameDraftRoot profileDraft disconnectedSave
-      check "visible catalogue retains the committed profile and unchanged draft"
-        (Session.operationProviderName afterSave==Just "Saved" && Session.operationProvider afterSave==savedLaunch &&
-          Session.operationProviderNames afterSave==["Alternate","Default","Saved"] && draftKept && agentQueued disconnectedSave==0)
-      check "profile adoption after disconnect does not start a provider" .
-        (==["default-fixture","alternate-fixture","alternate-fixture"]) =<< readIORef launches
-
-    withConversationAt Nothing (Just AgentTranscript.presentConversation)
-      (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
-      shown<-action runtime [AgentAction "show" []] (initialDesktop (80,25))
-      let draft=edit "no provider keeps this draft" shown
-      requested<-submit runtime QuerySubmit draft
-      refused<-await runtime "missing provider settles the submitted query" (pure . (\d->
-        not (agentReplying d) && "provider plugin is unavailable" `T.isInfixOf` status d)) requested
-      let source d=conversationSource =<< M.lookup "" (conversationViews d)
-      untouched<-sameDraftRoot draft refused
-      check "missing provider does not retain a query or write it to the transcript"
-        (untouched && agentQueued refused==0 && source draft==source refused)
-      captured<-captureConversationOperation runtime refused >>= either (error . T.unpack) pure
-      check "missing provider does not leave conversation options busy" (Session.operationConfigurable captured)
-  where
-    scoped name value=bracket (lookupEnv name <* set name value) (set name) . const
-    set name=maybe (unsetEnv name) (setEnv name)
-
 agentDirectoryChecks :: IO ()
 agentDirectoryChecks=bracket temporary removePathForcibly $ \root->
   bracket (lookupEnv "XDG_CONFIG_HOME" <* setEnv "XDG_CONFIG_HOME" root)
@@ -1405,10 +1038,14 @@ agentDirectoryChecks=bracket temporary removePathForcibly $ \root->
     reopened<-open conversation
     check "directory selects the active child when reopened" (selected reopened==Just first)
 
-    let listRect=head (fieldRects reopened (picker reopened))
-        (mouse,_) = handleEvent (V.EvMouseDown (left listRect+1) (top listRect+3) V.BLeft []) reopened
-        refreshRect=buttonRects mouse (picker mouse) !! 3
-        x=left refreshRect+1
+    listRect<-case fieldRects reopened (picker reopened) of
+      rect:_->pure rect
+      []->fail "Missing Agents directory list rectangle"
+    let (mouse,_) = handleEvent (V.EvMouseDown (left listRect+1) (top listRect+3) V.BLeft []) reopened
+    refreshRect<-case drop 3 (buttonRects mouse (picker mouse)) of
+      rect:_->pure rect
+      []->fail "Missing Agents directory Refresh button rectangle"
+    let x=left refreshRect+1
         y=top refreshRect
         (pressedRefresh,_) = handleEvent (V.EvMouseDown x y V.BLeft []) mouse
         mouseAction=handleEvent (V.EvMouseUp x y (Just V.BLeft)) pressedRefresh
@@ -1427,8 +1064,10 @@ agentDirectoryChecks=bracket temporary removePathForcibly $ \root->
       (conversationTarget stale==AH.agentIdText first && selected stale==Just first &&
         "no longer listed" `T.isInfixOf` status stale)
 
-    let openRect=head (buttonRects reconnect (picker reconnect))
-        openX=left openRect+1
+    openRect<-case buttonRects reconnect (picker reconnect) of
+      rect:_->pure rect
+      []->fail "Missing Agents directory Open button rectangle"
+    let openX=left openRect+1
         openY=top openRect
         (pressedOpen,_) = handleEvent (V.EvMouseDown openX openY V.BLeft []) reconnect
     _<-AR.requestAgentReconnect agents first >>= either (error . T.unpack) pure
@@ -1456,361 +1095,6 @@ agentDirectoryChecks=bracket temporary removePathForcibly $ \root->
     check "ended child blocks Query and keeps multiline drafts editable"
       (null blockedEffects && contents (composerBuffer blocked)=="Keep this child draft" &&
        null newlineEffects && "\n" `T.isInfixOf` contents (composerBuffer newline))
-
-launchCatalogueChecks :: IO ()
-launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
-  scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
-  scoped "XDG_DATA_HOME" (Just (root </> "data")) $ do
-    record<-newSessionRecord Nothing ["--",root]
-    scoped "THC_EDIT_SESSION" (Just (sessionId record)) $
-      C.withConsoles $ \consoles->do
-        invoked<-newIORef []
-        let directory=root </> "config" </> "thc-edit"
-            path=directory </> "agents.json"
-            malformed="{\"secret\":\"fixture-private-config"
-            launch=Provider.ProviderLaunch "repaired-fixture" [] []
-            retry=Provider.ProviderLaunch "pending-fixture" [] [("TOKEN","retry-fixture")]
-            saved=encode (object ["selected" .= ("Repaired"::T.Text),"launches" .= object
-              ["Repaired" .= object ["executable" .= Provider.executable launch]]])
-            caps=AH.Capabilities False True False []
-            acquire _ _ selected _ _ _ started _=do
-              modifyIORef' invoked (++[(selected,AH.startResume started)])
-              pure (Right (AH.AgentDriver root "remembered-fixture" caps (const (pure (Right caps)))
-                (\turn _ _ submission->do
-                  admitted<-STM.atomically (Provider.claimProviderSubmission submission)
-                  unless admitted (error "Catalogue fixture submission expired")
-                  completedTurn turn (pure (Right emptyTurnResult)))
-                (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))))
-            withRuntime=withConversationAt (Just acquire) (Just AgentTranscript.presentConversation)
-              (Just ConversationInput.primaryInput) Nothing consoles root
-            apply runtime effects d=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d effects
-            target runtime d=captureConversationOperation runtime d >>= either (error . T.unpack) pure
-            configure runtime selection d=do
-              captured<-target runtime d
-              apply runtime [ConversationSessionAction (Session.ConfigureConversation
-                (Session.operationReceipt captured) selection)] d
-            wait runtime label predicate d=timeout 5000000 (loop d) >>= maybe (error label) pure
-              where loop current=do
-                      next<-Conversation.tickConversation runtime current
-                      if predicate next then pure next else threadDelay 1000 >> loop next
-            initial=initialDesktop (80,25)
-            unavailable d=not (agentReplying d) && "agents.json" `T.isInfixOf` status d
-        createDirectoryIfMissing True directory
-        withRuntime $ \runtime->do
-          absent<-target runtime initial
-          check "an absent launch catalogue retains the built-in default"
-            (Session.operationProviderProblem absent==Nothing && Session.operationProviderNames absent==["Default"])
-        resumePath<-(++".agent.json") <$> checkpointPath (sessionId record)
-        createDirectoryIfMissing True (takeDirectory resumePath)
-        let resumeRecord ident=encode (object
-              ["provider" .= object ["executable" .= ("remembered-fixture"::T.Text)]
-              ,"cwd" .= root,"sessionId" .= ident])
-            readResume=withRuntime $ \runtime->do
-              configured<-target runtime initial
-              resume<-Conversation.captureConversationSession runtime initial >>= either (error . T.unpack) pure
-              pure (configured,resume)
-            defaultWithId ident (configured,resume)=
-              Session.operationProviderProblem configured==Nothing &&
-              Session.operationProviderNames configured==["Default"] &&
-              Session.conversationResumeId resume==ident
-#ifndef mingw32_HOST_OS
-        createNamedPipe resumePath 0o600
-        blockedResume<-timeout 2000000 readResume
-        check "a resume sidecar pipe is ignored promptly without blocking the default launch"
-          (maybe False (defaultWithId "") blockedResume)
-        removeFile resumePath
-#endif
-        let oversizedResume=resumeRecord ("remembered-fixture"::T.Text)<>BL.replicate (1280*1024) 32
-        BL.writeFile resumePath oversizedResume
-        check "an oversized resume sidecar does not seed Resume or block the default launch" . defaultWithId "" =<< readResume
-        check "startup leaves the oversized resume sidecar intact" . (==oversizedResume) =<< BL.readFile resumePath
-        BL.writeFile resumePath (resumeRecord (T.replicate 4097 "x"))
-        check "an oversized provider session ID does not seed Resume" . defaultWithId "" =<< readResume
-        BL.writeFile resumePath (resumeRecord ("remembered-fixture"::T.Text))
-        check "a valid resume record still seeds its private ID with the default launch intact" .
-          defaultWithId "remembered-fixture" =<< readResume
-        removeFile resumePath
-        createDirectory path
-        withRuntime $ \runtime->do
-          unreadable<-target runtime initial
-          check "an unreadable launch catalogue does not advertise the default"
-            (isJust (Session.operationProviderProblem unreadable) && null (Session.operationProviderNames unreadable))
-        removeDirectory path
-#ifndef mingw32_HOST_OS
-        createFileLink (directory </> "missing-launches.json") path
-        withRuntime $ \runtime->do
-          dangling<-target runtime initial
-          check "a dangling configured link is unavailable"
-            (isJust (Session.operationProviderProblem dangling) && null (Session.operationProviderNames dangling))
-        removeFile path
-        createNamedPipe path 0o600
-        fifo<-timeout 2000000 $ withRuntime $ \runtime->target runtime initial
-        check "a catalogue pipe is rejected promptly without a writer or fallback"
-          (case fifo of
-            Just blocked->maybe False (T.isInfixOf "regular file") (Session.operationProviderProblem blocked) &&
-              null (Session.operationProviderNames blocked)
-            Nothing->False)
-        removeFile path
-#endif
-        let limit=1024*1024
-            exactLimit=saved<>BL.replicate (limit-BL.length saved) 32
-        BL.writeFile path (BL.snoc exactLimit 32)
-        withRuntime $ \runtime->do
-          oversized<-target runtime initial
-          check "an oversized valid catalogue is unavailable without falling back"
-            (maybe False (T.isInfixOf "1 MiB") (Session.operationProviderProblem oversized) &&
-              null (Session.operationProviderNames oversized))
-        BL.writeFile path exactLimit
-        withRuntime $ \runtime->do
-          atLimit<-target runtime initial
-          check "the catalogue byte limit is inclusive"
-            (Session.operationProviderProblem atLimit==Nothing && Session.operationProvider atLimit==launch)
-          -- This launch is comfortably below the scalar budget but its JSON
-          -- representation expands each control character to a six-byte escape.
-          let expands=Provider.ProviderLaunch "fixture" [replicate (180*1024) '\x01'] []
-          pending<-configure runtime (Session.SaveProvider Session.EditLaunch "Oversized" expands) initial
-          rejected<-wait runtime "oversized catalogue save is rejected" (T.isInfixOf "1 MiB" . status) pending
-          after<-target runtime rejected
-          check "oversized encoded save keeps the current launch and the submitted retry"
-            (Session.operationCurrentProviderName after==Just "Repaired" &&
-              Session.operationProviderRetry after && Session.operationProvider after==expands)
-          check "oversized encoded save leaves the previous catalogue bytes intact" . (==exactLimit) =<< BL.readFile path
-        BS.writeFile path malformed
-        withRuntime $ \runtime->do
-          shown<-apply runtime [AgentAction "show" []] initial
-          invalid<-target runtime shown
-          check "invalid settings reveal only a safe, actionable error and no fallback provider"
-            (case Session.operationProviderProblem invalid of
-              Just err->"reload" `T.isInfixOf` err && not ("fixture-private-config" `T.isInfixOf` err) &&
-                null (Session.operationProviderNames invalid)
-              Nothing->False)
-          let draft=draftAt (newBuffer "keep my query") (Selection 2 5) shown
-          requested<-submit runtime QuerySubmit draft
-          refused<-wait runtime "invalid catalogue rejects Query" unavailable requested
-          newRefused<-sessionMenuAction runtime AgentNew Nothing refused
-          untouched<-sameDraftRoot draft newRefused
-          check "Query and New preserve the draft while blocked" (untouched && unavailable newRefused)
-          let hub=AR.agentHub (conversationAgents runtime)
-          child<-AH.spawnAgent hub AH.Human (AH.SpawnSpec "Blocked" "Fixture task" root AH.Shared AH.Fresh Nothing Nothing)
-          check "fresh child fails before provider startup with invalid settings"
-            (either (T.isInfixOf "agents.json") (const False) child)
-          check "invalid settings never acquire a fallback provider" . null =<< readIORef invoked
-
-          attempted<-configure runtime (Session.SaveProvider Session.EditLaunch "Unsaved" retry) newRefused
-          rejected<-wait runtime "failed save settles" unavailable attempted
-          rejectedTarget<-target runtime rejected
-          check "a failed save preserves entered launch settings"
-            (Session.operationProviderRetry rejectedTarget && Session.operationProvider rejectedTarget==retry)
-          retryReload<-configure runtime Session.ReloadProviderLaunches rejected
-          remained<-wait runtime "invalid file reload settles" unavailable retryReload
-          remainedTarget<-target runtime remained
-          check "failed reload preserves the retry and file bytes"
-            (Session.operationProviderRetry remainedTarget && Session.operationProvider remainedTarget==retry)
-          check "invalid file is never overwritten" . (==malformed) =<< BS.readFile path
-
-          BL.writeFile path saved
-          loading<-configure runtime Session.ReloadProviderLaunches remained
-          loaded<-wait runtime "repaired launch catalogue reloads" ((=="Agent launch settings reloaded.").status) loading
-          loadedTarget<-target runtime loaded
-          check "reload selects the repaired profile and retains the unsaved retry"
-            (Session.operationProviderProblem loadedTarget==Nothing && Session.operationCurrentProviderName loadedTarget==Just "Repaired" &&
-              Session.operationProviderRetry loadedTarget && Session.operationProvider loadedTarget==retry)
-          check "reloading neither writes nor starts a provider" . null =<< readIORef invoked
-          check "reload leaves the repaired file bytes intact" . (==saved) =<< BL.readFile path
-          sent<-submit runtime QuerySubmit loaded
-          _<-wait runtime "repaired launch connects and submits the existing draft"
-            (\d->not (agentReplying d) && T.null (contents (composerBuffer d))) sent
-          check "only the repaired launch receives the query" . (==[(launch,Nothing)]) =<< readIORef invoked
-
-        BS.writeFile path malformed
-        withRuntime $ \runtime->do
-          shown<-apply runtime [AgentAction "show" []] initial
-          resumed<-sessionMenuAction runtime AgentResume (Just "remembered-fixture") shown
-          _<-wait runtime "remembered concrete Resume succeeds" ((=="Conversation ready.").status) resumed
-          check "saved Resume still uses its recorded concrete launch" .
-            (==[(launch,Nothing),(launch,Just "remembered-fixture")]) =<< readIORef invoked
-  where
-    scoped name value=bracket (lookupEnv name <* set name value) (set name) . const
-    set name=maybe (unsetEnv name) (setEnv name)
-
-namedLaunchChecks :: IO ()
-namedLaunchChecks=bracket temporary removePathForcibly $ \root->
-  bracket (lookupEnv "XDG_CONFIG_HOME" <* setEnv "XDG_CONFIG_HOME" root) restoreConfig $ \_->
-  C.withConsoles $ \consoles->do
-    let directory=root </> "thc-edit"
-        file=directory </> "agents.json"
-        originalLaunch=Provider.ProviderLaunch "original" ["--stdio"] [("TOKEN","fixture-value")]
-        initial=initialDesktop (80,25)
-        withRuntime=withConversationAt Nothing (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root
-        save runtime values=humanMenuAction runtime AgentOptions (Just values)
-        current runtime d=captureConversationOperation runtime d >>= either (error . T.unpack) pure
-        submitLaunch runtime d captured selection=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d
-          [ConversationSessionAction (Session.ConfigureConversation (Session.operationReceipt captured) selection)]
-        awaitRetry runtime d=timeout 5000000 (wait d) >>= maybe (error "Launch retry was not retained") pure
-          where
-            wait desktop=do
-              next<-Conversation.tickConversation runtime desktop
-              target<-captureConversationOperation runtime next
-              case target of
-                Right captured | Session.operationProviderRetry captured->pure (next,captured)
-                _->threadDelay 1000 >> wait next
-        awaitNotice runtime notice d=timeout 5000000 (wait d) >>= maybe (error ("Missing launch notice: "++T.unpack notice)) pure
-          where
-            wait desktop=do
-              next<-Conversation.tickConversation runtime desktop
-              if notice `T.isInfixOf` status next then pure next else threadDelay 1000 >> wait next
-        expectedRetry=Provider.ProviderLaunch "unsaved" ["--keep"] [("TOKEN","unsaved-value")]
-    createDirectoryIfMissing True directory
-    let flat=encode (object ["executable" .= ("original"::T.Text),"arguments" .= (["--stdio"]::[T.Text]),
-          "environment" .= object ["TOKEN" .= ("fixture-value"::T.Text)]])
-    BL.writeFile file flat
-    withRuntime $ \first->withRuntime $ \second->do
-      shown<-humanMenuAction first Conversation Nothing initial
-      let draft=draftAt (newBuffer "keep my unsent draft") (Selection 2 9) shown
-      loaded<-current first draft
-      unchanged<-BL.readFile file
-      check "existing flat launch is available without rewriting its file"
-        (Session.operationProvider loaded==originalLaunch && Session.operationProviderNames loaded==["Default"] && unchanged==flat)
-      alternate<-save first ["Alternate","alternate","[\"--acp\"]","{}"] draft
-      _<-save second ["Independent","independent","[]","{}"] initial
-      restored<-save first ["Default"] alternate
-      restoredDraft<-sameDraftRoot draft restored
-      selected<-current first restored
-      check "switching restores all original launch values and keeps the unsent draft"
-        (Session.operationProvider selected==originalLaunch && restoredDraft &&
-         Session.operationProviderNames selected==["Alternate","Default","Independent"])
-      withConversationMenuOwners (Just first) $ \forms menuOwner->do
-        let effects=SidebarHost.sidebarEffects forms (MenuHost.menuEffects menuOwner (conversationEffects first (\desktop _->pure (False,desktop))))
-            act (desktop,requests)=snd <$> effects desktop requests
-            tick desktop=MenuHost.tickMenus menuOwner effects desktop >>= SidebarHost.tickSidebar forms effects >>= Conversation.tickConversation first
-            awaitForm title d=timeout 5000000 (wait d) >>= maybe (error ("Missing removal form: "++T.unpack title)) pure
-              where
-                wait desktop=do
-                  next<-tick desktop
-                  if (dialogTitle <$> dialog next)==Just title then pure next else threadDelay 1000 >> wait next
-            choose label desktop=case dialog desktop of
-              Just dg | [ListBox prompt options _]<-fields dg,
-                        index:_<-[n | (n,value)<-zip [0..] options,value==label]->
-                act (runCommand DialogAccept desktop {dialog=Just dg {fields=[ListBox prompt options index]}})
-              _->error "Missing removal choice"
-        beforeCancel<-BL.readFile file
-        metadata<-HideMenu.menuSnapshot (MenuHost.menuContributions menuOwner)
-        launched<-act (runCommand AgentOptions restored {contributedMenus=metadata,menusActive=True})
-        options<-awaitForm "Agents" launched
-        candidates<-choose "Remove saved launch…" options >>= awaitForm "Remove saved launch"
-        confirmation<-choose "Alternate" candidates >>= awaitForm "Remove saved launch?"
-        let masked audience desktop=not ("Alternate" `T.isInfixOf` TE.decodeUtf8 (BL.toStrict (encode (dialogSemantics audience desktop))))
-        check "candidate and confirmation names stay private to guests and streamer mode"
-          (all (masked GuestSemantics) [candidates,confirmation] &&
-           all (\desktop->masked OwnerSemantics desktop {streamerMode=True}) [candidates,confirmation])
-        cancelled<-act (runCommand DialogCancel confirmation)
-        afterCancel<-BL.readFile file
-        check "Cancelling removal preserves the saved catalogue exactly"
-          (dialog cancelled==Nothing && beforeCancel==afterCancel)
-      _<-save second ["Independent"] initial
-      activeRefused<-submitLaunch first restored selected (Session.RemoveProvider "Default") >>=
-        awaitNotice first "current launch cannot be removed"
-      afterRefusal<-current first activeRefused
-      check "removal may not delete the current launch even when another editor changed the saved default"
-        (Session.operationProvider afterRefusal==originalLaunch &&
-         "Default" `notElem` Session.operationRemovableProviderNames afterRefusal &&
-         "Default" `elem` Session.operationProviderNames afterRefusal)
-      secondDefault<-save second ["Default"] initial
-      secondChanged<-save second ["Default","changed","[]","{}"] secondDefault
-      pendingEdit<-submitLaunch first restored selected (Session.SaveProvider Session.EditLaunch "Default" expectedRetry)
-      (rejected,retry)<-awaitRetry first pendingEdit
-      stillDrafted<-sameDraftRoot restored rejected
-      check "conflicting launch edit preserves the submitted values and private draft"
-        (Session.operationProvider retry==expectedRetry && Session.operationProviderName retry==Just "Default" &&
-         Session.operationCurrentProviderName retry==Nothing && stillDrafted &&
-         "changed in another editor" `T.isInfixOf` status rejected && "Save under a new name" `T.isInfixOf` status rejected)
-
-      _<-save second ["Default","changed-again","[\"--latest\"]","{\"TOKEN\":\"new-value\"}"] secondChanged
-      pendingSelection<-submitLaunch first rejected retry (Session.SelectProvider "Default")
-      (rejectedSelection,retrySelection)<-awaitRetry first pendingSelection
-      check "a second concurrent change rejects selection without losing the unsaved launch"
-        (Session.operationProvider retrySelection==expectedRetry && Session.operationProviderName retrySelection==Just "Default" &&
-         "changed in another editor" `T.isInfixOf` status rejectedSelection)
-      pendingOverwrite<-submitLaunch first rejectedSelection retrySelection (Session.SaveProvider Session.EditLaunch "Default" expectedRetry)
-      (rejectedOverwrite,overwriteRetry)<-awaitRetry first pendingOverwrite
-      check "reopening a retry does not authorize overwriting the newly saved launch"
-        (Session.operationProvider overwriteRetry==expectedRetry && "already saved" `T.isInfixOf` status rejectedOverwrite)
-
-      selectedAlternate<-save second ["Alternate"] secondChanged
-      updatedAlternate<-save second ["Alternate","new-alternate","[]","{}"] selectedAlternate
-      independent<-save second ["Independent"] updatedAlternate
-      removal<-submitLaunch first rejectedOverwrite overwriteRetry (Session.RemoveProvider "Alternate")
-      staleRemoval<-awaitNotice first "changed in another editor" removal
-      fresh<-current first staleRemoval
-      check "a stale removal preserves both the updated target and the retry"
-        ("Alternate" `elem` Session.operationProviderNames fresh && Session.operationProvider fresh==expectedRetry)
-      savedDefault<-save second ["Alternate"] independent
-      blocked<-submitLaunch first staleRemoval fresh (Session.RemoveProvider "Alternate") >>=
-        awaitNotice first "saved default cannot be removed"
-      reviewed<-current first blocked
-      check "a concurrent selection makes the new saved default ineligible for removal"
-        ("Alternate" `notElem` Session.operationRemovableProviderNames reviewed)
-      _<-save second ["Independent"] savedDefault
-      removed<-submitLaunch first blocked reviewed (Session.RemoveProvider "Alternate") >>=
-        awaitNotice first "Saved launch removed."
-      afterRemoval<-current first removed
-      rawRemoval<-decodeStrict' <$> BS.readFile file
-      check "removal retains the independent saved default, other launches, and the full retry"
-        (Session.operationProvider afterRemoval==expectedRetry && Session.operationProviderRetry afterRemoval &&
-         Session.operationProviderNames afterRemoval==["Default","Independent"] &&
-         (rawRemoval >>= field "selected")==Just ("Independent"::T.Text))
-
-      savedCopy<-save first ["Draft Copy","unsaved","[\"--keep\"]","{\"TOKEN\":\"unsaved-value\"}"] removed
-      selectedCopy<-current first savedCopy
-      keptDraft<-sameDraftRoot restored savedCopy
-      saved<-decodeStrict' <$> BS.readFile file
-      let launches=saved >>= field "launches"
-      check "Save As commits the full retried launch and preserves the newer file and composer draft"
-        (Session.operationProvider selectedCopy==expectedRetry && Session.operationProviderName selectedCopy==Just "Draft Copy" &&
-         not (Session.operationProviderRetry selectedCopy) && keptDraft &&
-         (launches >>= field "Default" >>= field "executable")==Just ("changed-again"::T.Text) &&
-         (launches >>= field "Default" >>= field "environment" >>= field "TOKEN")==Just ("new-value"::T.Text) &&
-         (launches >>= field "Draft Copy" >>= field "environment" >>= field "TOKEN")==Just ("unsaved-value"::T.Text))
-
-    BL.writeFile file flat
-    withRuntime $ \first->withRuntime $ \second->do
-      before<-current first initial
-      _<-save second ["Default","other-editor","[]","{}"] initial
-      pending<-submitLaunch first initial before (Session.SaveProvider Session.EditLaunch "Default" expectedRetry)
-      (rejected,_)<-awaitRetry first pending
-      chooser<-humanMenuAction first AgentOptions Nothing rejected
-      check "even a single saved launch remains selectable beside the private retry"
-        (case dialog chooser of
-          Just dg | PluginChoiceForm{}<-purpose dg->case fields dg of
-            [ListBox _ choices _]->"Use Default" `elem` choices
-            _->False
-          _->False)
-    BL.writeFile file flat
-    withRuntime $ \runtime->do
-      original<-current runtime initial
-      check "a persisted single launch is distinct from the built-in default"
-        (not (Session.operationProviderVirtualDefault original))
-      collision<-submitLaunch runtime initial original (Session.SaveProvider Session.CreateLaunch "default" expectedRetry)
-      (rejected,retry)<-awaitRetry runtime collision
-      check "Add rejects a case-insensitive collision and retains create intent and inputs"
-        ("already saved" `T.isInfixOf` status rejected && Session.operationProviderSaveMode retry==Session.CreateLaunch &&
-          Session.operationProvider retry==expectedRetry && Session.operationCurrentProviderName retry==Just "Default")
-      duplicate<-submitLaunch runtime rejected retry (Session.SaveProvider (Session.operationProviderSaveMode retry) "Default" expectedRetry)
-      (stillRejected,_)<-awaitRetry runtime duplicate
-      unchanged<-BS.readFile file
-      check "retrying Add with the exact current name cannot overwrite that launch"
-        ("already saved" `T.isInfixOf` status stillRejected && unchanged==BL.toStrict flat)
-      added<-save runtime ["Fresh","fresh-provider","[]","{}"] stillRejected
-      selectedFresh<-current runtime added
-      saved<-decodeStrict' <$> BS.readFile file
-      let stored=saved >>= field "launches"
-      check "Add activates its own settings and keeps the original launch credentials"
-        (Session.operationCurrentProviderName selectedFresh==Just "Fresh" &&
-          (saved >>= field "selected")==Just ("Fresh"::T.Text) &&
-          (stored >>= field "Fresh" >>= field "executable")==Just ("fresh-provider"::T.Text) &&
-          (stored >>= field "Fresh" >>= field "environment")==Just (object []) &&
-          (stored >>= field "Default" >>= field "environment" >>= field "TOKEN")==Just ("fixture-value"::T.Text))
-  where restoreConfig=maybe (unsetEnv "XDG_CONFIG_HOME") (setEnv "XDG_CONFIG_HOME")
 
 checks :: AllocationProfile -> IO ()
 checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \presentation->
@@ -3450,8 +2734,6 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
     chooseAllowOption other = other
     isApproval dg=case purpose dg of AgentDialog action -> "approval:" `T.isPrefixOf` action; _ -> False
 
-field :: FromJSON a => T.Text -> Value -> Maybe a
-field key=parseMaybe (withObject "object" (.: K.fromText key))
 json :: ToJSON a => a -> T.Text
 json=TE.decodeUtf8 . BL.toStrict . encode
 hasError :: Value -> Bool
@@ -3511,17 +2793,6 @@ tickPresented presentation runtime desktop=do
   requests<-conversationBodyRequests runtime updated
   (prepared,results)<-tickTextPresentation presentation requests updated
   adoptConversationBodies runtime results prepared
-check :: String -> Bool -> IO ()
-check label success=unless success (error label)
-temporary :: IO FilePath
-temporary=do
-  root<-getTemporaryDirectory
-  (path,handle)<-openTempFile root "thc-conversation-check"
-  hClose handle
-  removeFile path
-  createDirectory path
-  canonicalizePath path
-
 #ifndef mingw32_HOST_OS
 -- A child process can block opening the write end without blocking a GHC
 -- capability. Its acknowledgement proves that the capture reader has opened;

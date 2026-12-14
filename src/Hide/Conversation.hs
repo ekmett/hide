@@ -127,11 +127,10 @@ data SessionAttempt = SessionAttempt
   , attemptPreviousTranscript :: !Transcript.PrimaryTranscript
   , attemptPreviousTimestamp :: !(Maybe UTCTime)
   , attemptProviderClosed :: !(IORef Bool)
-  , attemptMetadata :: !(IORef StartupMetadata)
   }
 
 -- The editor drains these updates before it can adopt the worker's snapshot.
--- Keep only the latest value of each for this explicit session attempt.
+-- Keep only the latest value of each for this acquisition.
 data StartupMetadata = StartupMetadata !(Maybe AH.Capabilities) !(Maybe (Integer,Integer))
 
 data AcquiredPrimary = AcquiredPrimary !FilePath !AH.AgentDriver !(Maybe ProviderReplay)
@@ -141,14 +140,14 @@ data HumanPreparation
   | PreparingContext !ConversationSessionReceipt
 
 data PromptPreparation
-  = StartingClient !(Maybe SessionAttempt) !(Async (Either Text AcquiredPrimary))
+  = StartingClient !(Maybe SessionAttempt) !(IORef StartupMetadata) !(Async (Either Text AcquiredPrimary))
   | ContextPrompt !Bool !Text !(Maybe AR.PrimaryControl) !(Async (Either Text ([Text],Value)))
   | SendingPrompt !ProviderTurnId !ProviderSubmission !Text !Value !(Maybe AR.PrimaryControl) !(Async (Either Text ProviderTurn))
   | SteeringPrompt !ProviderSubmission !Text !Value !AR.PrimaryControl !(Async (Either Text ()))
   | PreparingHuman !HumanPreparation !(Async (Either Text HumanResult))
   | Configuring !AR.PrimaryControl !(Async (Either Text AH.Capabilities))
 preparationCancel :: PromptPreparation -> IO ()
-preparationCancel (StartingClient _ worker)=do
+preparationCancel (StartingClient _ _ worker)=do
   cancel worker
   completed<-poll worker
   case completed of Just (Right (Right (AcquiredPrimary _ driver _)))->AH.driverStop driver; _->pure ()
@@ -511,7 +510,7 @@ performPrimary runtime@(ConversationState _ ref consoles _) action values origin
       ensureEditorWithState True s "" "Primary" d
     ("send",_:prompt:selectionFlag:fileFlag:diagnosticFlag:_) | not (T.null (T.strip prompt)),not (primaryBusy s) ->
       submitPrimaryPrompt runtime s Nothing prompt (selectionFlag=="true",fileFlag=="true",diagnosticFlag=="true") d
-    ("cancel",_) | Just (StartingClient (Just attempt) _)<-promptPreparation s ->
+    ("cancel",_) | Just (StartingClient (Just attempt) _ _)<-promptPreparation s ->
       abandonSessionAttempt runtime (if isNothing (attemptResume attempt) then "New conversation cancelled." else "Session resume cancelled.") d
     ("cancel",_) -> do
       let agents=conversationAgents runtime
@@ -832,9 +831,8 @@ changeConversationSession runtime@(ConversationState _ ref _ agents)
         previousLaunch<-evaluate (provider retired)
         previousTimestamp<-traverse evaluate (lastMessageAt retired)
         closed<-newIORef False
-        metadata<-newIORef (StartupMetadata Nothing Nothing)
         attempt<-evaluate (SessionAttempt resume previousLaunch (providerName retired) (providerSavedName retired)
-          (transcript retired) previousTimestamp closed metadata)
+          (transcript retired) previousTimestamp closed)
         let previous=retired {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,
               queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),
               retainedPrimaryBody=Just retainedBody,transcript=Transcript.emptyPrimaryTranscript,lastMessageAt=Nothing,
@@ -896,6 +894,7 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
       launch<-evaluate (forceLaunch candidateLaunch)
       directory<-evaluate (force selectedDirectory)
       identity<-newProviderIdentity
+      metadata<-newIORef (StartupMetadata Nothing Nothing)
       closedFlag<-traverse (evaluate . attemptProviderClosed) attempt
       let emit event=do
             case event of
@@ -921,7 +920,7 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
           Right driver->pure (Right (AcquiredPrimary root driver history))) `onException` retire) `onException` retire
       writeIORef ref s {provider=launch,providerName=if sameLaunch then providerName s else Nothing,
         providerSavedName=if sameLaunch then providerSavedName s else Nothing,
-        connectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt worker),
+        connectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt metadata worker),
         retainedPrimaryBody=maybe Nothing (const (retainedPrimaryBody s)) attempt}
       pure d {status="Connecting to agent provider...",agentSteering=False,agentReplying=True,agentContextUsage=Nothing,agentSettings=[]}
   where
@@ -990,7 +989,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
   s<-readIORef ref
   case promptPreparation s of
     Nothing->if isNothing (queuedPrompt s) then pollQueuedPrimaryEditor runtime s d else sendQueued runtime d
-    Just (StartingClient attempt worker)->poll worker >>= \ready->case ready of
+    Just (StartingClient attempt metadata worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
       Just result->case either (const (Left "Could not start the primary provider.")) id result of
         Left err | Just _<-attempt->sessionAttemptFailed runtime err d
@@ -1007,7 +1006,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
             agentSettings=[],agentSteering=False,agentContextUsage=Nothing})
         Right (AcquiredPrimary root driver replay)->do
           closed<-maybe (pure False) (readIORef . attemptProviderClosed) attempt
-          StartupMetadata updatedCaps usage<-maybe (pure (StartupMetadata Nothing Nothing)) (readIORef . attemptMetadata) attempt
+          StartupMetadata updatedCaps usage<-readIORef metadata
           let sid=AH.driverSessionKey driver; caps=fromMaybe (AH.driverCapabilities driver) updatedCaps
               adopted=adoptReplay replay (maybe s (const (clearPrimaryExpansions s)) attempt)
               disconnected=case attempt >>= attemptResume of
@@ -1023,7 +1022,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
             syncConversationAgent runtime
             forM_ usage $ \(used,size)->publishPrimaryEvent runtime (AH.ProviderUsage used size)
             sendQueued runtime d {agentSettings=publicAgentSettings caps,agentSteering=False,
-              agentContextUsage=maybe (agentContextUsage d) (const usage) attempt,
+              agentContextUsage=usage,
               status="Conversation ready."}
     Just (ContextPrompt steering text control worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
@@ -1272,7 +1271,7 @@ primaryTranscriptOwner state=case retainedPrimaryBody state of
 
 displayedPrimaryTranscript :: State -> Transcript.PrimaryTranscript
 displayedPrimaryTranscript state=case promptPreparation state of
-  Just (StartingClient (Just attempt) _)->attemptPreviousTranscript attempt
+  Just (StartingClient (Just attempt) _ _)->attemptPreviousTranscript attempt
   _->transcript state
 
 -- Capture every received source root, including closed/inert views. Painting
@@ -1418,7 +1417,7 @@ receiveProviderEvent :: ConversationState -> Desktop -> ProviderIdentity -> AH.D
 receiveProviderEvent runtime@(ConversationState _ ref _ agents) d owner event=do
   s<-readIORef ref
   if connectionIdentity s/=Just owner then pure d else case event of
-    AH.ProviderClosed | Just (StartingClient (Just _) _)<-promptPreparation s->
+    AH.ProviderClosed | Just (StartingClient (Just _) _ _)<-promptPreparation s->
       -- The worker can still report an actionable startup error. A
       -- driver returned after this notification cannot be adopted.
       pure d
@@ -1432,10 +1431,10 @@ receiveProviderEvent runtime@(ConversationState _ ref _ agents) d owner event=do
          queuedQueries=childQueries (queuedQueries retired),
          ownedTerminals=S.empty,terminalWaiters=M.empty})
       pure updated {status="Agent disconnected.",agentSteering=False}
-    _ | Just (StartingClient (Just attempt) _)<-promptPreparation s->do
+    _ | Just (StartingClient _ metadata _)<-promptPreparation s->do
       case event of
-        AH.ProviderCapabilities caps->modifyIORef' (attemptMetadata attempt) $ \(StartupMetadata _ usage)->StartupMetadata (Just caps) usage
-        AH.ProviderUsage used size->modifyIORef' (attemptMetadata attempt) $ \(StartupMetadata caps _)->StartupMetadata caps (Just (used,size))
+        AH.ProviderCapabilities caps->modifyIORef' metadata $ \(StartupMetadata _ usage)->StartupMetadata (Just caps) usage
+        AH.ProviderUsage used size->modifyIORef' metadata $ \(StartupMetadata caps _)->StartupMetadata caps (Just (used,size))
         _->pure ()
       pure d
     AH.ProviderCapabilities caps->do
@@ -1645,7 +1644,7 @@ retireRequests ref = mask $ \restore -> do
       keepQuery _=True
       keepDrafts=s {queuedQueries=filter keepQuery (queuedQueries s)}
       retired=case promptPreparation s of
-        Just (StartingClient (Just attempt) _)->keepDrafts
+        Just (StartingClient (Just attempt) _ _)->keepDrafts
           {provider=attemptPreviousLaunch attempt,providerName=attemptPreviousName attempt,
            providerSavedName=attemptPreviousSavedName attempt,connectionIdentity=Nothing,
            transcript=attemptPreviousTranscript attempt,lastMessageAt=attemptPreviousTimestamp attempt}
