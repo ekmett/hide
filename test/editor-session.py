@@ -3,10 +3,11 @@
 # SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0
 """Check persistent local sessions across browser and terminal frontends.
 
-Usage: python3 test/editor-session.py /absolute/path/to/hide [--help-search-only]
+Usage: python3 test/editor-session.py /absolute/path/to/hide [--help-search-only | --agents-privacy-only]
 Requires a POSIX pseudo-terminal and an executable built with browser support.
 Only sessions created for this test's temporary files are closed.
 """
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -68,10 +69,10 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
                 except (OSError, ValueError):
                     pass
 
-    def web(arguments):
+    def web(arguments, *, process_env=env, cwd=None):
         log = tempfile.TemporaryFile(mode='w+')
         logs.append(log)
-        process = subprocess.Popen([binary, '--web', *arguments], env=env,
+        process = subprocess.Popen([binary, '--web', *arguments], env=process_env, cwd=cwd,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
         processes.append(process)
         def address():
@@ -107,11 +108,9 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         sessions.add(found.group(1))
         return found.group(1)
 
-    def inspect_live_editor(ws, display):
-        discover()
-        ident = next(ident for ident in sessions
-                     if str(source) in json.loads((catalog / (ident + '.json')).read_text())['sessionArguments'])
-        bridge = subprocess.Popen([binary, '--mcp-editor', ident], env=env,
+    @contextmanager
+    def editor_tools(ident, *, process_env=env):
+        bridge = subprocess.Popen([binary, '--mcp-editor', ident], env=process_env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, bufsize=1)
         def rpc(serial, method, params):
@@ -131,6 +130,22 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
             assert 'tools' in initialized['capabilities'], initialized
             bridge.stdin.write(json.dumps(dict(jsonrpc='2.0', method='notifications/initialized')) + '\n')
             bridge.stdin.flush()
+            yield rpc, tool
+        finally:
+            bridge.stdin.close()
+            try:
+                bridge.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                bridge.terminate()
+                bridge.wait(timeout=10)
+            bridge.stdout.close()
+            bridge.stderr.close()
+
+    def inspect_live_editor(ws, display):
+        discover()
+        ident = next(ident for ident in sessions
+                     if str(source) in json.loads((catalog / (ident + '.json')).read_text())['sessionArguments'])
+        with editor_tools(ident) as (rpc, tool):
             names = {item['name'] for item in rpc(2, 'tools/list', {})['tools']}
             assert {'list_windows', 'list_buffers', 'read_buffer', 'read_selection'} <= names, names
             buffers = tool(3, 'list_buffers')['buffers']
@@ -144,15 +159,6 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
             assert tool(6, 'read_buffer', arguments)['text'] == 'persistent unsaved λ+'
             event(ws, display, 4, type='command', command='hide.edit.undo')
             assert tool(7, 'read_buffer', arguments)['text'] == 'persistent unsaved λ'
-        finally:
-            bridge.stdin.close()
-            try:
-                bridge.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                bridge.terminate()
-                bridge.wait(timeout=10)
-            bridge.stdout.close()
-            bridge.stderr.close()
 
     def terminal(ident, *, choose=False, prefix=None, typed=b'!'):
         master, slave = pty.openpty()
@@ -313,6 +319,26 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         print('Live dialog search remap, removed old chord and action-specific projection passed')
         print('Live macOS-profile clipboard remaps, removed accelerator, and worker reload across browser transport passed')
 
+    def open_contributed_menu(display, send, mnemonic, title, name):
+        def nodes():
+            return (display.meta.get('semanticMenu') or {}).get('nodes', [])
+
+        def current():
+            return next((node['id'] for node in nodes() if node['current']), None)
+
+        send(type='key', key=mnemonic, mods=['alt'])
+        display.wait_frame(lambda: any(node['role'] == 'menu' and node['name'] == title for node in nodes()))
+        item = next(node for node in nodes() if node['name'] == name)
+        assert item['enabled'], name
+        for _ in nodes():
+            previous = current()
+            if previous == item['id']:
+                break
+            send(type='key', key='ArrowDown')
+            display.wait_frame(lambda: current() != previous)
+        assert current() == item['id'], name
+        send(type='key', key='Enter')
+
     def help_search(streamer=False):
         original = source.read_bytes()
         before = sessions.copy()
@@ -346,17 +372,11 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         def selection():
             return (excerpt().get('help') or {}).get('selectedLink')
 
-        def menu_items():
-            return (display.meta.get('semanticMenu') or {}).get('nodes', [])
-
         def modal():
             return display.meta.get('semanticDialog') or {}
 
         def focused_control():
             return next((node['name'] for node in modal().get('nodes', []) if node['focused']), None)
-
-        def current_item():
-            return next((node['id'] for node in menu_items() if node['current']), None)
 
         send(type='frontend', mode=3, mac=False)
         send(type='key', key='F1')
@@ -365,19 +385,7 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         display.wait_frame(lambda: selection() == 'Install hide')
         contents_selection = selection()
 
-        send(type='key', key='h', mods=['alt'])
-        display.wait_frame(lambda: any(node['role'] == 'menu' and node['name'] == 'Help'
-                                       for node in menu_items()))
-        search_node = next(node for node in menu_items() if node['name'] == 'Search documentation…')
-        assert search_node['enabled'], search_node
-        for _ in menu_items():
-            previous = current_item()
-            if previous == search_node['id']:
-                break
-            send(type='key', key='ArrowDown')
-            display.wait_frame(lambda: current_item() != previous)
-        assert current_item() == search_node['id'], menu_items()
-        send(type='key', key='Enter')
+        open_contributed_menu(display, send, 'h', 'Help', 'Search documentation…')
         if streamer:
             display.wait_frame(lambda: modal().get('present') is True)
             assert modal()['nodes'] == [] and not excerpt().get('present')
@@ -430,6 +438,112 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         else:
             print('Live browser Help search exposes dialog focus, opens the guide, and restores selections with Back')
 
+    def agents_privacy(streamer=False):
+        home = root / 'agents-fixture'
+        config = home / 'config' / 'thc-edit'
+        config.mkdir(parents=True, exist_ok=True)
+        settings = config / 'agents.json'
+        profile = 'fixture-' + secrets.token_hex(4)
+        argument = 'argument-' + secrets.token_hex(6)
+        environment = 'environment-' + secrets.token_hex(6)
+        executable = str(home / 'no-provider-executable')
+        settings.write_text(json.dumps(dict(selected=profile, launches={profile: dict(
+            executable=executable, arguments=[argument], environment={'FIXTURE_SETTING': environment})})))
+        settings.chmod(0o600)
+        saved_settings = settings.read_bytes()
+        runtime = home / 'runtime'
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        process_env = dict(env, HOME=str(home), XDG_CONFIG_HOME=str(home / 'config'),
+                           XDG_CACHE_HOME=str(home / 'cache'), XDG_STATE_HOME=str(home / 'state'),
+                           XDG_RUNTIME_DIR=str(runtime))
+        before = sessions.copy()
+        process, ws, display = web(['--streamer' if streamer else '--no-streamer', str(source)],
+                                   process_env=process_env, cwd=home)
+        ident, = sessions - before
+        serial = 0
+        private = (profile, argument, environment, 'FIXTURE_SETTING', 'no-provider-executable')
+        if streamer:
+            read_packet = display.read
+
+            def read_without_config():
+                packet = read_packet()
+                dialog = packet.get('semanticDialog') or {}
+                if dialog.get('present'):
+                    assert dialog['nodes'] == [], 'Private Agents dialog in Streamer mode'
+                safe_text = json.dumps(packet) + display_text(display)
+                assert not any(token in safe_text for token in private), 'Streamer packet contained launch settings'
+                return packet
+
+            display.read = read_without_config
+
+        def send(**fields):
+            nonlocal serial
+            serial += 1
+            event(ws, display, serial, **fields)
+
+        def modal():
+            return display.meta.get('semanticDialog') or {}
+
+        def nodes():
+            return modal().get('nodes', [])
+
+        def selected_option():
+            return next((node['name'] for node in nodes() if node['role'] == 'option' and node['selected']), None)
+
+        def open_agents():
+            open_contributed_menu(display, send, 'o', 'Options', 'Agents…')
+            display.wait_frame(lambda: modal().get('present') is True)
+
+        def choose(label):
+            for _ in nodes():
+                previous = selected_option()
+                if previous == label:
+                    break
+                send(type='key', key='ArrowUp')
+                display.wait_frame(lambda: selected_option() != previous)
+            assert selected_option() == label, 'Could not select the named launch action'
+            send(type='key', key='Enter')
+
+        def close_dialog():
+            send(type='key', key='Escape')
+            display.wait_frame(lambda: modal().get('present') is False and not nodes())
+
+        send(type='frontend', mode=3, mac=False)
+        open_agents()
+        if streamer:
+            assert nodes() == [] and not (display.meta.get('semanticSource') or {}).get('present')
+            close_dialog()
+        else:
+            assert nodes()[0]['name'] == 'Agents'
+            assert any(node['role'] == 'listbox' and node['focused'] and profile in node['name']
+                       for node in nodes()), 'Owner did not receive the chooser caption'
+            assert selected_option() == 'Use ' + profile
+            choose('Add launch…')
+            display.wait_frame(lambda: any(node['role'] == 'dialog' and node['name'] == 'Add agent launch'
+                                           for node in nodes()))
+            fields = {node['name']: node['value'] for node in nodes() if node['role'] == 'textbox'}
+            assert fields == {'Name': '', 'Executable': '', 'Arguments (JSON array)': '[]',
+                              'Environment (JSON object)': '{}'}, 'Add inherited saved launch settings'
+            close_dialog()
+            open_agents()
+            choose('Edit current launch…')
+            display.wait_frame(lambda: any(node['role'] == 'dialog' and node['name'] == 'Agent launch'
+                                           for node in nodes()))
+            fields = {node['name']: node['value'] for node in nodes() if node['role'] == 'textbox'}
+            assert argument in fields['Arguments (JSON array)'] and environment in fields['Environment (JSON object)']
+            with editor_tools(ident, process_env=process_env) as (_, tool):
+                guest = tool(2, 'editor_screen')
+            assert guest['semanticDialog']['present'] and guest['semanticDialog']['nodes'] == []
+            assert all(token not in json.dumps(guest) for token in private), 'Guest capture contained launch settings'
+            close_dialog()
+        assert settings.read_bytes() == saved_settings and not pathlib.Path(executable).exists()
+        send(type='command', command='hide.app.quit')
+        display.until('closed')
+        assert process.wait(timeout=10) == 0
+        wait_for(lambda: not (catalog / (ident + '.json')).exists())
+        sessions.remove(ident)
+        print('Live browser Agents privacy passed in ' + ('Streamer mode' if streamer else 'owner and guest views'))
+
     def wordstar_keys():
         target=root/'WordStar.hs'
         target.write_text('wordstar original\n')
@@ -450,10 +564,16 @@ with tempfile.TemporaryDirectory(prefix='hide-session-') as directory:
         print('Live WordStar named Save remap and removed F2 accelerator passed')
 
     try:
+        if sys.argv[2:] == ['--agents-privacy-only']:
+            agents_privacy()
+            agents_privacy(streamer=True)
+            sys.exit(0)
         help_search()
         help_search(streamer=True)
         if sys.argv[2:] == ['--help-search-only']:
             sys.exit(0)
+        agents_privacy()
+        agents_privacy(streamer=True)
         wordstar_keys()
         (root/'thc.toml').write_text('[editor.keybindings.macos.source]\n"hide.edit.copy" = ["Cmd+Shift+J"]\n"hide.edit.paste" = ["Cmd+Shift+K"]\n"hide.source.copy-location" = ["Cmd+Alt+Shift+U"]\n[editor.keybindings.macos.dialog]\n"hide.search.replace" = ["Cmd+Shift+Y"]\n')
         process, ws, display = web([str(source)])
