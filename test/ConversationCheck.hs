@@ -8,7 +8,7 @@
 -- Stability   : experimental
 -- Portability : CPP, OverloadedStrings
 
-module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, namedLaunchChecks, launchCatalogueChecks, agentDirectoryChecks, disconnectedQueueChecks, withConversationMenusFixture, humanMenuAction) where
+module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, resumePersistenceChecks, namedLaunchChecks, launchCatalogueChecks, agentDirectoryChecks, disconnectedQueueChecks, withConversationMenusFixture, humanMenuAction) where
 import AgentHubCheck (completedTurn,emptyTurnResult)
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Provider as Provider
@@ -40,7 +40,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync,wait,cancel,poll)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryReadMVar)
 import qualified Control.Concurrent.STM as STM
-import Control.Exception (bracket, evaluate)
+import Control.Exception (IOException, bracket, evaluate, finally, try)
 import Control.DeepSeq (force)
 import Control.Monad (unless, when, forM_, foldM, void)
 import Data.Aeson hiding (Number)
@@ -964,7 +964,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
           (\d->not (agentReplying d) && primarySource d/=originalSource && not (hasOld d)) loading
         keptSuccess<-sameDraftRoot drafted resumed
         check "successful resume replaces the transcript and retains the unsent draft" (not (hasOld resumed) && keptSuccess)
-        resumeRecord<-decodeStrict' <$> BS.readFile (root </> "config" </> "thc-edit" </> "agent-session.json")
+        resumeRecord<-awaitResumeRecord (root </> "config" </> "thc-edit" </> "agent-session.json") "success"
         check "successful resume persists the adopted session"
           ((resumeRecord >>= field "sessionId")==Just ("success"::T.Text))
         adoptedItems<-checkpoint resumed
@@ -1079,9 +1079,88 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         replacedItems<-checkpoint replaced
         check "successful New clears the prior transcript and keeps the private draft"
           . (null replacedItems &&) =<< sameDraftRoot drafted replaced
-        freshRecord<-decodeStrict' <$> BS.readFile resumePath
+        freshRecord<-awaitResumeRecord resumePath "original"
         check "successful New updates the saved provider session"
           ((freshRecord >>= field "sessionId")==Just ("original"::T.Text))
+  where
+    scoped name value action=bracket (lookupEnv name <* put value) put (const action)
+      where put=maybe (unsetEnv name) (setEnv name)
+
+awaitResumeRecord :: FilePath -> T.Text -> IO (Maybe Value)
+awaitResumeRecord path expected=timeout 5000000 loop >>= maybe (error "Resume record was not saved") pure
+  where
+    loop=do
+      loaded<-try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+      let record=either (const Nothing) decodeStrict' loaded
+      if (record >>= field "sessionId")==Just expected then pure record else threadDelay 1000 >> loop
+
+resumePersistenceChecks :: IO ()
+resumePersistenceChecks=bracket temporary removePathForcibly $ \root->
+  scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
+  scoped "XDG_DATA_HOME" (Just (root </> "data")) $
+  scoped "THC_EDIT_SESSION" Nothing $
+  C.withConsoles $ \consoles->do
+    firstSave<-newEmptyMVar
+    newestSave<-newEmptyMVar
+    releaseFirst<-newEmptyMVar
+    releaseNewest<-newEmptyMVar
+    exiting<-newEmptyMVar
+    attempts<-newIORef []
+    let caps=AH.Capabilities False False False []
+        acquire _ _ _ _ _ _ request _=pure $ case AH.startResume request of
+          Just "failed"->Left "Fixture startup refused."
+          requested->Right (AH.AgentDriver root (fromMaybe "first" requested) caps
+            (const (pure (Right caps))) (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult)))
+            (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering")))
+        persistResume path launch cwd ident=do
+          modifyIORef' attempts (++[ident])
+          case ident of
+            "first"->putMVar firstSave () >> takeMVar releaseFirst >> pure (Left "Outdated write failure.")
+            "latest"->do
+              putMVar newestSave path
+              takeMVar releaseNewest
+              persistPrivateSettings path (object ["sessionId" .= ident,"cwd" .= cwd,
+                "provider" .= object ["executable" .= Provider.executable launch]])
+            _->pure (Left "Unexpected queued record.")
+        await label io=timeout 5000000 io >>= maybe (error label) pure
+        waitFor runtime predicate d=do
+          next<-Conversation.tickConversation runtime d
+          if predicate next then pure next else threadDelay 1000 >> waitFor runtime predicate next
+        activate runtime command sid d=do
+          pending<-sessionMenuAction runtime command sid d
+          await "conversation adoption should continue while a resume write is blocked" $
+            waitFor runtime (\desktop->not (agentReplying desktop) && status desktop=="Conversation ready.") pending
+        releaseGates=void (tryPutMVar releaseFirst ()) >> void (tryPutMVar releaseNewest ())
+        run=Conversation.withConversationResumeWriter persistResume Nothing (Just acquire)
+          (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
+            first<-activate runtime AgentNew Nothing (initialDesktop (80,25))
+            await "first write reached the gate" (takeMVar firstSave)
+            second<-activate runtime AgentResume (Just "queued") first
+            latest<-activate runtime AgentResume (Just "latest") second
+            captured<-captureConversationSession runtime latest >>= either (error . T.unpack) pure
+            check "Resume uses the latest adopted ID while its sidecar is still pending"
+              (Session.conversationResumeId captured=="latest")
+            failed<-sessionMenuAction runtime AgentResume (Just "failed") latest
+            rolledBack<-await "failed resume rolls back while persistence is blocked" $
+              waitFor runtime (maybe False ((=="Cannot start agent") . dialogTitle) . dialog) failed
+            kept<-captureConversationSession runtime rolledBack >>= either (error . T.unpack) pure
+            check "failed startup leaves the latest adopted ID intact" (Session.conversationResumeId kept=="latest")
+            putMVar releaseFirst ()
+            path<-await "latest write reached its gate" (takeMVar newestSave)
+            noticed<-Conversation.tickConversation runtime rolledBack
+            check "failure of an older write does not replace the current status"
+              (not ("Outdated write failure" `T.isInfixOf` status noticed))
+            putMVar exiting path
+    withAsync run $ \worker->flip finally releaseGates $ do
+      -- The final save remains gated until the scoped runtime is on its way out.
+      -- Releasing it lets normal shutdown finish and makes the sidecar readable.
+      path<-await "latest save is queued for shutdown" (takeMVar exiting)
+      putMVar releaseNewest ()
+      await "shutdown drained the latest resume record" (wait worker)
+      check "only the in-flight record and latest adopted record reach persistence" . (==["first","latest"]) =<< readIORef attempts
+      saved<-decodeStrict' <$> BS.readFile path
+      check "normal shutdown leaves the latest adopted record on disk"
+        ((saved >>= field "sessionId")==Just ("latest"::T.Text))
   where
     scoped name value action=bracket (lookupEnv name <* put value) put (const action)
       where put=maybe (unsetEnv name) (setEnv name)
@@ -2876,8 +2955,8 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
         (serial,Just _)->serial==copySerial
         _->False) copyRequested
       check "copy retains raw Markdown" ("**bold text**" `T.isInfixOf` clipboard copied)
-      savedSession<-BS.readFile (settings </> "agent-session.json")
-      check "session ID persisted" ((decodeStrict' savedSession >>= field "sessionId")==Just ("fixture-session"::T.Text))
+      savedSession<-awaitResumeRecord (settings </> "agent-session.json") "fixture-session"
+      check "session ID persisted" ((savedSession >>= field "sessionId")==Just ("fixture-session"::T.Text))
       permission<-prompt runtime "permission" copied >>= modal runtime
       check "permission is not answered before user choice" . (==Nothing) =<< response "permission-1"
       reviewed<-actDialog runtime 1 permission >>= tickConversation runtime
@@ -3208,7 +3287,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
       configured<-configure runtime ("yes"::T.Text) desktop {sideTree=fmap (\tree->tree {treeRoot=providerRoot}) (sideTree desktop)}
       _<-send runtime "load" ["0",providerId] configured >>= connectionState runtime True "per-editor resume record"
       sidecar<-(++".agent.json") <$> checkpointPath ident
-      saved<-decodeStrict' <$> BS.readFile sidecar
+      saved<-awaitResumeRecord sidecar providerId
       check "provider resume record is saved beside its editor checkpoint"
         ((saved >>= field "sessionId")==Just providerId && (saved >>= field "cwd")==Just providerRoot)
     C.withConsoles $ \consoles -> withConversation (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles $ \runtime -> do

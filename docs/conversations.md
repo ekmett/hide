@@ -273,7 +273,9 @@ across native windows, the browser, terminals and SSH.
 
 **Tools > New conversation** (**Ctrl+Shift+N**, or **⇧⌘N** on macOS)
 starts a fresh primary conversation directly, including from a child view. **Tools > Resume session**
-accepts a saved provider session ID; the latest ID is saved across editor restarts.
+accepts a saved provider session ID. An opened session is available to Resume
+immediately. The editor saves the latest ID in the background and finishes the
+save during a normal shutdown.
 These menu actions manage the provider's conversation, independently of the
 editor session selected by `--resume`.
 Resumption uses capabilities advertised by the provider. When a provider loads

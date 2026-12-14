@@ -20,7 +20,7 @@
 -- Shared consoles are injected; retirement closes only ACP-owned terminal IDs.
 -- Tool initiation returns a desktop plus a continuation, so questions wait outside the
 -- desktop lock while the rest of the session continues.
-module Hide.Conversation (ConversationState, conversationAgents, captureAgentSettings, captureConversationSession, captureConversationOperation, captureConversationChoices, captureConversationAdvice, adoptConversationAdvice, withConversationAt, withGuardedConversationAt, QuestionCaller, captureQuestionCaller, questionServices, applyQuestion, withConversation, conversationEffects, tickConversation, conversationBodyRequests, adoptConversationBodies, renderReply, pauseLabel, renderTimestamp) where
+module Hide.Conversation (ConversationState, conversationAgents, captureAgentSettings, captureConversationSession, captureConversationOperation, captureConversationChoices, captureConversationAdvice, adoptConversationAdvice, withConversationAt, withGuardedConversationAt, withConversationResumeWriter, QuestionCaller, captureQuestionCaller, questionServices, applyQuestion, withConversation, conversationEffects, tickConversation, conversationBodyRequests, adoptConversationBodies, renderReply, pauseLabel, renderTimestamp) where
 
 import Hide.Sidebar
 import Hide.ConversationBody
@@ -37,6 +37,7 @@ import System.Environment (getExecutablePath)
 import Hide.Session (SessionRecord(..))
 import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, poll, wait)
 import Control.Concurrent.STM (atomically)
+import qualified Control.Concurrent.STM as STM
 import qualified Hide.Plugin.Menu as Plugin
 import Control.Concurrent.MVar (MVar, tryPutMVar, isEmptyMVar, newMVar, withMVar, modifyMVar_)
 import Control.Monad (foldM, filterM, forM, forM_, void, when, unless)
@@ -278,7 +279,7 @@ data State = State
   , terminalWaiters :: M.Map Text [(Maybe WardenReceipt,MVar (Either Text Int))]
   , terminalPoll :: Maybe (Async [(Text,Either Text (BS.ByteString,Bool,Maybe Int))])
   , lastMessageAt :: Maybe UTCTime
-  , lastSession :: Maybe (ProviderLaunch,FilePath,Text)
+  , lastSession :: Maybe ResumeRecord
   , waitingQuestion :: Maybe QuestionTicket, questionResults :: M.Map Int QuestionResult, questionsClosed :: Bool, lastQuestion :: Maybe Int, lastQuestionInteraction :: Maybe (StableName ChatQuestion)
   , deliveredContext :: Maybe Value
   , agentCapabilities :: AH.Capabilities
@@ -294,10 +295,63 @@ data State = State
   , conversationEditors :: IORef (M.Map Text ConversationEditor)
   , bodyScope :: !W.WindowScope, loadingBody :: !W.PreparedWindow
   , settingsCommands :: !(Command.Registry SettingsCapture, Command.Command SettingsCapture () Settings.SettingsSnapshot)
-  , resumeRecordPath :: FilePath
+  , resumeWriter :: !ResumeWriter
   }
 -- | Provider/transcript ownership with injected session consoles.
 data ConversationState = ConversationState FilePath (IORef State) C.Consoles AR.AgentRuntime
+
+type ResumeRecord = (ProviderLaunch,FilePath,Text)
+
+data ResumeSaves = ResumeSaves
+  { resumeSavesClosed :: !Bool
+  , resumeSaveSerial :: !Integer
+  , resumeSavePending :: !(Maybe ResumeRecord)
+  , resumeSaveError :: !(Maybe Text)
+  }
+
+type ResumeWriter = STM.TVar ResumeSaves
+
+-- One write may be active and the newest adopted record may be waiting.
+-- Admitting a newer record also expires any feedback from older writes.
+withResumeWriter :: (ResumeRecord -> IO (Either Text ())) -> (ResumeWriter -> IO a) -> IO a
+withResumeWriter save action=do
+  writer<-STM.newTVarIO (ResumeSaves False 0 Nothing Nothing)
+  let work=do
+        next<-atomically $ do
+          state<-STM.readTVar writer
+          case resumeSavePending state of
+            Just record->do
+              STM.writeTVar writer state {resumeSavePending=Nothing}
+              pure (Just (resumeSaveSerial state,record))
+            Nothing | resumeSavesClosed state->pure Nothing
+            Nothing->STM.retry
+        forM_ next $ \(serial,record)->do
+          attempted<-try (save record) :: IO (Either IOException (Either Text ()))
+          case either (const (Left "Private settings are unavailable.")) id attempted of
+            Left err->atomically $ STM.modifyTVar' writer $ \state->
+              if resumeSaveSerial state==serial then state {resumeSaveError=Just err} else state
+            Right ()->pure ()
+          work
+      finish worker=do
+        atomically $ STM.modifyTVar' writer (\state->state {resumeSavesClosed=True})
+        wait worker
+  bracket (asyncWithUnmask (\unmask->unmask work)) finish (const (action writer))
+
+saveResumeRecord :: ResumeWriter -> ResumeRecord -> IO ()
+saveResumeRecord writer record=atomically $ STM.modifyTVar' writer $ \state->state
+  {resumeSaveSerial=resumeSaveSerial state+1,resumeSavePending=Just record,resumeSaveError=Nothing}
+
+pollResumeSave :: ResumeWriter -> Desktop -> IO Desktop
+pollResumeSave writer d=do
+  state<-STM.readTVarIO writer
+  case resumeSaveError state of
+    Nothing->pure d
+    Just _->do
+      notice<-atomically $ do
+        latest<-STM.readTVar writer
+        STM.writeTVar writer latest {resumeSaveError=Nothing}
+        pure (resumeSaveError latest)
+      pure (maybe d (\err->d {status="Session opened; could not save ID: "<>err}) notice)
 
 conversationAgents :: ConversationState -> AR.AgentRuntime
 conversationAgents (ConversationState _ _ _ agents)=agents
@@ -312,7 +366,10 @@ withConversationAt=withGuardedConversationAt Nothing
 -- | Scope native ACP admission through the optional session Warden. Judgment
 -- runs only on request workers; absent runtime preserves ordinary admission.
 withGuardedConversationAt :: Maybe WardenRuntime -> Maybe StartAgentProvider -> Maybe ConversationPresenter -> Maybe (InputDeclaration PrimaryInputServices) -> Maybe (InputDeclaration ChildInputServices) -> C.Consoles -> FilePath -> (ConversationState -> IO a) -> IO a
-withGuardedConversationAt warden factory presenter primary child consoles root action = W.withWindowScope $ \scope->Command.withRegistry $ \registry->Command.withRegistry $ \childRegistry->Command.withRegistry $ \settingsRegistry->do
+withGuardedConversationAt=withConversationResumeWriter persistAgentResumeRecord
+
+withConversationResumeWriter :: (FilePath -> ProviderLaunch -> FilePath -> Text -> IO (Either Text ())) -> Maybe WardenRuntime -> Maybe StartAgentProvider -> Maybe ConversationPresenter -> Maybe (InputDeclaration PrimaryInputServices) -> Maybe (InputDeclaration ChildInputServices) -> C.Consoles -> FilePath -> (ConversationState -> IO a) -> IO a
+withConversationResumeWriter persistResume warden factory presenter primary child consoles root action = W.withWindowScope $ \scope->Command.withRegistry $ \registry->Command.withRegistry $ \childRegistry->Command.withRegistry $ \settingsRegistry->do
   settingsRead<-Command.registerCommand settingsRegistry (Command.CommandDef "hide.agent-settings.read" "Read public conversation settings"
     (Command.Codec Null (const (Right ())) (const Null))
     (Command.Codec Null (const (Left "Host-captured settings only.")) toJSON)
@@ -332,22 +389,23 @@ withGuardedConversationAt warden factory presenter primary child consoles root a
       savedName=either (const Nothing) (Just . selectedLaunchName) catalogue
   resumePath<-conversationSessionPath directory
   remembered<-readAgentResumeRecord resumePath
-  editors<-newIORef M.empty
-  identity<-newUnique
-  ref<-newIORef State
-    { conversationWarden=warden,sessionIdentity=identity,provider=launch,providerName=savedName,providerSavedName=savedName,providerCatalogue=catalogue,providerRetry=Nothing,connection=Nothing,connectionIdentity=Nothing,providerFactory=factory,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,project=root
-    , pending=M.empty,queuedPrompt=Nothing,transcript=Transcript.emptyPrimaryTranscript,nextRecord=0,retainedPrimaryBody=Nothing,reads=M.empty
-    , approvals=[],presented=Nothing,deferredApproval=False,nextApproval=1,queuedQueries=[]
-    , ownedTerminals=S.empty,terminalWaiters=M.empty,terminalPoll=Nothing,lastMessageAt=Nothing
-    , lastSession=remembered,waitingQuestion=Nothing,questionResults=M.empty,questionsClosed=False,lastQuestion=Nothing,lastQuestionInteraction=Nothing
-    , deliveredContext=Nothing,fileCaptures=[],retiringRequests=[],promptPreparation=Nothing,settingsCommands=(settingsRegistry,settingsRead),resumeRecordPath=resumePath
-    , conversationPresenter=preparedPresenter,agentCapabilities=AH.Capabilities False False False [],lastAgentSync=Nothing,childRecords=M.empty,childCancels=M.empty,agentControls=M.empty,toolExpansions=S.empty,primaryInput=registeredPrimaryInput,childInput=registeredChildInput,conversationEditors=editors,bodyScope=scope,loadingBody=loading }
-  AR.withAgentRuntime factory root ((\state -> (provider state,providerProblem state)) <$> readIORef ref) $ \agents ->
-    bracket (pure (ConversationState directory ref consoles agents)) closeConversation $ \runtime->do
-      -- Publish the acquired initial owner before any menu can capture its
-      -- configuration receipt; the first tick must not replace a placeholder.
-      syncConversationAgent runtime
-      action runtime
+  withResumeWriter (\(providerLaunch,cwd,sid)->persistResume resumePath providerLaunch cwd sid) $ \writer->do
+    editors<-newIORef M.empty
+    identity<-newUnique
+    ref<-newIORef State
+      { conversationWarden=warden,sessionIdentity=identity,provider=launch,providerName=savedName,providerSavedName=savedName,providerCatalogue=catalogue,providerRetry=Nothing,connection=Nothing,connectionIdentity=Nothing,providerFactory=factory,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,project=root
+      , pending=M.empty,queuedPrompt=Nothing,transcript=Transcript.emptyPrimaryTranscript,nextRecord=0,retainedPrimaryBody=Nothing,reads=M.empty
+      , approvals=[],presented=Nothing,deferredApproval=False,nextApproval=1,queuedQueries=[]
+      , ownedTerminals=S.empty,terminalWaiters=M.empty,terminalPoll=Nothing,lastMessageAt=Nothing
+      , lastSession=remembered,waitingQuestion=Nothing,questionResults=M.empty,questionsClosed=False,lastQuestion=Nothing,lastQuestionInteraction=Nothing
+      , deliveredContext=Nothing,fileCaptures=[],retiringRequests=[],promptPreparation=Nothing,settingsCommands=(settingsRegistry,settingsRead),resumeWriter=writer
+      , conversationPresenter=preparedPresenter,agentCapabilities=AH.Capabilities False False False [],lastAgentSync=Nothing,childRecords=M.empty,childCancels=M.empty,agentControls=M.empty,toolExpansions=S.empty,primaryInput=registeredPrimaryInput,childInput=registeredChildInput,conversationEditors=editors,bodyScope=scope,loadingBody=loading }
+    AR.withAgentRuntime factory root ((\state -> (provider state,providerProblem state)) <$> readIORef ref) $ \agents ->
+      bracket (pure (ConversationState directory ref consoles agents)) closeConversation $ \runtime->do
+        -- Publish the acquired initial owner before any menu can capture its
+        -- configuration receipt; the first tick must not replace a placeholder.
+        syncConversationAgent runtime
+        action runtime
 
 -- Provider configuration remains global, but a recovered editor must resume
 -- its own conversation. Standalone/legacy callers retain their existing file.
@@ -1037,13 +1095,15 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
                 Just _->"Agent disconnected while resuming the session."
                 Nothing->"Agent disconnected while opening a new session."
           if closed then sessionAttemptFailed runtime disconnected d else do
-            writeIORef ref adopted {connection=Just driver,session=Just sid,project=root,promptPreparation=Nothing,
-              retainedPrimaryBody=Nothing,deliveredContext=Nothing,agentCapabilities=caps,lastAgentSync=Nothing,
-              lastSession=Just (provider s,root,sid)}
-            saved<-persistAgentResumeRecord (resumeRecordPath s) (provider s) root sid
+            let record=(provider s,root,sid)
+            mask_ $ do
+              writeIORef ref adopted {connection=Just driver,session=Just sid,project=root,promptPreparation=Nothing,
+                retainedPrimaryBody=Nothing,deliveredContext=Nothing,agentCapabilities=caps,lastAgentSync=Nothing,
+                lastSession=Just record}
+              saveResumeRecord (resumeWriter s) record
             syncConversationAgent runtime
             sendQueued runtime d {agentSettings=publicAgentSettings caps,agentSteering=False,
-              status=either ("Session opened; could not save ID: "<>) (const "Conversation ready.") saved}
+              status="Conversation ready."}
     Just (ContextPrompt steering text control worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
       Just result->do
@@ -1245,8 +1305,9 @@ tickConversation runtime@(ConversationState _ ref _ _) original = do
   received<-adoptProviderTurn runtime terminal d
   captured<-pollFileCaptures runtime received
   childPrepared<-pollQueuedChildEditor runtime captured
-  updated<-pollPromptPreparation runtime childPrepared
+  prepared<-pollPromptPreparation runtime childPrepared
   afterEvents<-readIORef ref
+  updated<-pollResumeSave (resumeWriter afterEvents) prepared
   advanced<-case break ((=="").queryTarget) (queuedQueries afterEvents) of
     (_,EditorQuery{}:_) -> pure updated
     (before,query:rest) | not (primaryBusy afterEvents), not (isNothing (connection afterEvents)), session afterEvents/=Nothing -> do
