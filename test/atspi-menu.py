@@ -10,17 +10,17 @@ import time
 import gi
 
 gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi
+from gi.repository import Atspi, GLib
 
 
-def await_value(label, predicate):
+def await_value(label, predicate, diagnostics=None):
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         result = predicate()
         if result:
             return result
         time.sleep(.02)
-    raise AssertionError(label)
+    raise AssertionError(label if diagnostics is None else f"{label}. {diagnostics()}")
 
 
 def roots():
@@ -41,6 +41,27 @@ def children(node):
 
 def defunct(node):
     return node.get_state_set().contains(Atspi.StateType.DEFUNCT)
+
+
+def help_diagnostics(root, retained=None):
+    def properties(node):
+        try:
+            return {
+                "role": node.get_role_name(),
+                "name": node.get_name(),
+                "description": node.get_description(),
+                "interfaces": node.get_interfaces(),
+                "defunct": defunct(node),
+            }
+        except GLib.Error as error:
+            return {"error": str(error)}
+
+    try:
+        observed = [properties(node) for node in children(root)]
+    except GLib.Error as error:
+        observed = str(error)
+    previous = properties(retained) if retained is not None else None
+    return f"Window {properties(root)!r}, children {observed!r}, retained {previous!r}"
 
 
 def receipt(host):
@@ -101,15 +122,21 @@ try:
     command("HELP")
     help_text = "Help λ\nInstall hide\nKeyboard controls"
     excerpt = await_value("Help excerpt discovery", lambda: next(
-        (node for node in children(root) if node.get_name() == help_text), None))
-    assert "Selected link: Install hide" in excerpt.get_description()
+        (node for node in children(root)
+         if node.get_role() == Atspi.Role.LABEL and node.get_name() == help_text), None),
+         lambda: help_diagnostics(root))
+    assert "Selected link: Install hide" in excerpt.get_description(), help_diagnostics(root, excerpt)
+    assert not excerpt.get_state_set().contains(Atspi.StateType.EDITABLE), help_diagnostics(root, excerpt)
     action = excerpt.get_action_iface()
     assert action is None or action.get_n_actions() == 0
     command("HELP NEXT")
     await_value("selected Help link updates the live excerpt", lambda:
-                "Selected link: Keyboard controls" in excerpt.get_description())
+                "Selected link: Keyboard controls" in excerpt.get_description(),
+                lambda: help_diagnostics(root, excerpt))
+    assert excerpt.get_name() == help_text, help_diagnostics(root, excerpt)
     command("OPEN")
-    await_value("opening a menu retires the Help excerpt", lambda: defunct(excerpt))
+    await_value("opening a menu retires the Help excerpt", lambda: defunct(excerpt),
+                lambda: help_diagnostics(root, excerpt))
     command("FREE", "FREED")
     await_value("adapter shutdown retires root", lambda: defunct(root))
     command("QUIT", "")

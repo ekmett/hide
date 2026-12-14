@@ -24,7 +24,9 @@ accesskit_tree_update *thc_ax_menu_accesskit_tree(const thc_ax_menu_snapshot *s)
         if (r->role==THC_AX_MENU_SEPARATOR) continue;
         if (r->parent<0) accesskit_node_push_child(root,r->token);
         accesskit_node *node=accesskit_node_new(node_role(r->role));
-        accesskit_node_set_label(node,r->name);
+        /* AccessKit derives a Label's accessible name from its value. */
+        if (r->role==THC_AX_HELP_EXCERPT) accesskit_node_set_value(node,r->name);
+        else accesskit_node_set_label(node,r->name);
         accesskit_node_set_read_only(node);
         accesskit_rect rect={r->bounds.x,r->bounds.y,r->bounds.x+r->bounds.width,r->bounds.y+r->bounds.height};
         accesskit_node_set_bounds(node,rect);
