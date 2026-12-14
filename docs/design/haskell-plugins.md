@@ -869,23 +869,31 @@ Acquisition receives a `ProviderKind`, host-minted `ProviderIdentity`, executabl
 argv/environment `ProviderLaunch`, private stdio `ProviderEndpoint`s, initial
 context, `ProviderHost` services and the existing `StartRequest`. The host retains
 actor, workspace, capacity and resume authority. The adapter owns protocol
-negotiation, process lifetime, correlation and redaction. A repeated private
-session key never identifies a new acquisition as the old one.
+negotiation, process lifetime, correlation and redaction. During setup, validate
+the requested start, fork or resume operation against the provider's capabilities
+and establish the exact session before returning a driver. The adapter waits for
+the host's first submitted prompt. A repeated private session key never identifies
+a new acquisition as the old one.
 
 `AgentDriver.driverDeliver` receives the host's exact `ProviderTurnId`, attributed
 `HubMessage`, additional text blocks and a one-shot `ProviderSubmission`. It
 returns `ProviderTurn` after the prepared prompt enters the transport queue.
-That receipt separately retains the terminal result and exact-turn cancellation.
-The result contains retained redacted text, a truncation flag and an optional
-stop reason. The Hub projects those fields into its existing ticket and history
-records.
-Finish that turn's synchronous transcript and event callbacks before settling
-its result. Reply preparation and transcript callbacks run outside the
-correlation lock used by cancellation. Canceling an old turn cannot affect a
-newer turn. The Hub worker awaits the retained result. Primary samples the
-receipt before draining provider events and adopts the result only while the
-same turn remains current. Primary input can acknowledge send admission before
-an answer arrives.
+The receipt owns terminal completion and an exact-turn cancellation operation.
+Its successful return acknowledges prompt admission. The Hub worker awaits
+the retained terminal result. The primary editor can acknowledge the submitted
+draft at send admission, before an answer arrives.
+
+Return `ProviderTurnResult` with the retained redacted output, truncation flag
+and optional stop reason on completion. Reserve `ProviderTurnCancelled` for
+cancellation acknowledged by the provider, with a redacted stop reason. Finish
+that turn's synchronous transcript and event callbacks before settling the
+receipt, including on failure. Run reply preparation and transcript callbacks
+outside the correlation
+lock used by cancellation. Cancelling an old receipt cannot affect a newer turn.
+An ordinary failed prompt can leave the connection open. On transport
+disconnect, publish `ProviderClosed` before settling outstanding replies so the
+host retires the acquisition before adopting a turn outcome. `driverStop` is
+idempotent and joins the provider's workers before returning.
 
 Encoding and byte counting run on the provider worker before admission. The
 prepared enqueue atomically checks provider lifetime and consumes the submission.
@@ -894,8 +902,11 @@ already consumed by the provider. Unknown steering ownership retires the
 connection rather than replaying the draft. Startup/context delivery advances
 only at the corresponding successful admission or steering acknowledgement.
 
-Primary and child model/effort changes and human steering use the Hub control
-reservation. Steering captures the submitted turn and passes it through the
+Primary and child model and effort changes and human steering use the Hub
+control reservation. Configuration success requires authoritative confirmation
+of the requested values. The ACP adapter accepts settings from the response or
+from a settings update received before the acknowledgement. Steering captures
+the submitted turn and passes it through the
 Hub, the primary mailbox when applicable, and the driver's send admission.
 A driver returns success only after the provider confirms injection into that
 turn. Cancellation, rejection and uncertain ownership retain the draft. Primary Cancel
@@ -914,6 +925,27 @@ permission choices. Primary expanded transcript content uses the separate typed
 authority. The provider receipt alone signals terminal completion.
 Conversation retains the primary transcript and host adoption; ACP decoding and
 request dispatch belong to the adapter.
+
+### Provider history on Resume
+
+A provider may support resuming a session without history. With ACP, the
+adapter uses `session/load` when advertised and can capture text history for
+the primary conversation from updates before the correlated acknowledgement. A provider that only advertises `session/resume`
+continues the session without a history batch. Child loads do not replay history
+through the host; restored child windows use their saved editor history.
+
+When `ProviderHost.providerReplay` is available, supply at most one
+`ProviderReplay` batch synchronously during a successful primary acquisition,
+after validating the load acknowledgement and before returning the driver.
+Keep the latest complete messages in chronological order as `ReplayedUser`
+and `ReplayedAssistant`. The limits are 128 messages, 128 KiB of UTF-8 per
+batch and 16 KiB per message. Drop overlong messages and set `replayOmitted`
+when content is omitted. Scrub private session references and credentials known
+to the adapter before publication, including references split across chunks.
+Associate the replay with the requested session and keep it out of normal
+transcript callbacks and Hub events. Historical messages are display text and
+carry no authority to run tools or satisfy approvals. The host installs the
+batch only for the successful, still-current acquisition.
 
 ### Native provider services
 

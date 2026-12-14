@@ -12,10 +12,15 @@ import Hide.Plugin.Agent
 import Hide.Plugin.Provider
 
 startExampleProvider :: StartAgentProvider
-startExampleProvider _kind _identity _launch _endpoints _context host request emit
-  | startResume request /= Nothing = pure (Left "Resume is unavailable.")
+startExampleProvider kind _identity _launch _endpoints _context host request emit
+  | Just saved <- startResume request
+  , kind /= PrimaryProvider || saved /= sessionKey = pure (Left "This example session is unavailable.")
   | spawnContext spec /= Fresh = pure (Left "Fork is unavailable.")
   | otherwise = do
+      case startResume request of
+        Just _ -> mapM_ (\publish -> publish (ProviderReplay
+          [ReplayedUser "Hello!", ReplayedAssistant replyText] False)) (providerReplay host)
+        Nothing -> pure ()
       -- Stop takes the same gate and waits for any admitted callbacks to finish.
       open <- newMVar True
       let deliver turn _message _blocks submission = withMVar open $ \live ->
@@ -32,7 +37,7 @@ startExampleProvider _kind _identity _launch _endpoints _context host request em
                 pure (Right (ProviderTurn turn reply (pure ())))
       pure (Right AgentDriver
         { driverDirectory = spawnDirectory spec
-        , driverSessionKey = "example-session"
+        , driverSessionKey = sessionKey
         , driverCapabilities = capabilities
         , driverConfigure = \choices -> pure $ case choices of
             [] -> Right capabilities
@@ -44,6 +49,7 @@ startExampleProvider _kind _identity _launch _endpoints _context host request em
         })
   where
     spec = startSpec request
-    capabilities = Capabilities False False False []
+    capabilities = Capabilities False (kind == PrimaryProvider) False []
+    sessionKey = "example-session"
     replyText :: Text
     replyText = "Hello from an in-process Haskell provider."

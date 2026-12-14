@@ -78,6 +78,18 @@ model controls and steering depend on the capabilities it advertises. See the
 [provider integration contract](design/haskell-plugins.md#provider-acquisition-and-delivery)
 to integrate a different transport into the editor.
 
+### Verify your first conversation
+
+1. Install and sign in to your provider on the editor host. Save its launch in
+   **Options > Agents…**.
+2. Open **Tools > Conversation**, enter “Reply with ready,” and press **Enter**.
+   Wait for the reply to finish. This checks that the editor can start the
+   provider, open a session and receive its answer.
+3. With the primary conversation focused, open **Tools > Resume session…** and
+   submit the saved ID shown in the form. If the provider supports history
+   loading, look for the exchange marked as provider history. With a resume-only
+   provider, send a follow-up to check that the session continues.
+
 ## Send a query
 
 Open **Tools > Conversation** (**Ctrl+Shift+C**, or **⇧⌘C** on macOS)
