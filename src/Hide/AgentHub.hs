@@ -68,6 +68,8 @@ data AgentConversationHistory = AgentConversationHistory
 
 data AgentConversationView = AgentConversationView
   { agentViewHistory :: !AgentConversationHistory
+  , agentViewRecentEvents :: !(Maybe (Q.Seq HistoryEvent))
+  , agentViewHistoryOmitted :: !Bool
   , agentViewChoices :: ![ConfigChoice]
   , agentViewUsage :: !(Maybe (Integer,Integer))
   , agentViewQueued :: !Int
@@ -697,10 +699,11 @@ entrySummary entry=AgentSummary (entryId entry) (spawnName (entrySpec entry)) (e
 entryStatus :: Entry -> Text
 entryStatus entry=maybe (T.toLower (T.pack (show (entryPhase entry)))) (\(_,kind,_)->if kind=="configuration" then "configuring" else if kind=="cancelled" then "cancelling" else "running") (entryControl entry)
 
--- | Snapshot display data without encoding the task, workspace or capabilities
--- to JSON. Authorization is the same as the public status read.
-agentConversationView :: AgentHub -> Actor -> AgentId -> IO (Either Text AgentConversationView)
-agentConversationView (AgentHub _ _ ref) actor ident=do
+-- | Snapshot display data and borrow the recent public suffix only when the
+-- caller's history key has changed. Public status/page authorization is the
+-- same; the internal view does not serialize events to calculate page sizes.
+agentConversationView :: AgentHub -> Actor -> AgentId -> Maybe AgentConversationHistory -> IO (Either Text AgentConversationView)
+agentConversationView (AgentHub _ _ ref) actor ident previous=do
   state<-readTVarIO ref
   pure $ do
     validActor actor state
@@ -709,12 +712,24 @@ agentConversationView (AgentHub _ _ ref) actor ident=do
         live=phase `elem` [Idle,Running,Cancelling]
         history=AgentConversationHistory (configurationRef entry) (spawnName (entrySpec entry))
           (entryParentName state entry) (entryStatus entry) (entryNextEvent entry)
+        recent
+          | previous==Just history=Nothing
+          | otherwise=let suffix=recentConversationHistory (entryNextEvent entry) (entryHistory entry)
+                      in suffix `seq` Just suffix
     pure AgentConversationView
-      { agentViewHistory=history,agentViewChoices=configChoices (entryCaps entry)
+      { agentViewHistory=history,agentViewRecentEvents=recent
+      , agentViewHistoryOmitted=entryNextEvent entry>101 || entryDropped entry>0
+      , agentViewChoices=configChoices (entryCaps entry)
       , agentViewUsage=if live then entryUsage entry else Nothing,agentViewQueued=Q.length (entryQueue entry)
       , agentViewCanSteer=isJust (eligibleSteeringTurn state entry)
       , agentViewBusy=phase `elem` [Starting,Running,Cancelling] || isJust (entryControl entry)
       , agentViewLive=live,agentViewHistorical=phase `elem` [Recovered,Ended] }
+
+-- Preserve the old exclusive ordinal cursor. A restored history can contain
+-- gaps, so taking the last hundred retained entries alone is insufficient.
+recentConversationHistory :: Int -> Q.Seq HistoryEvent -> Q.Seq HistoryEvent
+recentConversationHistory next events=
+  Q.dropWhileL ((<= max 0 (next-101)) . historyIndex) (Q.drop (max 0 (Q.length events-100)) events)
 
 listAgents :: AgentHub -> Actor -> IO (Either Text Value)
 listAgents (AgentHub _ _ ref) actor=atomically $ do

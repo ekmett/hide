@@ -19,12 +19,14 @@ import Data.Aeson.Types (parseMaybe)
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString as BS
+import Data.Foldable (toList)
 import Data.IORef
 import Data.Maybe (isJust,isNothing)
 import Data.Unique (newUnique,hashUnique)
 import System.Mem (performGC)
 import System.Mem.Weak (Weak,mkWeakPtr,deRefWeak)
 import qualified Data.Text as T
+import qualified Data.Vector as V
 import System.Timeout (timeout)
 import System.Directory (getTemporaryDirectory, canonicalizePath)
 import System.FilePath ((</>))
@@ -49,12 +51,18 @@ collectionChecks=do
       performGC
       retained<-isJust <$> deRefWeak weak
       unless retained (error "Agent history did not retain its current event")
-      forM_ [1..1100::Int] $ \n->recordAgentEvent hub ident "event" (String (T.pack (show n)))
+      forM_ [1..150::Int] $ \n->recordAgentEvent hub ident "event" (String (T.pack (show n)))
+      captured<-agentConversationView hub Human ident Nothing >>= either (error . T.unpack) evaluate
+      held<-newMVar captured
+      forM_ [151..1100::Int] $ \n->recordAgentEvent hub ident "event" (String (T.pack (show n)))
       -- A sidebar read demands the current entry but not the evicted-event count.
       _<-agentSummaries hub >>= evaluate . length . show
       performGC
       gone<-isNothing <$> deRefWeak weak
-      unless gone (error "Agent history retains evicted events")
+      unless gone (error "Agent history or a held conversation tail retains evicted events")
+      saved<-readMVar held
+      unless (fmap length (agentViewRecentEvents saved)==Just 100)
+        (error "A held conversation view lost its bounded tail")
       void (agentSummaries hub >>= evaluate . length)
 
 {-# NOINLINE recordCollectibleEvent #-}
@@ -221,6 +229,32 @@ checks=do
        all ((<=1024*1024).sum.map (BL.length.encode).historyEvents) [a,b,c])
     empty<-historyAgent hub Human second (historyNextAfter c) 100 >>= right
     ensure "empty history keeps the exclusive cursor" (null (historyEvents empty) && not (historyHasMore empty) && historyNextAfter empty==historyNextAfter c)
+    view<-agentConversationView hub Human second Nothing >>= right
+    let key=agentViewHistory view
+        next=conversationHistoryNext key
+        recent=maybe [] toList (agentViewRecentEvents view)
+    ensure "conversation captures one ordered tail across public byte pages"
+      (map historyIndex recent==[next-100..next-1] &&
+       drop 97 recent==concatMap historyEvents [a,b,c] && agentViewHistoryOmitted view)
+    unchanged<-agentConversationView hub Human second (Just key) >>= right
+    ensure "an unchanged conversation key does not capture another tail" (isNothing (agentViewRecentEvents unchanged))
+    currentSnapshot<-snapshotHub hub
+    let shiftCursor agent@(Object fields)
+          | field "id" agent==Just (agentIdText second)=Object (KM.insert "nextEvent" (toJSON (next+99)) fields)
+        shiftCursor agent=agent
+        sparseSnapshot=case currentSnapshot of
+          Object fields | Just (Array agents)<-KM.lookup "agents" fields->
+            Object (KM.insert "agents" (Array (V.map shiftCursor agents)) fields)
+          _->error "Missing persisted agents"
+    bracket (restoreHub (HubLimits 4 2) launch sparseSnapshot >>= right) closeAgentHub $ \sparseHub->do
+      sparse<-agentConversationView sparseHub Human second Nothing >>= right
+      ensure "a recovered cursor gap excludes entries at or before the ordinal cutoff"
+        (fmap (map historyIndex . toList) (agentViewRecentEvents sparse)==Just [next-1] && agentViewHistoryOmitted sparse)
+    recordAgentEvent hub second "stream" (toJSON ("successor"::T.Text))
+    successor<-agentConversationView hub Human second (Just key) >>= right
+    ensure "a later event cannot change an existing captured tail"
+      (fmap (map historyIndex . toList) (agentViewRecentEvents successor)==Just [next-99..next] &&
+       map historyIndex recent==[next-100..next-1])
   -- Concurrent startup reservations must count before provider startup finishes.
   started<-newEmptyMVar
   release<-newEmptyMVar
@@ -252,6 +286,7 @@ checks=do
     let actual=(driver owner) {driverDeliver= \turn message _ _->completedTurn turn (pure (Right (ProviderTurnResult (messageText message) False (Just "new-driver"))))}
     oldEvents<-updateExternalAgent hub owner actual >>= right
     oldEvents (ProviderUsage 10 100)
+    previousView<-agentConversationView hub Human owner Nothing >>= right
     newEvents<-updateExternalAgent hub owner actual >>= right
     newEvents (ProviderUpdate "output" (object ["text" .= ("current primary"::T.Text)]))
     newEvents (ProviderUsage 20 100)
@@ -259,6 +294,10 @@ checks=do
     oldEvents (ProviderUsage 99 100)
     publicHistory<-historyAgent hub Human owner 0 100 >>= right
     publicStatus<-statusAgent hub Human owner >>= right
+    replacementView<-agentConversationView hub Human owner (Just (agentViewHistory previousView)) >>= right
+    ensure "same-key external replacement does not reuse an older owner's conversation tail"
+      (isJust (agentViewRecentEvents replacementView) &&
+       conversationHistoryOwner (agentViewHistory replacementView)/=conversationHistoryOwner (agentViewHistory previousView))
     ensure "same-key external replacement retires the old event sink"
       ("current primary" `T.isInfixOf` T.pack (show publicHistory) && not ("stale primary" `T.isInfixOf` T.pack (show publicHistory)) &&
        (field "contextUsage" publicStatus >>= field "used")==Just (20::Int))

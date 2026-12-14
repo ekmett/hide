@@ -45,6 +45,7 @@ import Data.Aeson.Types (parseMaybe)
 import qualified Data.Aeson.Key as K
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
+import Data.Foldable (toList)
 import Data.Time (UTCTime, TimeZone, getCurrentTime, getCurrentTimeZone, diffUTCTime, utcToLocalTime, formatTime, defaultTimeLocale)
 import Data.IORef
 import Data.Unique (Unique,newUnique)
@@ -2281,7 +2282,10 @@ refreshChildConversation (ConversationState _ ref _ agents) d=do
   else do
     let target=conversationTarget original
         hub=AR.agentHub agents
-    selected<-AH.agentConversationView hub AH.Human (AH.AgentId target)
+    current<-readIORef ref
+    let previous=M.lookup target (childRecords current)
+        previousKey=case previous of Just (ChildTranscript key _ _)->Just key; Nothing->Nothing
+    selected<-AH.agentConversationView hub AH.Human (AH.AgentId target) previousKey
     case selected of
       Left err -> pure original {status=err,agentReplying=False,agentQueued=0,childAgentSettings=[],childAgentSteering=False,childAgentContextUsage=Nothing}
       Right view -> do
@@ -2297,51 +2301,27 @@ refreshChildConversation (ConversationState _ ref _ agents) d=do
               childAgentContextUsage=AH.agentViewUsage view,
               agentReplying=AH.agentViewBusy view || controlPending,agentQueued=AH.agentViewQueued view+queryCount target (queuedQueries state),
               conversationViews=M.adjust (\shown->shown {conversationName=name}) target (conversationViews original)}
-        current<-readIORef ref
         -- Desktop and Hub checkpoints are independent. Keep a recovered view
         -- until a live/reconnected child owns its transcript again.
-        let previous=M.lookup target (childRecords current)
-            unchanged=case previous of Just (ChildTranscript oldKey _ _)->oldKey==historyKey; Nothing->False
-            frozen=isNothing previous && AH.agentViewHistorical view &&
+        let frozen=isNothing previous && AH.agentViewHistorical view &&
               maybe False (\logical->case logicalBodyProvider logical of
                 RecoveredBodyProvider{}->True; _->False) (conversationLogicalBody target projected)
             missingPresenter=isNothing (conversationPresenter current) && maybe False
               (\shown->not (isNothing (conversationLogical shown)) || not (isNothing (conversationSource shown)))
               (M.lookup target (conversationViews projected))
-        if frozen || missingPresenter || unchanged then pure projected else do
-          let next=AH.conversationHistoryNext historyKey
-          history<-recentChildHistory hub (AH.AgentId target) next
-          case history of
-            Left err -> pure projected {status=err}
-            Right (events,dropped) -> do
-              let models=[AH.configCategory choice<>": "<>AH.configCurrent choice | choice<-choices]
-                  revision=case previous of Just (ChildTranscript _ oldRevision _)->oldRevision+1; Nothing->1
-                  metadata=T.intercalate " · " ([AH.conversationHistoryStatus historyKey]++
-                    maybe [] (\parent->["parent: "<>parent]) (AH.conversationHistoryParent historyKey)++models++["recent history" | next>101 || dropped])
-                  capturedHistory=AgentHistory name metadata revision events
-                  source=case conversationPresenter current of
-                    Just presenter->TranscriptHistory (Transcript.agentHistory presenter) capturedHistory
-                    Nothing->TranscriptRecords [Record (BodyItemId (-1)) 0 (Pause "No agent history presenter is installed.")]
-              modifyIORef' ref (\s->s {childRecords=M.insert target (ChildTranscript historyKey revision source) (childRecords s)})
-              paintView target False current projected
-
--- The Hub caps each page by bytes as well as count. Follow pages within the
--- captured event range so a large tool event cannot hide the newest reply.
-recentChildHistory :: AH.AgentHub -> AH.AgentId -> Int -> IO (Either Text ([AH.HistoryEvent],Bool))
-recentChildHistory hub ident next=go (max 0 (next-101)) [] False
-  where
-    go after accumulated dropped=do
-      page<-AH.historyAgent hub AH.Human ident after (100-length accumulated)
-      case page of
-        Left err -> pure (Left err)
-        Right value -> do
-          let events=filter ((<next) . AH.historyIndex) (AH.historyEvents value)
-              combined=accumulated++events
-              omitted=dropped || AH.historyDropped value>0
-              cursor=AH.historyNextAfter value
-              more=AH.historyHasMore value && cursor<next-1 && length combined<100
-          if more && cursor>after then go cursor combined omitted
-          else pure (Right (combined,omitted || more))
+        if frozen || missingPresenter then pure projected else case AH.agentViewRecentEvents view of
+          Nothing->pure projected
+          Just events->do
+            let models=[AH.configCategory choice<>": "<>AH.configCurrent choice | choice<-choices]
+                revision=case previous of Just (ChildTranscript _ oldRevision _)->oldRevision+1; Nothing->1
+                metadata=T.intercalate " · " ([AH.conversationHistoryStatus historyKey]++
+                  maybe [] (\parent->["parent: "<>parent]) (AH.conversationHistoryParent historyKey)++models++["recent history" | AH.agentViewHistoryOmitted view])
+                capturedHistory=AgentHistory name metadata revision (toList events)
+                source=case conversationPresenter current of
+                  Just presenter->TranscriptHistory (Transcript.agentHistory presenter) capturedHistory
+                  Nothing->TranscriptRecords [Record (BodyItemId (-1)) 0 (Pause "No agent history presenter is installed.")]
+            modifyIORef' ref (\s->s {childRecords=M.insert target (ChildTranscript historyKey revision source) (childRecords s)})
+            paintView target False current projected
 
 -- Publish the next human turn before releasing the Hub ticket. Otherwise its
 -- worker can dequeue another peer in the gap before the editor's next tick.
