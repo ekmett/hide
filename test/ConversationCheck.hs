@@ -948,6 +948,17 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
         withRuntime=withConversationAt Nothing (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root
         save runtime values=humanMenuAction runtime AgentOptions (Just values)
         current runtime d=captureConversationOperation runtime d >>= either (error . T.unpack) pure
+        submitLaunch runtime d captured selection=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d
+          [ConversationSessionAction (Session.ConfigureConversation (Session.operationReceipt captured) selection)]
+        awaitRetry runtime d=timeout 5000000 (wait d) >>= maybe (error "Launch retry was not retained") pure
+          where
+            wait desktop=do
+              next<-Conversation.tickConversation runtime desktop
+              target<-captureConversationOperation runtime next
+              case target of
+                Right captured | Session.operationProviderRetry captured->pure (next,captured)
+                _->threadDelay 1000 >> wait next
+        expectedRetry=Provider.ProviderLaunch "unsaved" ["--keep"] [("TOKEN","unsaved-value")]
     createDirectoryIfMissing True directory
     let flat=encode (object ["executable" .= ("original"::T.Text),"arguments" .= (["--stdio"]::[T.Text]),
           "environment" .= object ["TOKEN" .= ("fixture-value"::T.Text)]])
@@ -968,25 +979,51 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
         (Session.operationProvider selected==originalLaunch && restoredDraft &&
          Session.operationProviderNames selected==["Alternate","Default","Independent"])
       secondDefault<-save second ["Default"] initial
-      _<-save second ["Default","changed","[]","{}"] secondDefault
-      let stale=Session.ConfigureConversation (Session.operationReceipt selected)
-            (Session.SaveProvider "Default" (Provider.ProviderLaunch "unsaved" [] []))
-      submitted<-snd <$> conversationEffects first (\d _->pure (False,d)) restored [ConversationSessionAction stale]
-      let awaitRetry d=do
-            next<-Conversation.tickConversation first d
-            target<-captureConversationOperation first next
-            case target of
-              Right captured | Session.operationProviderRetry captured->pure (next,captured)
-              _->threadDelay 1000 >> awaitRetry next
-      (rejected,retry)<-timeout 5000000 (awaitRetry submitted) >>= maybe (error "Stale launch edit was not rejected") pure
-      let expectedRetry=Provider.ProviderLaunch "unsaved" [] []
+      secondChanged<-save second ["Default","changed","[]","{}"] secondDefault
+      pendingEdit<-submitLaunch first restored selected (Session.SaveProvider "Default" expectedRetry)
+      (rejected,retry)<-awaitRetry first pendingEdit
       stillDrafted<-sameDraftRoot restored rejected
       check "conflicting launch edit preserves the submitted values and private draft"
         (Session.operationProvider retry==expectedRetry && Session.operationProviderName retry==Just "Default" &&
-         stillDrafted && "changed in another editor" `T.isInfixOf` status rejected)
+         Session.operationCurrentProviderName retry==Nothing && stillDrafted &&
+         "changed in another editor" `T.isInfixOf` status rejected && "Save under a new name" `T.isInfixOf` status rejected)
+
+      _<-save second ["Default","changed-again","[\"--latest\"]","{\"TOKEN\":\"new-value\"}"] secondChanged
+      pendingSelection<-submitLaunch first rejected retry (Session.SelectProvider "Default")
+      (rejectedSelection,retrySelection)<-awaitRetry first pendingSelection
+      check "a second concurrent change rejects selection without losing the unsaved launch"
+        (Session.operationProvider retrySelection==expectedRetry && Session.operationProviderName retrySelection==Just "Default" &&
+         "changed in another editor" `T.isInfixOf` status rejectedSelection)
+      pendingOverwrite<-submitLaunch first rejectedSelection retrySelection (Session.SaveProvider "Default" expectedRetry)
+      (rejectedOverwrite,overwriteRetry)<-awaitRetry first pendingOverwrite
+      check "reopening a retry does not authorize overwriting the newly saved launch"
+        (Session.operationProvider overwriteRetry==expectedRetry && "already saved" `T.isInfixOf` status rejectedOverwrite)
+
+      savedCopy<-save first ["Draft Copy","unsaved","[\"--keep\"]","{\"TOKEN\":\"unsaved-value\"}"] rejectedOverwrite
+      selectedCopy<-current first savedCopy
+      keptDraft<-sameDraftRoot restored savedCopy
       saved<-decodeStrict' <$> BS.readFile file
-      check "stale launch edit leaves the concurrent update on disk"
-        ((saved >>= field "launches" >>= field "Default" >>= field "executable")==Just ("changed"::T.Text))
+      let launches=saved >>= field "launches"
+      check "Save As commits the full retried launch and preserves the newer file and composer draft"
+        (Session.operationProvider selectedCopy==expectedRetry && Session.operationProviderName selectedCopy==Just "Draft Copy" &&
+         not (Session.operationProviderRetry selectedCopy) && keptDraft &&
+         (launches >>= field "Default" >>= field "executable")==Just ("changed-again"::T.Text) &&
+         (launches >>= field "Default" >>= field "environment" >>= field "TOKEN")==Just ("new-value"::T.Text) &&
+         (launches >>= field "Draft Copy" >>= field "environment" >>= field "TOKEN")==Just ("unsaved-value"::T.Text))
+
+    BL.writeFile file flat
+    withRuntime $ \first->withRuntime $ \second->do
+      before<-current first initial
+      _<-save second ["Default","other-editor","[]","{}"] initial
+      pending<-submitLaunch first initial before (Session.SaveProvider "Default" expectedRetry)
+      (rejected,_)<-awaitRetry first pending
+      chooser<-humanMenuAction first AgentOptions Nothing rejected
+      check "even a single saved launch remains selectable beside the private retry"
+        (case dialog chooser of
+          Just dg | PluginChoiceForm{}<-purpose dg->case fields dg of
+            [ListBox _ choices _]->"Use Default" `elem` choices
+            _->False
+          _->False)
   where restoreConfig=maybe (unsetEnv "XDG_CONFIG_HOME") (setEnv "XDG_CONFIG_HOME")
 
 checks :: AllocationProfile -> IO ()

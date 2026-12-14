@@ -595,15 +595,22 @@ captureConversationOperation (ConversationState _ ref _ _) d=do
     sid<-traverse evaluate (session s)
     catalog<-evaluate (namedLaunches (providerCatalogue s))
     catalogueIdentity<-makeStableName catalog
-    let editing=case providerName s of
+    let currentSaved=case providerName s of
           Just name | M.lookup name catalog==Just launch->Just name
           _->Nothing
+        editing=case (currentSaved,providerRetry s) of
+          (Just name,Just (retryName,_)) | name/=retryName->Nothing
+          _->currentSaved
         (name,prefill)=case providerRetry s of
           Just (retryName,retryLaunch)->(Just retryName,retryLaunch)
           Nothing->(editing,launch)
     receipt<-evaluate (ConversationOperationReceipt (sessionIdentity s) identity (connectionIdentity s) sid root target copied
       (providerName s) (AgentLaunchSnapshot catalogueIdentity catalog editing))
-    captured<-evaluate (Session.ConversationOperationTarget receipt prefill name (M.keys catalog) (not (isNothing (providerRetry s))) (not (primaryBusy s)))
+    captured<-evaluate Session.ConversationOperationTarget
+      { Session.operationReceipt=receipt, Session.operationProvider=prefill
+      , Session.operationProviderName=name, Session.operationCurrentProviderName=currentSaved
+      , Session.operationProviderNames=M.keys catalog, Session.operationProviderRetry=not (isNothing (providerRetry s))
+      , Session.operationConfigurable=not (primaryBusy s) }
     pure (Right captured)
 
 humanPreparation :: PromptPreparation -> Bool
@@ -1028,8 +1035,10 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
                     case activeWindow added >>= bufferId of Just bid->added {buffers=M.insert bid doc (buffers added)};Nothing->added
             pure opened {status="Edit [editor.agent] context; save to apply with the next query or steer."}
           Right (HumanProviderFailed err catalogue retry)->do
-            modifyIORef' ref (\state->state {providerCatalogue=fromMaybe (providerCatalogue state) catalogue,providerRetry=retry})
-            pure d {status=err<>if isNothing retry then "" else " Open Agents to review the unsaved launch."}
+            let unsaved=maybe (providerRetry latest) Just retry
+            modifyIORef' ref (\state->state {providerCatalogue=fromMaybe (providerCatalogue state) catalogue,providerRetry=unsaved})
+            pure d {status=err<>if isNothing unsaved then "" else
+              " Open Agents to retry the unsaved launch. Save under a new name to keep the saved launch."}
           Right (HumanProvider catalogue)->do
             let launch=selectedLaunch catalogue
                 selected=Just (selectedLaunchName catalogue)

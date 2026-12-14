@@ -96,16 +96,17 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
     Left err->pure (Left (CommandRejected err))
     Right captured | not (operationConfigurable captured)->pure (Left (CommandRejected "Cancel the current reply before changing providers."))
     Right captured | length (operationProviderNames captured)<=1,
-      operationProviderRetry captured || isJust (operationProviderName captured)->editProvider captured
+      not (operationProviderRetry captured),isJust (operationCurrentProviderName captured)->editProvider captured
     Right captured->do
       let names=operationProviderNames captured
           editLabel=if operationProviderRetry captured then "Retry unsaved launch…" else "Edit current launch…"
           choices=("edit",editLabel):[("launch:"<>name,"Use "<>name) | name<-names]
-          initial=case operationProviderName captured of
+          initial=case operationCurrentProviderName captured of
             Just name | not (operationProviderRetry captured),name `elem` names->"launch:"<>name
             _->"edit"
+          prompt=maybe "Choose an agent launch" ("Current launch: "<>) (operationCurrentProviderName captured)
       prepared<-Form.prepareForm Form.PrivateForm
-        (Form.ChoiceFormSpec "Agents" "Choose an agent launch" choices initial "Continue")
+        (Form.ChoiceFormSpec "Agents" prompt choices initial "Continue")
         (Form.formAction registry chooseProvider (\choice->(captured,choice)) (\_ reply->pure reply))
       pure (Sidebar.formReply forms <$> prepared))
   editContext<-command "hide.agents.edit-context" "Edit agent context" (\ctx (receipt,scope)->pure $ do

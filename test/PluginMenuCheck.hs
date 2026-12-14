@@ -127,8 +127,11 @@ checks=do
         publisher=MenuPublisher (contributeMenu menus) (void . retireMenu menus)
         captured (_,receipt)=Right (ConversationTarget receipt True "private-resume-id")
         originalLaunch=ProviderLaunch "codex-acp" ["--stdio"] [("TOKEN","private-value")]
-        operation (_,receipt)=Right (ConversationOperationTarget receipt originalLaunch (Just "Default")
-          (if receipt==20 then ["Default","Other"] else ["Default"]) False (receipt/=10))
+        operation (_,receipt)=Right (ConversationOperationTarget receipt originalLaunch
+          (Just (if receipt==22 || receipt==23 then "Unsaved" else "Default"))
+          (if receipt==23 then Nothing else Just "Default")
+          (if receipt==20 then ["Default","Other"] else ["Default"])
+          (receipt==22 || receipt==23) (receipt/=10))
         check label condition=unless condition (error label)
     ConversationMenus.withConversationMenus forms publisher captured operation SessionRequest cancelConversationAction $ do
       metadata<-menuSnapshot menus
@@ -173,8 +176,8 @@ checks=do
       chooser<-invokeMenu menus (reference "hide.agents.provider") (HumanMenu,20)
       case chooser of
         Right (SessionForm prepared)->do
-          check "saved agent chooser is private and carries only names" (case Form.formSpec prepared of
-            Form.ChoiceFormSpec _ _ [("edit",_),("launch:Default","Use Default"),("launch:Other","Use Other")] "launch:Default" _->
+          check "saved agent chooser privately identifies the current launch separately from the choices" (case Form.formSpec prepared of
+            Form.ChoiceFormSpec _ "Current launch: Default" [("edit",_),("launch:Default","Use Default"),("launch:Other","Use Other")] "launch:Default" _->
               Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm
             _->False)
           selected<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "launch:Other")
@@ -186,6 +189,17 @@ checks=do
             Right (SessionForm form)->case Form.formSpec form of Form.InputsFormSpec{}->True; _->False
             _->False)
         _->error "Named launches did not produce a chooser"
+      let checkRetry receipt prompt=do
+            retry<-invokeMenu menus (reference "hide.agents.provider") (HumanMenu,receipt)
+            check "the retry chooser separates the draft from the current launch and retains the sole saved choice"
+              (case retry of
+                Right (SessionForm prepared)->Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm &&
+                  case Form.formSpec prepared of
+                    Form.ChoiceFormSpec _ label [("edit","Retry unsaved launch…"),("launch:Default","Use Default")] "edit" _->label==prompt
+                    _->False
+                _->False)
+      checkRetry 22 "Current launch: Default"
+      checkRetry 23 "Choose an agent launch"
       contextual<-invokeMenu menus (reference "hide.agents.context") (HumanMenu,5)
       case contextual of
         Right (SessionForm prepared)->do

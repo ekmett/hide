@@ -16,8 +16,9 @@ from the conversation's project directory. Right-click a linked image and choose
 
 Install and authenticate an Agent Client Protocol (ACP) provider that runs
 over standard input and output. This can be the agent's own executable in ACP
-mode or a separate adapter. With one launch, **Options > Agents…** opens its
-private **Agent launch** form. Enter a **Name**, the **Executable**, **Arguments** as
+mode or a separate adapter. When your current launch is the only saved launch,
+**Options > Agents…** opens its private **Agent launch** form. Enter a
+**Name**, the **Executable**, **Arguments** as
 a JSON array of strings, and **Environment** overrides as a JSON object with
 string values. Select **Save**.
 The editor launches the executable directly, with one process argument per
@@ -52,16 +53,20 @@ host's `PATH`. Put each ACP flag or argument in its own JSON string under
 **Environment** when it needs no overrides.
 
 Save under a new name to keep the previous launch, or save under the same
-name to update it. With multiple saved launches, **Options > Agents…** lists
-their names and **Edit current launch…**. Select a name and choose **Continue**
-to switch to that launch. To edit a saved launch, switch to it first, then
-reopen **Options > Agents…** and choose **Edit current launch…**.
+name to update it. With multiple saved launches, **Options > Agents…** offers
+**Use** followed by each name and **Edit current launch…**. The private
+chooser identifies the current launch by name when it matches a saved entry.
+Select a **Use** option and choose **Continue** to switch to that launch.
+To edit a saved launch, switch to it first, then reopen **Options > Agents…**
+and choose **Edit current launch…**. If the previous save failed, the chooser
+offers **Retry unsaved launch…** alongside the saved entries.
 
 To switch providers after chatting, let the active reply finish or use
-**Tools > Cancel reply** before changing the launch. Changing the launch
-disconnects the primary conversation from its current provider session. Choose
-**Tools > New conversation** to start with an empty transcript and send a query
-using the newly configured provider.
+**Tools > Cancel reply** before changing the launch. Changing the executable,
+arguments, or environment disconnects the primary conversation from its
+current provider session. Saving or selecting a name with identical launch
+settings keeps the existing connection. Choose **Tools > New conversation**
+to start with an empty transcript and send a query using the configured provider.
 
 The provider starts in the conversation's project directory. Fork, resume,
 model controls and steering depend on the capabilities it advertises. See the
@@ -253,7 +258,7 @@ requires provider support for loading the conversation; a provider that only
 resumes may continue the session without replaying its earlier messages.
 The editor uses the launch recorded for the provider session. Resuming leaves
 the default launch in place. If the resumed settings have no matching saved
-launch, editing them opens a **Save As** form with a blank **Name**. Saving
+launch, editing them opens the **Agent launch** form with a blank **Name**. Saving
 those settings under a name retains the resumed provider session's identity.
 If resumption fails or is cancelled, the existing transcript and unsent draft
 remain available. Send a query to open a new provider session.

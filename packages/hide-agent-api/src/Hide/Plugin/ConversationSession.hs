@@ -39,7 +39,10 @@ data ContextScope = GlobalContext | ProjectContext deriving (Eq,Show)
 -- the original owner and idle state.
 data ConversationOperationTarget receipt = ConversationOperationTarget
   { operationReceipt :: !receipt, operationProvider :: !ProviderLaunch
-  , operationProviderName :: !(Maybe Text), operationProviderNames :: ![Text]
+  , operationProviderName :: !(Maybe Text)
+  , operationCurrentProviderName :: !(Maybe Text)
+    -- ^ Saved name for the current launch, independent of any unsaved form input.
+  , operationProviderNames :: ![Text]
   , operationProviderRetry :: !Bool
   , operationConfigurable :: !Bool }
 
