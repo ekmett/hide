@@ -7,12 +7,20 @@ import vm from 'node:vm';
 import assert from 'node:assert/strict';
 const source=fs.readFileSync('assets/web/editor.js','utf8');
 const handlers=new Map(),packets=[],commands=[];
+const inputHandlers=new Map();
+let focused;
+class Button {
+ constructor(hidden=false){this.hidden=hidden;}
+ focus(){focused=this;}
+}
 const context=vm.createContext({
  window:{addEventListener:(name,handler)=>handlers.set(name,handler)},
- input:{addEventListener:()=>{},value:'',setSelectionRange:()=>{}},
- navigator:{platform:'MacIntel'},HTMLButtonElement:class {},performance:{now:()=>0},
+ input:{addEventListener:(name,handler)=>inputHandlers.set(name,handler),value:'',setSelectionRange:()=>{}},
+ navigator:{platform:'MacIntel'},HTMLButtonElement:Button,performance:{now:()=>0},
  sessionFrontend:false,composing:false,cursorEpoch:0,frame:{bindingsActive:true,bindings:[]},
- fullscreen:{},downloadAction:{},sidebarAccess:{contains:target=>target===context.sidebarAccess},dialogAccess:{contains:target=>target===context.dialogAccess||target===context.dialogChild},sourceAccess:{contains:target=>target===context.sourceAccess},imageAccess:{contains:target=>target===context.imageAccess},dialogChild:{},clipboard:'selected',nativeCopies:[],send:packet=>packets.push(packet),command:name=>commands.push(name),
+ fullscreen:new Button(),clipboardAction:new Button(true),resourceAction:new Button(true),
+ downloadAction:{focus(){focused=this;}},
+ sidebarAccess:{contains:target=>target===context.sidebarAccess},dialogAccess:{contains:target=>target===context.dialogAccess||target===context.dialogChild},menuAccess:{contains:target=>target===context.menuAccess},sourceAccess:{contains:target=>target===context.sourceAccess},imageAccess:{contains:target=>target===context.imageAccess},dialogChild:{},clipboard:'selected',nativeCopies:[],send:packet=>packets.push(packet),command:name=>commands.push(name),
 });
 vm.runInContext(source.slice(source.indexOf('function mods(e)'),source.indexOf('function mods(e)')+source.slice(source.indexOf('function mods(e)')).indexOf('\n')),context);
 vm.runInContext(source.slice(source.indexOf('function semanticReadingTarget('),source.indexOf("window.addEventListener('dragover'")),context);
@@ -22,7 +30,41 @@ function key(key,flags={}){
  handlers.get('keydown')(event);return event;
 }
 context.frame.bindings=[['Cmd+C','hide.edit.copy'],['Cmd+V','hide.edit.paste']];
-assert.equal(key('Enter',{target:context.downloadAction}).prevented,undefined);assert.equal(packets.length,0); // Download keeps native keyboard activation.
+context.sessionFrontend=true;
+for(const target of [context.fullscreen,context.clipboardAction,context.resourceAction,context.downloadAction]){
+ for(const chord of ['Enter','Tab',']']){
+  assert.equal(key(chord,{target,ctrlKey:chord===']'}).prevented,undefined);
+  assert.equal(packets.length,0);
+ }
+ handlers.get('keyup')({target});
+ for(const type of ['copy','cut','paste'])handlers.get(type)({target});
+ assert.equal(packets.length,0);assert.equal(commands.length,0);
+}
+context.sessionFrontend=false;
+const editorKey=(name,flags={})=>key(name,{target:context.input,...flags});
+assert.equal(editorKey('Tab').prevented,true);assert.equal(packets.at(-1).key,'Tab');
+assert.equal(editorKey('Escape').prevented,true);assert.equal(packets.at(-1).key,'Escape');
+assert.equal(editorKey('Tab').prevented,true);assert.equal(focused,context.fullscreen);
+assert.ok(packets.every(packet=>packet.type==='modifiers'));
+editorKey('Escape');editorKey('Shift',{shiftKey:true});editorKey('Tab',{shiftKey:true});
+assert.equal(focused,context.downloadAction);
+context.downloadAction.hidden=true;
+editorKey('Escape');editorKey('Tab',{shiftKey:true});
+assert.equal(focused,context.fullscreen);
+context.fullscreen.disabled=true;
+editorKey('Escape');
+assert.equal(editorKey('Tab').prevented,undefined);
+assert.ok(packets.every(packet=>packet.type==='modifiers'));
+context.fullscreen.disabled=false;
+context.downloadAction.hidden=false;
+editorKey('Escape');editorKey('x');
+assert.equal(editorKey('Tab').prevented,true);assert.equal(packets.at(-1).key,'Tab');
+editorKey('Escape');inputHandlers.get('blur')();
+assert.equal(editorKey('Tab').prevented,true);assert.equal(packets.at(-1).key,'Tab');
+editorKey('Escape');inputHandlers.get('compositionstart')();
+assert.equal(editorKey('Tab',{isComposing:true}).prevented,undefined);
+inputHandlers.get('compositionend')({});
+assert.equal(editorKey('Tab').prevented,true);assert.equal(packets.at(-1).key,'Tab');
 assert.equal(key('ArrowDown',{target:context.sidebarAccess}).prevented,undefined);assert.equal(packets.length,0); // Read-only sidebar navigation stays local.
 handlers.get('keyup')({target:context.sidebarAccess});assert.equal(packets.length,0);
 for(const type of ['copy','cut','paste'])handlers.get(type)({target:context.sidebarAccess});

@@ -740,8 +740,25 @@ function release(){send({type:'blur'});leftDown=false;mouse=[-1,-1];dirty=true;}
 window.addEventListener('blur',release);document.addEventListener('visibilitychange',()=>{if(document.hidden)release();});
 window.addEventListener('resize',resize);new ResizeObserver(resize).observe(screen);
 function semanticReadingTarget(target){return sidebarAccess.contains(target)||dialogAccess.contains(target)||menuAccess.contains(target)||sourceAccess.contains(target)||imageAccess.contains(target);}
+function nativeControlTarget(target){return target instanceof HTMLButtonElement||target===downloadAction;}
+let focusExitArmed=false;
 window.addEventListener('keydown',e=>{
- if(semanticReadingTarget(e.target))return;
+ if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;
+ if(e.target===input&&!composing&&!e.isComposing){
+   if(focusExitArmed&&e.key==='Tab'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
+     focusExitArmed=false;
+     send({type:'modifiers',mods:[]});
+     // The editor input is last in DOM tab order. Re-enter the page controls
+     // from either end, skipping actions that are currently unavailable.
+     const controls=[fullscreen,clipboardAction,resourceAction,downloadAction];
+     if(e.shiftKey)controls.reverse();
+     const target=controls.find(control=>!control.hidden&&!control.disabled);
+     if(target){e.preventDefault();target.focus({preventScroll:true});}
+     return;
+   }
+   if(!['Control','Shift','Alt','Meta','CapsLock'].includes(e.key))
+     focusExitArmed=e.key==='Escape'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey;
+ }
  if(sessionFrontend&&e.key===']'&&e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey){
    e.preventDefault();
    if(!closed&&!detaching&&socket?.readyState===WebSocket.OPEN){
@@ -750,7 +767,6 @@ window.addEventListener('keydown',e=>{
    }
    return;
  }
- if(e.target instanceof HTMLButtonElement||e.target===downloadAction)return;
  send({type:'modifiers',mods:mods(e)});
  if(composing||e.isComposing||e.key==='Process'||e.key==='Dead')return;
  if(['Control','Shift','Alt','Meta','CapsLock'].includes(e.key))return;
@@ -784,13 +800,14 @@ window.addEventListener('keydown',e=>{
  else send({type:'key',key,mods:mods(e)});
  return;
 });
-window.addEventListener('keyup',e=>{if(!semanticReadingTarget(e.target))send({type:'modifiers',mods:mods(e)});});
-input.addEventListener('compositionstart',()=>{composing=true;});
+window.addEventListener('keyup',e=>{if(!semanticReadingTarget(e.target)&&!nativeControlTarget(e.target))send({type:'modifiers',mods:mods(e)});});
+input.addEventListener('blur',()=>{focusExitArmed=false;});
+input.addEventListener('compositionstart',()=>{focusExitArmed=false;composing=true;});
 input.addEventListener('compositionend',e=>{composing=false;if(e.data)send({type:'text-input',text:e.data});input.value='';});
 input.addEventListener('input',e=>{if(!composing){const text=input.value.replace(/^\u200b/,'');if(text)send({type:'text-input',text});input.value='\u200b';input.setSelectionRange(1,1);}});
-window.addEventListener('paste',e=>{if(e.target===fullscreen||semanticReadingTarget(e.target))return;e.preventDefault();send({type:'paste',text:e.clipboardData.getData('text/plain')});});
-window.addEventListener('copy',e=>{if(semanticReadingTarget(e.target))return;e.preventDefault();e.clipboardData.setData('text/plain',clipboard);nativeCopies.push(clipboard);command('hide.edit.copy');});
-window.addEventListener('cut',e=>{if(semanticReadingTarget(e.target))return;e.preventDefault();e.clipboardData.setData('text/plain',clipboard);nativeCopies.push(clipboard);command('hide.edit.cut');});
+window.addEventListener('paste',e=>{if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;e.preventDefault();send({type:'paste',text:e.clipboardData.getData('text/plain')});});
+window.addEventListener('copy',e=>{if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;e.preventDefault();e.clipboardData.setData('text/plain',clipboard);nativeCopies.push(clipboard);command('hide.edit.copy');});
+window.addEventListener('cut',e=>{if(semanticReadingTarget(e.target)||nativeControlTarget(e.target))return;e.preventDefault();e.clipboardData.setData('text/plain',clipboard);nativeCopies.push(clipboard);command('hide.edit.cut');});
 input.addEventListener('beforeinput',e=>{
  const name={historyUndo:'hide.edit.undo',historyRedo:'hide.edit.redo'}[e.inputType];
  if(name){e.preventDefault();command(name);}

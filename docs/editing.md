@@ -42,9 +42,14 @@ You can edit and save without HLS, a project compiler or an agent provider.
    detach and return later.
 
 Click menu names, or press F10 and use the arrows and Enter. Escape cancels a
-menu or dialog. F1 opens Help; click a source window to return to editing.
+menu or dialog. F1 opens Help. Press F6 to cycle back to your source window,
+or click it.
 On some keyboards, function keys need Fn/Globe. Menu actions remain available
 when the operating system or browser reserves a shortcut.
+
+In the browser, press Escape, then Tab or Shift+Tab to move from the editor
+to the first or last available toolbar control. Use Tab from the toolbar to
+reach the editor again.
 
 Once you can open, edit and save, continue with [Haskell language tools](haskell.md)
 for types and diagnostics, [running and debugging](running.md) for your first

@@ -72,7 +72,7 @@ assert.equal(buttons.length,4,'the image exposes four native action buttons');
 assert.deepEqual(buttons.map(item=>item.textContent),['Fit Image','Actual Size','Zoom In','Zoom Out']);
 const editorSource=fs.readFileSync('assets/web/editor.js','utf8'),handlers=new Map();
 Object.assign(context,{window:{addEventListener:(name,handler)=>handlers.set(name,handler)},imageAccess:access,
- sidebarAccess:new Element(),dialogAccess:new Element(),sourceAccess:new Element()});
+ sidebarAccess:new Element(),dialogAccess:new Element(),menuAccess:new Element(),sourceAccess:new Element()});
 vm.runInContext(editorSource.slice(editorSource.indexOf('function semanticReadingTarget('),editorSource.indexOf("window.addEventListener('keyup'")),context);
 for(const key of ['Enter',' '])handlers.get('keydown')({target:buttons[0],key,preventDefault:()=>assert.fail('image controls retain native keyboard activation')});
 assert.equal(sent.length,0);
