@@ -24,7 +24,7 @@ import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.DeepSeq (force)
 import Control.Exception (evaluate, Exception, SomeException, SomeAsyncException, fromException, throwIO, try, catch, mask, mask_, onException, finally)
-import Control.Monad (foldM, forM, forM_, unless, void, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Data.Aeson
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
@@ -32,11 +32,6 @@ import Data.Aeson.Types (parseMaybe,parseEither)
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef
 import qualified Data.Map.Strict as M
-import qualified Data.ByteString as BS
-import Data.List (sortOn)
-import Data.Ord (Down(..))
-import qualified Data.Sequence as Seq
-import Data.Foldable (toList)
 import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -47,6 +42,7 @@ import System.Directory (canonicalizePath)
 import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Timeout (timeout)
 import qualified Hide.ACP as A
+import qualified Hide.AgentACP.Replay as Replay
 import Hide.Plugin.Agent
 import Hide.Plugin.Provider
 
@@ -128,8 +124,8 @@ startACPProvider kind _identity launch endpoints context host request emit=safel
         (raise "The provider does not advertise session loading.")
       replay<-case (kind,method,resumed,providerReplay host) of
         (PrimaryProvider,"session/load",Just prior,Just _)->do
-          staged<-newIORef (ReplayBuffer Nothing Seq.empty 0 False)
-          pure (Just (ReplayCapture prior (sortOn (Down . T.length) (prior:bearerKeys)) staged))
+          staged<-newIORef (Replay.emptyReplay (prior:bearerKeys))
+          pure (Just (ReplayCapture prior staged))
         _->pure Nothing
       opened<-rpcWithReplay runtime replay (Just 30000000) method (object
         (["cwd" .= root,"mcpServers" .= servers]++maybe [] (\value->["sessionId" .= value]) key)) >>= require
@@ -141,9 +137,9 @@ startACPProvider kind _identity launch endpoints context host request emit=safel
         (raise "Provider returned an invalid session load acknowledgement.")
       current<-readIORef (configuration runtime)
       public<-publicCapabilities runtime initialized current
-      forM_ replay $ \(ReplayCapture _ keys staged)->do
-        ReplayBuffer _ messages _ omitted<-finishReplayMessage keys <$> readIORef staged
-        forM_ (providerReplay host) $ \receive->receive (ProviderReplay (map snd (toList messages)) omitted)
+      forM_ replay $ \(ReplayCapture _ staged)->do
+        batch<-Replay.finishReplay <$> readIORef staged
+        forM_ (providerReplay host) (\receive->receive batch)
       pure AgentDriver
         { driverDirectory=root,driverSessionKey=sid,driverCapabilities=public
         , driverConfigure=configure runtime sid initialized
@@ -171,11 +167,7 @@ data PendingRequest
 
 -- This capture is registered alongside one pending request. The pump is its sole
 -- writer, and removes the request before waking the successful startup caller.
-data ReplayCapture = ReplayCapture !Text ![Text] !(IORef ReplayBuffer)
-data ReplayRole = ReplayUser | ReplayAssistant deriving Eq
-data ReplayKey = ReplayKey !ReplayRole !(Maybe Text) deriving Eq
-data ReplayEntry = ReplayEntry !ReplayKey !(Maybe (Int,[Text]))
-data ReplayBuffer = ReplayBuffer !(Maybe ReplayEntry) !(Seq.Seq (Int,ReplayedMessage)) !Int !Bool
+data ReplayCapture = ReplayCapture !Text !(IORef Replay.Replay)
 
 loadAcknowledged :: Maybe Text -> Value -> Bool
 loadAcknowledged expected (Object fields)=case KM.lookup "sessionId" fields of
@@ -187,92 +179,11 @@ loadAcknowledged _ _=False
 -- Historical updates have no request ID. Accept text only for the session of
 -- the sole pending load capture, and only before its correlated response.
 rememberReplay :: Runtime -> Value -> Value -> IO ()
-rememberReplay runtime params update=case field "sessionUpdate" update :: Maybe Text of
-  Just "user_message_chunk"->remember ReplayUser
-  Just "agent_message_chunk"->remember ReplayAssistant
-  _->pure ()
-  where
-    remember role=do
-      requests<-readMVar (pending runtime)
-      forM_ [capture | PendingRPC _ (Just capture) _<-M.elems requests] $ \(ReplayCapture session keys staged)->
-        when (field "sessionId" params==Just session) $
-          modifyIORef' staged (addReplayChunk keys role update)
-
-addReplayChunk :: [Text] -> ReplayRole -> Value -> ReplayBuffer -> ReplayBuffer
-addReplayChunk keys role update buffered=
-  case messageId of
-    Left ()->case buffered of
-      ReplayBuffer _ messages bytes _->ReplayBuffer Nothing messages bytes True
-    Right ident->
-      let key=ReplayKey role ident
-          active=case buffered of
-            ReplayBuffer (Just (ReplayEntry current _)) _ _ _ | key==current->buffered
-            _->finishReplayMessage keys buffered
-      in append key content active
-  where
-    -- Optional message identity groups same-role chunks without retaining any
-    -- provider ID past the accumulator. Bound it before making a retained copy.
-    messageId=case update of
-      Object fields->case KM.lookup "messageId" fields of
-        Nothing->Right Nothing
-        Just (String ident) | not (T.null ident),T.length (T.take 257 ident)<=256->Right (Just (T.copy ident))
-        _->Left ()
-      _->Left ()
-    content=do
-      block<-field "content" update
-      if field "type" block==Just ("text"::Text) then field "text" block else Nothing
-    append key (Just text) (ReplayBuffer current messages bytes omitted)=
-      let (used,chunks)=case current of
-            Just (ReplayEntry _ (Just kept))->kept
-            _->(0,[])
-          size=replayTextBytes (T.take (providerReplayEntryByteLimit+1) text)
-      in case current of
-        Just (ReplayEntry _ Nothing)->ReplayBuffer current messages bytes omitted
-        _ | used+size>providerReplayEntryByteLimit->ReplayBuffer (Just (ReplayEntry key Nothing)) messages bytes True
-          | T.null text->ReplayBuffer current messages bytes omitted
-          | otherwise->let copied=T.copy text
-                       in copied `seq` ReplayBuffer (Just (ReplayEntry key (Just (used+size,copied:chunks)))) messages bytes omitted
-    append _ Nothing (ReplayBuffer current messages bytes _)=ReplayBuffer current messages bytes True
-
-finishReplayMessage :: [Text] -> ReplayBuffer -> ReplayBuffer
-finishReplayMessage keys (ReplayBuffer entry messages bytes omitted)=case entry of
-  Just (ReplayEntry (ReplayKey role _) (Just (_,chunks))) ->
-    case redactReplay keys (T.concat (reverse chunks)) of
-      Just text->
-        let message=case role of ReplayUser->ReplayedUser text; ReplayAssistant->ReplayedAssistant text
-            size=replayTextBytes text
-        in keepRecent (messages Seq.|> (size,message)) (bytes+size) omitted
-      Nothing->ReplayBuffer Nothing messages bytes True
-  _->ReplayBuffer Nothing messages bytes omitted
-  where
-    keepRecent entries retained lost
-      | Seq.length entries<=providerReplayMessageLimit && retained<=providerReplayByteLimit=
-          ReplayBuffer Nothing entries retained lost
-      | (size,_) Seq.:< rest<-Seq.viewl entries=keepRecent rest (retained-size) True
-      | otherwise=ReplayBuffer Nothing Seq.empty 0 True
-
-replayTextBytes :: Text -> Int
-replayTextBytes=BS.length . TE.encodeUtf8
-
-redactReplay :: [Text] -> Text -> Maybe Text
-redactReplay keys input=do
-  -- Assemble first so even a credential split across chunks is scrubbed. Stop
-  -- before retaining any message whose redaction exceeds the entry budget.
-  scrubbed<-foldM (\text key->bounded (T.replace key "[private]" text)) input (filter (not . T.null) keys)
-  bounded (T.concat (redactHex scrubbed))
-  where
-    bounded text
-      | replayTextBytes text<=providerReplayEntryByteLimit=Just text
-      | otherwise=Nothing
-    -- Historical grants are 48 hex digits. Replace the entire maximal run when
-    -- it can contain one, including a grant adjacent to another hex character.
-    redactHex text
-      | T.null text=[]
-      | otherwise=
-          let (before,rest)=T.break hex text
-              (digits,after)=T.span hex rest
-          in before:(if T.length digits>=48 then "[private]" else digits):redactHex after
-    hex c=c>='0' && c<='9' || c>='a' && c<='f' || c>='A' && c<='F'
+rememberReplay runtime params update=forM_ (Replay.decodeReplayChunk update) $ \chunk->do
+  requests<-readMVar (pending runtime)
+  forM_ [capture | PendingRPC _ (Just capture) _<-M.elems requests] $ \(ReplayCapture session staged)->
+    when (field "sessionId" params==Just session) $
+      modifyIORef' staged (Replay.appendReplayChunk chunk)
 
 data TurnOutput = TurnOutput !Int ![Text] !Bool
 

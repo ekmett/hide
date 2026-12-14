@@ -414,10 +414,12 @@ checks=bracket temporary removePathForcibly $ \root -> do
       batch<-receiveBatch
       let texts=map (snd . replayRole) (replayMessages batch)
           bytes=sum (map (BS.length . TE.encodeUtf8) texts)
+          entry n="entry-"<>T.pack (show (n::Int))
+          expected=if mode=="count" then map entry [12..139]
+            else [entry n<>" "<>T.replicate 4096 "界" | n<-[2..11]]
       check ("history retains recent complete messages under "++mode++" limit")
         (replayOmitted batch && length texts<=providerReplayMessageLimit && bytes<=providerReplayByteLimit &&
-          if mode=="count" then length texts==128 && head texts=="entry-12" && last texts=="entry-139"
-          else length texts==10 && "entry-2 " `T.isPrefixOf` head texts && "entry-11 " `T.isPrefixOf` last texts)
+          texts==expected)
   forM_ [(ChildProvider,"load"),(PrimaryProvider,"resume")] $ \(kind,mode)->do
     withoutHistory<-openReplay kind mode "history" >>= right "provider session without history adoption"
     bracket (pure withoutHistory) driverStop (const (noReplay "child loads and resume-only calls do not publish replay"))
