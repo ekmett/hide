@@ -29,14 +29,14 @@ supplies the navigation model.
 
 **Agents > Rename** and **Files > Rename** use single-input forms. **New Agent**
 uses named Name and Task inputs. **Tools > Resume session** uses a private
-Session ID input. **Options > Agents** uses private executable, JSON arguments
-and JSON environment inputs when no reply is running; **Options > Agent Context** chooses Global or
-Project context before opening the corresponding TOML file. **Model** and
-**Effort** use choice forms for primary, child
-and ACP completion agents. With a conversation focused, its title and **Tools >
-Conversation model** open a two-level dropdown: choose a setting, then its value.
-The title selector and Agents tree share advertised choices and configuration
-dispatch.
+Session ID input. **Options > Agents…** uses a private launch chooser and a
+private form with Name, Executable, JSON arguments and JSON environment inputs
+when no reply is running. **Options > Agent Context** chooses Global or Project
+context before opening the corresponding TOML file. With a conversation
+focused, its title and **Tools > Conversation model…** offer **Model** and
+**Reasoning effort**, then the advertised values. The Agents tree exposes
+**Model** and **Effort** actions for primary, child and ACP completion agents.
+The selector and tree share configuration dispatch.
 
 A linked handler prepares an `InputFormSpec`, `InputsFormSpec` or `ChoiceFormSpec`
 with a typed registered action. The sidebar capability embeds it in a host reply:
@@ -66,8 +66,8 @@ opening and checks it before starting the existing spawn worker. Changing the
 workspace expires that request. Once creation commits, the new agent has its own
 lifetime. Resume retains the original primary/provider/configuration receipt; a
 submitted form cannot switch a replacement provider or interrupt a newly started
-reply. Its remembered ID selects the saved provider and working directory only
-when explicitly resumed. Reading recovery metadata starts no provider.
+reply. Resuming uses the concrete launch settings and working directory saved
+with the provider session ID. Reading recovery metadata starts no provider.
 
 The checked host results support agent creation, rename, configuration, primary
 conversation Open/New/Resume, provider configuration, context-file opening and
@@ -847,10 +847,11 @@ child conversations. `Hide.AgentUI.plugin` supplies the ACP implementation.
 existing Conversation and AgentRuntime owners. Missing contributions refuse
 startup; restored transcripts and drafts remain readable.
 
-To use another ACP stdio agent, set its executable, arguments and environment
-in [Options > Agents](../conversations.md#use-another-acp-agent). The existing
+To use another ACP stdio agent, save a named launch with its executable,
+arguments and environment in **Options > Agents…**. The existing
 `Hide.AgentACP.startACPProvider` uses that launch for session negotiation and
 prompt delivery. This path needs only the agent or its ACP adapter on the host.
+[Use another ACP agent](../conversations.md#use-another-acp-agent)
 
 For another transport, implement `StartAgentProvider` from
 `Hide.Plugin.Agent` in a linked Cabal package against `hide-agent-api`. Return

@@ -614,13 +614,13 @@ excluded from the default scenes; no source file is saved and no build or commit
 is submitted.
 
 The conversation illustration replays a recorded exchange through the current
-renderer by default. Request it explicitly; an optional provider configuration
-selects a new live exchange instead. Source stepping requires a live session:
+renderer by default. To capture a new live exchange, pass a configuration file
+with the desired launch selected. Source stepping requires a live session:
 
 ```sh
 build/docs-capture/screenshots conversation
 # Optional live exchange (contacts the configured provider):
-THC_DOCS_AGENT_CONFIG="$HOME/.config/thc-edit/agents.json" build/docs-capture/screenshots conversation
+THC_DOCS_AGENT_CONFIG=/path/to/test-agents.json build/docs-capture/screenshots conversation
 THC_DOCS_DAP_PORT=4730 build/docs-capture/screenshots debug-step
 # Existing disposable hdb toy/config: counter = 41, values = [1..3],
 # stopped before print counter on Main.hs line 7.

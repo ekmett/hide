@@ -158,7 +158,7 @@ the URL without opening a browser automatically.
 | --- | --- |
 | Types, definitions, completion and diagnostics | HLS matching the package's GHC; see [Haskell](haskell.md) |
 | Repository review and operations | Git on the editor host's `PATH` |
-| Conversations | An ACP stdio provider under Options > Agents; see [conversations](conversations.md) |
+| Conversations | An ACP stdio provider configured under **Options > Agents…**. [Provider setup](conversations.md#configure-a-provider) |
 | Shells and program output | The `terminal` build described below |
 | Compile, build, or run Haskell | THC, or GHC and Cabal; add the terminal build for interactive programs. See [running](running.md). |
 | Remote editing | `hide` on both machines; see [remote editing](remote.md) |
