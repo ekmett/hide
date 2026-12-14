@@ -22,7 +22,7 @@ import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as M
 import qualified Data.Map.Lazy as Lazy
-import Data.List (nub)
+import Data.List (findIndex,nub,sort)
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -89,18 +89,22 @@ checks profile=do
   Menu.withMenus ["help"] $ \registry->do
     let definition ident=Menu.MenuDef ident "help" "reader" 0 "Same label" "" False Menu.cancelConversationAction :: Menu.MenuDef () ()
         require=either (error . show) id
-        projected entries=menuView OwnerSemantics openFile {menu=Just (9,0),contributedMenus=entries}
-        identifiers snapshot=[ident | node<-items snapshot,Just ident<-[field "id" node::Maybe [T.Text]]]
+        slot=fromMaybe (error "Help menu is missing") (findIndex (\(title,_,_)->title=="Help") menus)
+        projected entries=menuView OwnerSemantics openFile {menu=Just (slot,0),contributedMenus=entries}
+        identifiers snapshot=sort <$> traverse (field "id") (filter ((=="Same label") . nameOf) (items snapshot))
+        identifier ref=["menu","help","contribution",Menu.menuEpoch ref,T.pack (show (Menu.menuGeneration ref)),"0"]
     first<-require <$> Menu.contributeMenu registry (definition "example.first")
-    _<-require <$> Menu.contributeMenu registry (definition "example.second")
+    second<-require <$> Menu.contributeMenu registry (definition "example.second")
     entries<-Menu.menuSnapshot registry
-    let before=identifiers (projected entries)
-    check "same-label contributions have distinct opaque registration identities" (length before==5 && length (nub before)==5)
+    check "same-label contributions have distinct opaque registration identities"
+      (identifier first/=identifier second &&
+        identifiers (projected entries)==Just (sort [identifier first,identifier second]))
     _<-Menu.retireMenu registry first
-    _<-require <$> Menu.contributeMenu registry (definition "example.first")
+    replacementRef<-require <$> Menu.contributeMenu registry (definition "example.first")
     replacement<-Menu.menuSnapshot registry
-    let after=identifiers (projected replacement)
-    check "retired contribution cannot reuse a new reader identity" (length after==5 && length [key | key<-before,key `notElem` after]==1)
+    check "re-registering a contribution retires its old reader identity and preserves its sibling"
+      (identifier replacementRef/=identifier first &&
+        identifiers (projected replacement)==Just (sort [identifier replacementRef,identifier second]))
   Menu.withMenus ["debug"] $ \registry->do
     let definition=Menu.MenuDef "hide.debug.toggle-breakpoint" "debug" "reader" 0 "Registered breakpoint" "" False Menu.cancelConversationAction :: Menu.MenuDef () ()
     _<-either (error . show) pure =<< Menu.contributeMenu registry definition

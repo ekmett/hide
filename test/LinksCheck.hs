@@ -19,6 +19,7 @@ import Control.Monad (unless,forM_)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
 import qualified Data.ByteString as BS
+import Data.List (findIndex)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Graphics.Vty as V
@@ -120,7 +121,10 @@ checks=bracket temporary removePathForcibly $ \root->do
       let (back,effects)=handleEvent backKey jumped
           restored state=documentMarkdownPath (doc state)==Just keyboardPath && snapshot state==snapshot original
           pending=helpLinkOrigin jumped <$> focusedHelp jumped
-          helpMenu=(length menus-1,1)
+          helpSlot=maybe (error "Help menu is missing") id (findIndex (\(title,_,_)->title=="Help") menus)
+          backRow=maybe (error "Help Back menu row is missing") id
+            (findIndex (\(MenuItem _ _ command)->command==HelpBack) (menuItemsFor jumped helpSlot))
+          helpMenu=(helpSlot,backRow)
           (menuBack,menuEffects)=handleEvent enter jumped {menu=Just helpMenu}
           (underMenu,_)=handleEvent backKey jumped {menu=Just helpMenu}
           (underDialog,_)=handleEvent backKey (message "Message" [] jumped)
@@ -151,7 +155,7 @@ checks=bracket temporary removePathForcibly $ \root->do
               (M.fromList [("hide.help.back",["F11"]),("hide.cursor.left",["Left","Alt+Left"])])))
             ordinary=frontend source M.empty
             applyKey chord mods=fst . Protocol.applyInput (Protocol.Key chord mods)
-            backCaption state=[menuShortcut state item | item@(MenuItem _ _ HelpBack)<-menuItemsFor state (length menus-1)]
+            backCaption state=[menuShortcut state item | item@(MenuItem _ _ HelpBack)<-menuItemsFor state helpSlot]
             target state=documentMarkdownPath (doc state)==documentMarkdownPath (doc jumped)
         check "Help shortcuts use the active platform's map"
           (lookup "Alt+Left" (focusedBindingChords stock)==Just "hide.help.back" &&
