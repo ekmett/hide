@@ -317,9 +317,11 @@ withConversationAt=withGuardedConversationAt Nothing
 -- | Scope native ACP admission through the optional session Warden. Judgment
 -- runs only on request workers; absent runtime preserves ordinary admission.
 withGuardedConversationAt :: Maybe WardenRuntime -> Maybe StartAgentProvider -> Maybe ConversationPresenter -> Maybe (InputDeclaration PrimaryInputServices) -> Maybe (InputDeclaration ChildInputServices) -> C.Consoles -> FilePath -> (ConversationState -> IO a) -> IO a
-withGuardedConversationAt=withConversationResumeWriter persistAgentResumeRecord
+withGuardedConversationAt=withConversationResumeWriter id
 
-withConversationResumeWriter :: (FilePath -> ProviderLaunch -> FilePath -> Text -> IO (Either Text ())) -> Maybe WardenRuntime -> Maybe StartAgentProvider -> Maybe ConversationPresenter -> Maybe (InputDeclaration PrimaryInputServices) -> Maybe (InputDeclaration ChildInputServices) -> C.Consoles -> FilePath -> (ConversationState -> IO a) -> IO a
+type PersistResumeRecord = FilePath -> ProviderLaunch -> FilePath -> Text -> IO (Either Text ())
+
+withConversationResumeWriter :: (PersistResumeRecord -> PersistResumeRecord) -> Maybe WardenRuntime -> Maybe StartAgentProvider -> Maybe ConversationPresenter -> Maybe (InputDeclaration PrimaryInputServices) -> Maybe (InputDeclaration ChildInputServices) -> C.Consoles -> FilePath -> (ConversationState -> IO a) -> IO a
 withConversationResumeWriter persistResume warden factory presenter primary child consoles root action = W.withWindowScope $ \scope->Command.withRegistry $ \registry->Command.withRegistry $ \childRegistry->Command.withRegistry $ \settingsRegistry->do
   settingsRead<-Command.registerCommand settingsRegistry (Command.CommandDef "hide.agent-settings.read" "Read public conversation settings"
     (Command.Codec Null (const (Right ())) (const Null))
@@ -340,7 +342,7 @@ withConversationResumeWriter persistResume warden factory presenter primary chil
       savedName=either (const Nothing) (Just . selectedLaunchName) catalogue
   resumePath<-conversationSessionPath directory
   remembered<-readAgentResumeRecord resumePath
-  withResumeWriter (\(providerLaunch,cwd,sid)->persistResume resumePath providerLaunch cwd sid) $ \writer->do
+  withResumeWriter (\(providerLaunch,cwd,sid)->persistResume persistAgentResumeRecord resumePath providerLaunch cwd sid) $ \writer->do
     editors<-newIORef M.empty
     identity<-newUnique
     ref<-newIORef State

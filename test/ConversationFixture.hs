@@ -5,10 +5,11 @@ module ConversationFixture
   ( draftBuffer, draftAt, sameDraftRoot, editorEffect, submit
   , sessionMenuAction, humanMenuAction, withHumanMenuAction
   , withConversationMenusFixture, withConversationMenuOwners
-  , awaitResumeRecord, field, check, temporary
+  , withObservedResumeWrites, readSavedResumeRecord, field, check, temporary
   ) where
 
 import Control.Concurrent (threadDelay)
+import qualified Control.Concurrent.STM as STM
 import Control.Exception (IOException,try)
 import Control.Monad (unless,when)
 import Data.Aeson (FromJSON,Value,eitherDecodeStrict',decodeStrict',withObject,(.:))
@@ -151,13 +152,34 @@ submit :: ConversationState -> ChatSubmit -> Desktop -> IO Desktop
 submit runtime action d=let (next,effects)=runCommand (SubmitChat action) d in
   snd <$> conversationEffects runtime (\value _->pure (False,value)) next effects
 
-awaitResumeRecord :: FilePath -> T.Text -> IO (Maybe Value)
-awaitResumeRecord path expected=timeout 5000000 loop >>= maybe (error "Resume record was not saved") pure
-  where
-    loop=do
-      loaded<-try (BS.readFile path) :: IO (Either IOException BS.ByteString)
-      let record=either (const Nothing) decodeStrict' loaded
-      if (record >>= field "sessionId")==Just expected then pure record else threadDelay 1000 >> loop
+type ResumeWrite = FilePath -> Provider.ProviderLaunch -> FilePath -> T.Text -> IO (Either T.Text ())
+
+-- Observe the actual atomic writer before opening its destination. In
+-- particular, a reader should never contend with Windows file replacement.
+withObservedResumeWrites :: ((ResumeWrite -> ResumeWrite) -> (String -> FilePath -> T.Text -> IO (Maybe Value)) -> IO a) -> IO a
+withObservedResumeWrites action=do
+  receipts<-STM.newTQueueIO
+  let observe persist path launch cwd sid=do
+        result<-persist path launch cwd sid
+        STM.atomically (STM.writeTQueue receipts (sid,either (const False) (const True) result))
+        pure result
+      await label path expected=do
+        completed<-timeout 5000000 (STM.atomically (STM.readTQueue receipts))
+        case completed of
+          Nothing->fail (label++": Resume writer did not finish")
+          Just (sid,_) | sid/=expected->fail (label++": Resume writer completed for an unexpected acquisition")
+          Just (_,False)->fail (label++": Resume writer rejected the save")
+          Just (_,True)->readSavedResumeRecord label path expected
+  action observe await
+
+readSavedResumeRecord :: String -> FilePath -> T.Text -> IO (Maybe Value)
+readSavedResumeRecord label path expected=do
+  loaded<-try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+  case loaded of
+    Left _->fail (label++": Resume record could not be read after the write")
+    Right bytes->case decodeStrict' bytes of
+      Just record | field "sessionId" record==Just expected->pure (Just record)
+      _->fail (label++": Resume record did not contain the expected session ID")
 
 field :: FromJSON a => T.Text -> Value -> Maybe a
 field key=parseMaybe (withObject "object" (.: K.fromText key))

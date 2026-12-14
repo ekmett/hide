@@ -850,8 +850,8 @@ resumePreservationChecks=withTextPresentation $ \presentation->
           maybe (error "Missing primary checkpoint items") pure items
         labels items=[label | item<-items,Just label<-[field "content" item >>= field "label" :: Maybe T.Text]]
         messages items=[text | item<-items,Just text<-[field "content" item >>= field "markdown" :: Maybe T.Text]]
-    C.withConsoles $ \consoles->
-      withConversationAt (Just acquire) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
+    withObservedResumeWrites $ \observeResume awaitResumeRecord->C.withConsoles $ \consoles->
+      withConversationResumeWriter observeResume Nothing (Just acquire) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
         shown<-action runtime "show" [] (initialDesktop (100,40))
         sent<-action runtime "send" ["0","initial","false","false","false"] shown
         (_,releaseInitial)<-timeout 3000000 (takeMVar entered) >>= maybe (error "First query did not enter gated startup") pure
@@ -861,6 +861,8 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         completed<-await runtime "initial transcript completed" (\d->not (agentReplying d) && hasOld d) starting
         check "implicit startup adopts settings and usage newer than the driver snapshot"
           (hasMetadata "initial-update" 20 completed)
+        let resumePath=root </> "config" </> "thc-edit" </> "agent-session.json"
+        _<-awaitResumeRecord "implicit startup" resumePath "original"
         let drafted=draftAt (newBuffer "keep this unsent draft") (Selection 5 9) completed
             originalSource=primarySource completed
             awaitPending sid d=do
@@ -908,7 +910,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
         check "successful resume replaces the transcript and retains the unsent draft" (not (hasOld resumed) && keptSuccess)
         check "Resume adopts the latest staged settings and usage from its own acquisition"
           (hasMetadata "latest-success" 30 resumed)
-        resumeRecord<-awaitResumeRecord (root </> "config" </> "thc-edit" </> "agent-session.json") "success"
+        resumeRecord<-awaitResumeRecord "successful Resume" resumePath "success"
         check "successful resume persists the adopted session"
           ((resumeRecord >>= field "sessionId")==Just ("success"::T.Text))
         adoptedItems<-checkpoint resumed
@@ -985,7 +987,6 @@ resumePreservationChecks=withTextPresentation $ \presentation->
               "User: First live query after Resume","Bot: "<>oldText])
 
         let prior=primarySource live
-            resumePath=root </> "config" </> "thc-edit" </> "agent-session.json"
             expectRetained label d=do
               saved<-decodeStrict' <$> BS.readFile resumePath
               items<-checkpoint d
@@ -1027,7 +1028,7 @@ resumePreservationChecks=withTextPresentation $ \presentation->
           . (null replacedItems &&) =<< sameDraftRoot drafted replaced
         check "New adopts the latest staged settings and usage from its own acquisition"
           (hasMetadata "latest-new" 40 replaced)
-        freshRecord<-awaitResumeRecord resumePath "original"
+        freshRecord<-awaitResumeRecord "successful New" resumePath "original"
         check "successful New updates the saved provider session"
           ((freshRecord >>= field "sessionId")==Just ("original"::T.Text))
   where
@@ -2160,7 +2161,8 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
           check "cancelled context result never sends a prompt"
             (not (any (T.isInfixOf "cancel before send" . json) entries) && contents (composerBuffer settled)=="newer human draft")
 #endif
-    C.withConsoles $ \consoles -> withConversation (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles $ \runtime -> do
+    fixtureDirectory<-getCurrentDirectory
+    withObservedResumeWrites $ \observeResume awaitResumeRecord->C.withConsoles $ \consoles -> withConversationResumeWriter observeResume Nothing (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles fixtureDirectory $ \runtime -> do
       configured<-configure runtime ("yes"::T.Text) desktop
       check "configuration saved to isolated XDG directory" =<< doesFileExist (settings </> "agents.json")
       streamed<-prompt runtime "stream" configured >>= done runtime >>= await runtime "adopted streamed body" (\d->"[completed] Local tool" `T.isInfixOf` conversationText d && "Hello" `T.isInfixOf` conversationText d)
@@ -2318,7 +2320,7 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
         (serial,Just _)->serial==copySerial
         _->False) copyRequested
       check "copy retains raw Markdown" ("**bold text**" `T.isInfixOf` clipboard copied)
-      savedSession<-awaitResumeRecord (settings </> "agent-session.json") "fixture-session"
+      savedSession<-awaitResumeRecord "provider fixture startup" (settings </> "agent-session.json") "fixture-session"
       check "session ID persisted" ((savedSession >>= field "sessionId")==Just ("fixture-session"::T.Text))
       permission<-prompt runtime "permission" copied >>= modal runtime
       check "permission is not answered before user choice" . (==Nothing) =<< response "permission-1"
@@ -2644,13 +2646,15 @@ checks profile = (composerCodeChecks profile >>) $ withTextPresentation $ \prese
     let editorSessions=[(replicate 48 'a',"resume-a"::T.Text,root),(replicate 48 'b',"resume-b",root </> "other-project")]
         withEditor ident action=bracket (lookupEnv "THC_EDIT_SESSION" <* setEnv "THC_EDIT_SESSION" ident) (restoreEnvironment "THC_EDIT_SESSION") (const action)
         resumeId d=case [value | Just dg<-[dialog d],field'<-fields dg,value<-case field' of Input "Session ID" text _->[text]; SelectedInput "Session ID" text _->[text]; _->[]] of value:_->Just value; _->Nothing
-    forM_ editorSessions $ \(ident,providerId,providerRoot) -> withEditor ident $ C.withConsoles $ \consoles -> withConversation (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles $ \runtime -> do
-      offered<-send runtime "resume" [] desktop
-      check "new editor session does not inherit another session resume ID" (resumeId offered==Just "")
-      configured<-configure runtime ("yes"::T.Text) desktop {sideTree=fmap (\tree->tree {treeRoot=providerRoot}) (sideTree desktop)}
-      _<-send runtime "load" ["0",providerId] configured >>= connectionState runtime True "per-editor resume record"
+    forM_ editorSessions $ \(ident,providerId,providerRoot) -> withEditor ident $ do
+      C.withConsoles $ \consoles -> withConversation (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles $ \runtime -> do
+        offered<-send runtime "resume" [] desktop
+        check "new editor session does not inherit another session resume ID" (resumeId offered==Just "")
+        configured<-configure runtime ("yes"::T.Text) desktop {sideTree=fmap (\tree->tree {treeRoot=providerRoot}) (sideTree desktop)}
+        _<-send runtime "load" ["0",providerId] configured >>= connectionState runtime True "per-editor resume record"
+        pure ()
       sidecar<-(++".agent.json") <$> checkpointPath ident
-      saved<-awaitResumeRecord sidecar providerId
+      saved<-readSavedResumeRecord "per-editor resume record" sidecar providerId
       check "provider resume record is saved beside its editor checkpoint"
         ((saved >>= field "sessionId")==Just providerId && (saved >>= field "cwd")==Just providerRoot)
     C.withConsoles $ \consoles -> withConversation (ProviderPlugin.pluginAgentProvider Hide.AgentUI.plugin) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) (Just ConversationInput.childInput) consoles $ \runtime -> do

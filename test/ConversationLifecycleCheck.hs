@@ -39,7 +39,6 @@ import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Menu as HideMenu
 import qualified Hide.Plugin.Provider as Provider
 import Hide.Session (checkpointPath,newSessionRecord,sessionId)
-import Hide.SessionServices (persistPrivateSettings)
 import qualified Hide.SidebarCommands as SidebarHost
 import System.Directory (createDirectory,createDirectoryIfMissing,removeDirectory,removeFile,removePathForcibly)
 import System.Environment (lookupEnv,setEnv,unsetEnv)
@@ -77,15 +76,14 @@ resumePersistenceChecks=bracket temporary removePathForcibly $ \root->
           requested->Right (AH.AgentDriver root (fromMaybe "first" requested) caps
             (const (pure (Right caps))) (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult)))
             (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering")))
-        persistResume path launch cwd ident=do
+        persistResume persistRecord path launch cwd ident=do
           modifyIORef' attempts (++[ident])
           case ident of
             "first"->putMVar firstSave () >> takeMVar releaseFirst >> pure (Left "Outdated write failure.")
             "latest"->do
               putMVar newestSave path
               takeMVar releaseNewest
-              persistPrivateSettings path (object ["sessionId" .= ident,"cwd" .= cwd,
-                "provider" .= object ["executable" .= Provider.executable launch]])
+              persistRecord path launch cwd ident
             _->pure (Left "Unexpected queued record.")
         await label io=timeout 5000000 io >>= maybe (error label) pure
         waitFor runtime predicate d=do
