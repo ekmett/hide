@@ -39,7 +39,7 @@ import SourceWindowFixture (sourceFixtureBuffer)
 import Control.Concurrent (threadDelay)
 
 import Control.Concurrent.Async (withAsync,wait,cancel,poll)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryReadMVar)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import qualified Control.Concurrent.STM as STM
 import Control.Exception (bracket, evaluate)
 import Control.DeepSeq (force)
@@ -50,7 +50,7 @@ import qualified Data.ByteString.Char8 as B8
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
-import Data.Maybe (mapMaybe, fromMaybe, listToMaybe, isJust)
+import Data.Maybe (mapMaybe, fromMaybe, listToMaybe)
 import Data.Time (UTCTime(..), fromGregorian, secondsToDiffTime, minutesToTimeZone, addUTCTime)
 import Data.List (find,findIndex,mapAccumL)
 import Data.IORef (newIORef,writeIORef,readIORef,modifyIORef',atomicModifyIORef')
@@ -86,7 +86,6 @@ import qualified Hide.Plugin.WindowRead as WR
 import qualified Hide.Plugin.BufferRead as BufferRead
 import qualified Hide.App as App
 import Hide.GuestAccess (guestCommandAllowed,guestCommandAllowedIn,guestEffectsAllowed,protectedBuffer,readableAt,sanitizedPreparedContent)
-import Hide.Accessibility (SemanticAudience(..),dialogSemantics)
 import qualified Hide.AgentTranscript as AgentTranscript
 import Hide.Plugin.Transcript (BodyItemId(..))
 import qualified Hide.ConversationInput as ConversationInput

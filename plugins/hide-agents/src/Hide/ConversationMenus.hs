@@ -82,7 +82,7 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
       editProvider captured=launchForm captured EditLaunch "Agent launch"
         (maybe "" id (operationCurrentProviderName captured)) (operationProvider captured)
       addProvider captured=providerForm (operationReceipt captured) CreateLaunch "Add agent launch"
-        (M.fromList [("name",""),("executable",""),("arguments","[]"),("environment","{}")])
+        (M.fromList [("name",""),("executable",""),("arguments","[]"),("environment","{}")] :: M.Map Text Text)
   configure<-command "hide.agents.configure" "Save agent launch" (\ctx (receipt,mode,fields)->case human ctx of
     Left err->pure (Left (CommandRejected err))
     Right ()->case (,) <$> agentLaunchName (fields M.! "name") <*> parseProvider fields of
@@ -139,9 +139,9 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
         (Form.ChoiceFormSpec "Agents" prompt choices initial "Continue")
         (Form.formAction registry chooseProvider (\choice->(captured,choice)) (\_ reply->pure reply))
       pure (Sidebar.formReply forms <$> prepared))
-  editContext<-command "hide.agents.edit-context" "Edit agent context" (\ctx (receipt,scope)->pure $ do
+  editContext<-command "hide.agents.edit-context" "Edit agent context" (\ctx (receipt,scopeName)->pure $ do
     either (Left . CommandRejected) Right (human ctx)
-    selected<-case scope of
+    selected<-case scopeName of
       "global"->Right GlobalContext
       "project"->Right ProjectContext
       _->Left (InvalidArguments "Choose Global or Project context.")

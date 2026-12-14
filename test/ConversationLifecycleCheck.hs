@@ -158,10 +158,10 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
           modifyIORef' launches (++[executable])
           if executable=="default-fixture" then putMVar failedStart () >> takeMVar rejectStart >> pure (Left "Fixture startup refused.")
           else pure (Right (AH.AgentDriver root "queue-fixture" caps (const (pure (Right caps)))
-            (\turn message _ submission->do
+            (\turn queryMessage _ submission->do
               admitted<-STM.atomically (Provider.claimProviderSubmission submission)
               unless admitted (error "Queue fixture submission expired")
-              let text=AH.messageText message
+              let text=AH.messageText queryMessage
               modifyIORef' deliveries (++[(executable,text)])
               if text=="first ordered query" then pure (Right (Provider.ProviderTurn turn
                 (Provider.ProviderReply (tryReadMVar finishFirst) (takeMVar finishFirst) (pure ())) (pure ())))
@@ -332,9 +332,9 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
       check "an edit from another display attachment is rejected before writing"
         ("expired" `T.isInfixOf` status stale &&
           (unchanged >>= field "launches" >>= field "Saved" >>= field "executable")==Just ("saved-after-disconnect"::T.Text))
-      accepted<-submitEdit offline >>= await runtime "open edit saves after the captured provider disconnects"
+      editAccepted<-submitEdit offline >>= await runtime "open edit saves after the captured provider disconnects"
         (pure . (=="Agent configuration saved.") . status)
-      savedEdit<-captureConversationOperation runtime accepted >>= either (error . T.unpack) pure
+      savedEdit<-captureConversationOperation runtime editAccepted >>= either (error . T.unpack) pure
       check "the disconnected edit retains the typed values" (Session.operationProvider savedEdit==submittedEdit)
 
     withConversationAt Nothing (Just AgentTranscript.presentConversation)
@@ -386,7 +386,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
               captured<-target runtime d
               apply runtime [ConversationSessionAction (Session.ConfigureConversation
                 (Session.operationReceipt captured) selection)] d
-            wait runtime label predicate d=timeout 5000000 (loop d) >>= maybe (error label) pure
+            awaitCatalogue runtime label predicate d=timeout 5000000 (loop d) >>= maybe (error label) pure
               where loop current=do
                       next<-Conversation.tickConversation runtime current
                       if predicate next then pure next else threadDelay 1000 >> loop next
@@ -466,7 +466,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
           -- representation expands each control character to a six-byte escape.
           let expands=Provider.ProviderLaunch "fixture" [replicate (180*1024) '\x01'] []
           pending<-configure runtime (Session.SaveProvider Session.EditLaunch "Oversized" expands) initial
-          rejected<-wait runtime "oversized catalogue save is rejected" (T.isInfixOf "1 MiB" . status) pending
+          rejected<-awaitCatalogue runtime "oversized catalogue save is rejected" (T.isInfixOf "1 MiB" . status) pending
           after<-target runtime rejected
           check "oversized encoded save keeps the current launch and the submitted retry"
             (Session.operationCurrentProviderName after==Just "Repaired" &&
@@ -483,7 +483,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
               Nothing->False)
           let draft=draftAt (newBuffer "keep my query") (Selection 2 5) shown
           requested<-submit runtime QuerySubmit draft
-          refused<-wait runtime "invalid catalogue rejects Query" unavailable requested
+          refused<-awaitCatalogue runtime "invalid catalogue rejects Query" unavailable requested
           newRefused<-sessionMenuAction runtime AgentNew Nothing refused
           untouched<-sameDraftRoot draft newRefused
           check "Query and New preserve the draft while blocked" (untouched && unavailable newRefused)
@@ -494,12 +494,12 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
           check "invalid settings never acquire a fallback provider" . null =<< readIORef invoked
 
           attempted<-configure runtime (Session.SaveProvider Session.EditLaunch "Unsaved" retry) newRefused
-          rejected<-wait runtime "failed save settles" unavailable attempted
+          rejected<-awaitCatalogue runtime "failed save settles" unavailable attempted
           rejectedTarget<-target runtime rejected
           check "a failed save preserves entered launch settings"
             (retryLaunch rejectedTarget==Just retry)
           retryReload<-configure runtime Session.ReloadProviderLaunches rejected
-          remained<-wait runtime "invalid file reload settles" unavailable retryReload
+          remained<-awaitCatalogue runtime "invalid file reload settles" unavailable retryReload
           remainedTarget<-target runtime remained
           check "failed reload preserves the retry and file bytes"
             (retryLaunch remainedTarget==Just retry)
@@ -507,7 +507,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
 
           BL.writeFile path saved
           loading<-configure runtime Session.ReloadProviderLaunches remained
-          loaded<-wait runtime "repaired launch catalogue reloads" ((=="Agent launch settings reloaded.").status) loading
+          loaded<-awaitCatalogue runtime "repaired launch catalogue reloads" ((=="Agent launch settings reloaded.").status) loading
           loadedTarget<-target runtime loaded
           check "reload selects the repaired profile and retains the unsaved retry"
             (Session.operationProviderProblem loadedTarget==Nothing && Session.operationCurrentProviderName loadedTarget==Just "Repaired" &&
@@ -515,7 +515,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
           check "reloading neither writes nor starts a provider" . null =<< readIORef invoked
           check "reload leaves the repaired file bytes intact" . (==saved) =<< BL.readFile path
           sent<-submit runtime QuerySubmit loaded
-          _<-wait runtime "repaired launch connects and submits the existing draft"
+          _<-awaitCatalogue runtime "repaired launch connects and submits the existing draft"
             (\d->not (agentReplying d) && T.null (contents (composerBuffer d))) sent
           check "only the repaired launch receives the query" . (==[(launch,Nothing)]) =<< readIORef invoked
 
@@ -523,7 +523,7 @@ launchCatalogueChecks=bracket temporary removePathForcibly $ \root->
         withRuntime $ \runtime->do
           shown<-apply runtime [AgentAction "show" []] initial
           resumed<-sessionMenuAction runtime AgentResume (Just "remembered-fixture") shown
-          _<-wait runtime "remembered concrete Resume succeeds" ((=="Conversation ready.").status) resumed
+          _<-awaitCatalogue runtime "remembered concrete Resume succeeds" ((=="Conversation ready.").status) resumed
           check "saved Resume still uses its recorded concrete launch" .
             (==[(launch,Nothing),(launch,Just "remembered-fixture")]) =<< readIORef invoked
   where
@@ -543,19 +543,19 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
         current runtime d=captureConversationOperation runtime d >>= either (error . T.unpack) pure
         submitLaunch runtime d captured selection=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d
           [ConversationSessionAction (Session.ConfigureConversation (Session.operationReceipt captured) selection)]
-        awaitRetry runtime d=timeout 5000000 (wait d) >>= maybe (error "Launch retry was not retained") pure
+        awaitRetry runtime d=timeout 5000000 (loop d) >>= maybe (error "Launch retry was not retained") pure
           where
-            wait desktop=do
+            loop desktop=do
               next<-Conversation.tickConversation runtime desktop
               target<-captureConversationOperation runtime next
               case target of
                 Right captured | isJust (Session.operationProviderRetry captured)->pure (next,captured)
-                _->threadDelay 1000 >> wait next
-        awaitNotice runtime notice d=timeout 5000000 (wait d) >>= maybe (error ("Missing launch notice: "++T.unpack notice)) pure
+                _->threadDelay 1000 >> loop next
+        awaitNotice runtime notice d=timeout 5000000 (loop d) >>= maybe (error ("Missing launch notice: "++T.unpack notice)) pure
           where
-            wait desktop=do
+            loop desktop=do
               next<-Conversation.tickConversation runtime desktop
-              if notice `T.isInfixOf` status next then pure next else threadDelay 1000 >> wait next
+              if notice `T.isInfixOf` status next then pure next else threadDelay 1000 >> loop next
         expectedRetry=Provider.ProviderLaunch "unsaved" ["--keep"] [("TOKEN","unsaved-value")]
     createDirectoryIfMissing True directory
     let flat=encode (object ["executable" .= ("original"::T.Text),"arguments" .= (["--stdio"]::[T.Text]),
@@ -580,15 +580,15 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
         let effects=SidebarHost.sidebarEffects forms (MenuHost.menuEffects menuOwner (conversationEffects first (\desktop _->pure (False,desktop))))
             act (desktop,requests)=snd <$> effects desktop requests
             tick desktop=MenuHost.tickMenus menuOwner effects desktop >>= SidebarHost.tickSidebar forms effects >>= Conversation.tickConversation first
-            awaitForm title d=timeout 5000000 (wait d) >>= maybe (error ("Missing removal form: "++T.unpack title)) pure
+            awaitForm title d=timeout 5000000 (loop d) >>= maybe (error ("Missing removal form: "++T.unpack title)) pure
               where
-                wait desktop=do
+                loop desktop=do
                   next<-tick desktop
-                  if (dialogTitle <$> dialog next)==Just title then pure next else threadDelay 1000 >> wait next
+                  if (dialogTitle <$> dialog next)==Just title then pure next else threadDelay 1000 >> loop next
             choose label desktop=case dialog desktop of
-              Just dg | [ListBox prompt options _]<-fields dg,
+              Just dg | [ListBox fieldPrompt options _]<-fields dg,
                         index:_<-[n | (n,value)<-zip [0..] options,value==label]->
-                act (runCommand DialogAccept desktop {dialog=Just dg {fields=[ListBox prompt options index]}})
+                act (runCommand DialogAccept desktop {dialog=Just dg {fields=[ListBox fieldPrompt options index]}})
               _->error "Missing removal choice"
         beforeCancel<-BL.readFile file
         metadata<-HideMenu.menuSnapshot (MenuHost.menuContributions menuOwner)
