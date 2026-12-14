@@ -8,7 +8,7 @@
 -- Stability   : experimental
 -- Portability : CPP, OverloadedStrings
 
-module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, withConversationMenusFixture, humanMenuAction) where
+module ConversationCheck (checks, composerCodeChecks, draftReceiptChecks, completionOrderChecks, modelChoiceChecks, questionInsertionChecks, resumePreservationChecks, withConversationMenusFixture, humanMenuAction) where
 import AgentHubCheck (completedTurn)
 import qualified Hide.Plugin.ConversationSession as Session
 import qualified Hide.Plugin.Provider as Provider
@@ -755,6 +755,114 @@ completionOrderChecks=withTextPresentation $ \presentation->
       state<-agentSettingsReply runtime disconnected >>= id >>= either (error . T.unpack) pure
       check "a sampled completion cannot overwrite the disconnect from the same drain"
         (field "connected" state==Just False && status disconnected=="Agent disconnected.")
+  where
+    scoped name value action=bracket (lookupEnv name <* put value) put (const action)
+      where put=maybe (unsetEnv name) (setEnv name)
+
+resumePreservationChecks :: IO ()
+resumePreservationChecks=withTextPresentation $ \presentation->
+  bracket temporary removePathForcibly $ \root->
+  scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
+  scoped "XDG_DATA_HOME" (Just (root </> "data")) $
+  scoped "THC_EDIT_SESSION" Nothing $ do
+    entered<-newEmptyMVar
+    release<-newEmptyMVar
+    let caps=AH.Capabilities False True False []
+        toolUpdate call=ProviderAgent.ProviderTool (object ["toolCallId" .= (call::T.Text)])
+        acquire _ _ _ _ _ host request emit=do
+          let startId=AH.startResume request
+              driver=AH.AgentDriver root (fromMaybe "original" startId) caps (const (pure (Right caps)))
+                (\turn _ _ submission->do
+                  admitted<-STM.atomically (Provider.claimProviderSubmission submission)
+                  unless admitted (error "Resume fixture submission expired")
+                  completedTurn turn $ do
+                    content<-maybe (error "Resume fixture is missing its content callback") pure (ProviderAgent.providerContent host)
+                    content (Just turn) (ProviderAgent.ProviderMessage "Agent" "Original transcript text")
+                    pure (Right Null)) (pure ()) (pure ()) (\_ _ _->pure (Left "No steering"))
+          case startId of
+            Nothing->pure (Right driver)
+            Just sid->do
+              content<-maybe (error "Resume fixture is missing its content callback") pure (ProviderAgent.providerContent host)
+              content Nothing (toolUpdate ("load-tool-"<>sid))
+              content Nothing (ProviderAgent.ProviderPlan (object ["resume" .= sid]))
+              putMVar entered (content Nothing (toolUpdate "late-retired-tool"))
+              takeMVar release
+              case sid of
+                "failure"->pure (Left "Provider refused this session.")
+                "closed"->emit ProviderAgent.ProviderClosed >> pure (Right driver)
+                _->pure (Right driver)
+        action runtime name args d=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d [AgentAction name args]
+        await runtime label accept desktop=timeout 8000000 (loop desktop) >>= maybe (error ("Resume preservation: "++label)) pure
+          where loop d=do
+                  next<-tickPresented presentation runtime d
+                  if accept next then pure next else threadDelay 1000 >> loop next
+        oldText="Original transcript text"
+        hasOld=T.isInfixOf oldText . conversationText
+        primarySource d=conversationSource =<< M.lookup "" (conversationViews d)
+        failed d=maybe False ((=="Cannot start agent") . dialogTitle) (dialog d)
+        checkpointItems path d=do
+          writeCheckpoint path d >>= either (error . T.unpack) pure
+          recorded<-decodeStrict' <$> BS.readFile path
+          let items=do
+                views<-recorded >>= field "conversationViews" :: Maybe [Value]
+                primary<-find ((==Just (""::T.Text)) . field "target") views
+                field "body" primary >>= field "items" :: Maybe [Value]
+          maybe (error "Missing primary checkpoint items") pure items
+        labels items=[label | item<-items,Just label<-[field "content" item >>= field "label" :: Maybe T.Text]]
+    C.withConsoles $ \consoles->
+      withConversationAt (Just acquire) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
+        shown<-action runtime "show" [] (initialDesktop (80,25))
+        sent<-action runtime "send" ["0","initial","false","false","false"] shown
+        completed<-await runtime "initial transcript completed" (\d->not (agentReplying d) && hasOld d) sent
+        let drafted=draftAt (newBuffer "keep this unsent draft") (Selection 5 9) completed
+            originalSource=primarySource completed
+            awaitPending sid d=do
+              loading<-sessionMenuAction runtime AgentResume (Just sid) d
+              late<-timeout 3000000 (takeMVar entered) >>= maybe (error "Resume candidate did not enter gated startup") pure
+              pending<-tickPresented presentation runtime loading
+              check "pending resume retains the previous transcript and source"
+                (agentReplying pending && hasOld pending && originalSource/=Nothing && primarySource pending==originalSource)
+              pure (pending,late)
+            checkpoint=checkpointItems (root </> "pending-resume.checkpoint")
+        originalItems<-checkpoint drafted
+        (pending,lateRetired)<-awaitPending "failure" drafted
+        savedMessages<-checkpoint pending
+        check "a pending resume checkpoint retains the original transcript"
+          (savedMessages==originalItems && any (\item->(field "content" item >>= field "markdown")==Just oldText) savedMessages)
+        queued<-submit runtime QuerySubmit pending
+        putMVar release ()
+        failure<-await runtime "provider refused resume" failed queued
+        kept<-sameDraftRoot drafted failure
+        check "failed resume keeps the existing transcript and queued draft"
+          (hasOld failure && kept && composerSelection failure==composerSelection drafted && agentQueued failure==0)
+        let dismissed=fst (runCommand DialogCancel failure)
+        (cancelling,_)<-awaitPending "cancelled" dismissed
+        cancelled<-action runtime "cancel" [] cancelling
+        settled<-tickPresented presentation runtime cancelled
+        keptCancel<-sameDraftRoot drafted settled
+        check "cancelled resume keeps the existing transcript and draft"
+          (hasOld settled && keptCancel && not (agentReplying settled))
+        (closing,_)<-awaitPending "closed" settled
+        repeatedItems<-checkpoint closing
+        check "repeated resume after failure and cancellation retains the same checkpoint source"
+          (repeatedItems==originalItems)
+        putMVar release ()
+        closed<-await runtime "provider closed before adoption" failed closing
+        check "a provider closing before resume adoption keeps the transcript"
+          (hasOld closed && "disconnected while resuming" `T.isInfixOf` status closed)
+        (loading,_)<-awaitPending "success" (fst (runCommand DialogCancel closed))
+        lateRetired
+        putMVar release ()
+        resumed<-await runtime "new transcript adopted"
+          (\d->not (agentReplying d) && primarySource d/=originalSource && not (hasOld d)) loading
+        keptSuccess<-sameDraftRoot drafted resumed
+        check "successful resume replaces the transcript and retains the unsent draft" (not (hasOld resumed) && keptSuccess)
+        resumeRecord<-decodeStrict' <$> BS.readFile (root </> "config" </> "thc-edit" </> "agent-session.json")
+        check "successful resume persists the adopted session"
+          ((resumeRecord >>= field "sessionId")==Just ("success"::T.Text))
+        adoptedItems<-checkpoint resumed
+        check "successful resume adopts each candidate tool and plan once without retired notifications"
+          (labels adoptedItems==["load-tool-success","Plan"])
   where
     scoped name value action=bracket (lookupEnv name <* put value) put (const action)
       where put=maybe (unsetEnv name) (setEnv name)

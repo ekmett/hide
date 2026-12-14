@@ -240,6 +240,8 @@ editor session selected by `--resume`.
 Resumption uses capabilities advertised by the provider. Transcript replay
 requires provider support for loading the conversation; a provider that only
 resumes may continue the session without replaying its earlier messages.
+If resumption fails or is cancelled, the existing transcript and unsent draft
+remain available. Send a query to open a new provider session.
 
 See [Git](git.md) to review the resulting saved changes and [running](running.md)
 to use the terminal alongside the conversation.
