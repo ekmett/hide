@@ -157,6 +157,11 @@ checks=do
     ensure "checkpoint recovery preserves typed public events and cursors" (restoredHistory==savedHistory)
     recovered<-statusAgent restored Human forked >>= right
     ensure "recovery is inert but can describe resume availability" (field "status" recovered==Just ("recovered"::T.Text) && field "reconnectable" recovered==Just True)
+    recoveredView<-agentConversationView restored Human forked Nothing >>= right
+    recoveredTarget<-agentQueryTarget restored forked
+    ensure "a recovered child cannot accept Query and advertises reconnect"
+      (agentViewQueryBlock recoveredView==Just "Agent is disconnected." &&
+        agentViewCanReconnect recoveredView && isLeft recoveredTarget)
     endedRecovered<-statusAgent restored Human first >>= right
     ensure "explicitly ended agents remain ended on restore" (field "status" endedRecovered==Just ("ended"::T.Text) && field "reconnectable" endedRecovered==Just False)
     closeAgentHub restored
@@ -173,6 +178,10 @@ checks=do
     writeIORef reconnectLimits (HubLimits 2 2)
     beforeReconnect<-readTVarIO deliveries
     _<-reconnectAgent resumed forked >>= right
+    liveView<-agentConversationView resumed Human forked Nothing >>= right
+    _<-agentQueryTarget resumed forked >>= right
+    ensure "reconnecting restores Query availability"
+      (isNothing (agentViewQueryBlock liveView) && not (agentViewCanReconnect liveView))
     ensure "reconnect does not replay saved task" . (==beforeReconnect) =<< readTVarIO deliveries
     duplicateReconnect<-reconnectAgent resumed forked
     ensure "active child cannot be loaded twice" (isLeft duplicateReconnect)
@@ -258,11 +267,16 @@ checks=do
   -- Concurrent startup reservations must count before provider startup finishes.
   started<-newEmptyMVar
   release<-newEmptyMVar
-  let slow request _=putMVar started () >> readMVar release >> pure (Right (driver (startAgent request)))
+  let slow request _=putMVar started (startAgent request) >> readMVar release >> pure (Right (driver (startAgent request)))
   bracket (newAgentHub (HubLimits 1 1) slow) closeAgentHub $ \hub->do
     result<-newEmptyMVar
     void (forkIO (spawnAgent hub Human (spec "Slow") >>= putMVar result))
-    takeMVar started
+    slowId<-takeMVar started
+    startingView<-agentConversationView hub Human slowId Nothing >>= right
+    startingTarget<-agentQueryTarget hub slowId
+    ensure "starting child rejects Query while provider setup is pending"
+      (agentViewQueryBlock startingView==Just "Agent is starting." &&
+        not (agentViewCanReconnect startingView) && isLeft startingTarget)
     competing<-spawnAgent hub Human (spec "Concurrent")
     ensure "starting provider reserves capacity before IO" (isLeft competing)
     putMVar release ()

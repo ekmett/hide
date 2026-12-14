@@ -126,6 +126,7 @@ data RenderState = RenderState
   , keySystemDark :: Bool
   , keyChildAgentSettings :: [AgentSetting]
   , keyChildAgentSteering :: Bool
+  , keyChildQueryBlock :: Maybe Text
   , keyChildAgentContextUsage :: Maybe (Integer,Integer)
   , keyConversationTarget :: Text
   , keyStreamerMode :: Bool
@@ -284,6 +285,7 @@ renderKey original = do
         , keySystemDark=systemDark original
         , keyChildAgentSettings=childAgentSettings original
         , keyChildAgentSteering=childAgentSteering original
+        , keyChildQueryBlock=childQueryBlock original
         , keyChildAgentContextUsage=childAgentContextUsage original
         , keyConversationTarget=conversationTarget original
         , keyStreamerMode=streamerMode original

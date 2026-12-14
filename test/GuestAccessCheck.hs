@@ -82,6 +82,8 @@ checksWithBody conversation=do
         {editorDraftBuffer=editorDraftBuffer draftState,editorDraftSelection=editorDraftSelection draftState}) (editorDrafts retained)}
   check "unchanged hidden draft wrappers do not force saved contents or Undo" =<< guestTransitionAllowed retained rewrapped []
   let publicInput=retained {dialog=Nothing,chatQuestion=Nothing}
+  check "guest input cannot alter child Query availability" . not =<<
+    guestTransitionAllowed publicInput publicInput {childQueryBlock=Just "Agent has ended."} []
   (_,typedReply)<-controlTool (\d _->pure (False,d)) publicInput "editor_input"
     (object ["events" .= [object ["type" .= ("key"::T.Text),"key" .= ("x"::T.Text)]]])
   typedOutcome<-typedReply

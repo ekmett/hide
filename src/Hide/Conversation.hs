@@ -2348,9 +2348,12 @@ refreshChildConversation (ConversationState _ ref _ agents) d=do
         previousKey=case previous of Just (ChildTranscript key _ _)->Just key; Nothing->Nothing
     selected<-AH.agentConversationView hub AH.Human (AH.AgentId target) previousKey
     case selected of
-      Left err -> pure original {status=err,agentReplying=False,agentQueued=0,childAgentSettings=[],childAgentSteering=False,childAgentContextUsage=Nothing}
+      Left err -> pure original {status=err,agentReplying=False,agentQueued=0,childAgentSettings=[],childAgentSteering=False,childQueryBlock=Just err,childAgentContextUsage=Nothing}
       Right view -> do
-        let historyKey=AH.agentViewHistory view
+        reconnect<-if AH.agentViewCanReconnect view && not (isNothing (providerFactory current))
+          then AR.agentSavedLaunchAvailable agents (AH.AgentId target) else pure False
+        let queryBlock=if reconnect then Just "Use Agents to reconnect." else AH.agentViewQueryBlock view
+            historyKey=AH.agentViewHistory view
             name=AH.conversationHistoryName historyKey
             controlPending=M.member target (agentControls state) && target `notElem` controlsDone
             cancelling=M.member target (childCancels state) && target `notElem` finished
@@ -2359,7 +2362,7 @@ refreshChildConversation (ConversationState _ ref _ agents) d=do
               AH.configCategory choice `elem` ["model","thought_level"],not (null (AH.configValues choice))]
             projected=original {childAgentSettings=if AH.agentViewLive view then settings else [],
               childAgentSteering=AH.agentViewCanSteer view && not (controlPending || cancelling),
-              childAgentContextUsage=AH.agentViewUsage view,
+              childQueryBlock=queryBlock,childAgentContextUsage=AH.agentViewUsage view,
               agentReplying=AH.agentViewBusy view || controlPending,agentQueued=AH.agentViewQueued view+queryCount target (queuedQueries state),
               conversationViews=M.adjust (\shown->shown {conversationName=name}) target (conversationViews original)}
         -- Desktop and Hub checkpoints are independent. Keep a recovered view
@@ -2498,10 +2501,10 @@ captureEditorContext (ConversationState _ ref _ agents) target=do
     captured<-AH.agentConfiguration (AR.agentHub agents) (AR.primaryAgent agents)
     pure (Right (ChatEditorContext target launch receipt (either (const Nothing) (Just . fst) captured) steerTurn))
   else do
-    captured<-AH.agentConfiguration (AR.agentHub agents) (AH.AgentId target)
+    captured<-AH.agentQueryTarget hub ident
     pure $ case captured of
       Left err->Left err
-      Right (receipt,_)->Right (ChatEditorContext target launch Nothing (Just receipt) steerTurn)
+      Right receipt->Right (ChatEditorContext target launch Nothing (Just receipt) steerTurn)
 
 submitConversationEditor :: ConversationState -> Editor.EditorMount -> Editor.EditorSlot -> Plugin.MenuOrigin -> Desktop -> IO Desktop
 submitConversationEditor runtime@(ConversationState _ ref _ _) mount slot origin d

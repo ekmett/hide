@@ -404,9 +404,13 @@ checks=bracket temporary removePathForcibly $ \root ->
       childStillWaiting<-tickBody presentation conversation awaiting
       ensure "primary cancellation leaves child approval pending" (maybe False (T.isPrefixOf "Agent permission:" . dialogTitle) (dialog childStillWaiting))
       cancelledChild<-ui "cancel" [] childStillWaiting
-      afterChildCancel<-tickUntil (\desktop->do entry<-AH.statusAgent hub AH.Human liveChild >>= right; pure (field "status" entry==Just ("idle"::T.Text) && field "queued" entry==Just (0::Int) && dialog desktop==Nothing)) cancelledChild
+      afterChildCancel<-testUntil "idle child with Query available" (\desktop->do
+        entry<-AH.statusAgent hub AH.Human liveChild >>= right
+        pure (field "status" entry==Just ("idle"::T.Text) && field "queued" entry==Just (0::Int) &&
+          dialog desktop==Nothing && not (agentReplying desktop) && submitChatAvailable QuerySubmit desktop)) cancelledChild
       privateConfig<-submit QuerySubmit (draft "private-configuration" (Selection 21 21) afterChildCancel)
-      redactedConfig<-tickUntil (pure . (\d->not (agentReplying d) && null (childAgentSettings d))) privateConfig
+      redactedConfig<-testUntil "private configuration query accepted" (pure . (\d->
+        not (agentReplying d) && T.null (contents (composerBuffer d)) && null (childAgentSettings d))) privateConfig
       let private="private-main-key":tokens
       publicDirectory<-AH.listAgents hub AH.Human >>= right
       publicCapture<-capture font redactedConfig True >>= right

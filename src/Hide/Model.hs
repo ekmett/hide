@@ -397,7 +397,7 @@ data Desktop = Desktop
   , editorDrafts :: M.Map Editor.DraftRef EditorDraft, editingInput :: EditingInput, agentSteering :: Bool, agentReplying :: Bool, agentQueued :: Int
   , blinkCursor :: Bool, crtFilter :: Bool, pixelateUnicode :: Bool, materialIcons :: Bool, defaultDirectory :: Maybe FilePath, statusHover :: Maybe Int, heldModifiers :: [V.Modifier], problemsPreferredHeight :: Int, agentContextUsage :: Maybe (Integer,Integer), agentSettings :: [AgentSetting], browserFrontend :: Bool, appearance :: Appearance, systemDark :: Bool, buildDiagnostics :: [Diagnostic]
   , chatQuestion :: Maybe ChatQuestion
-  , childAgentSettings :: [AgentSetting], childAgentSteering :: Bool, childAgentContextUsage :: Maybe (Integer,Integer)
+  , childAgentSettings :: [AgentSetting], childAgentSteering :: Bool, childQueryBlock :: Maybe Text, childAgentContextUsage :: Maybe (Integer,Integer)
   , conversationTarget :: Text, conversationViews :: M.Map Text ConversationView
   , streamerMode :: Bool, clipboardExport :: (Int,Maybe Text), guestPrivatePaths :: [FilePath]
   , toolchain :: Maybe Toolchain
@@ -706,11 +706,12 @@ statusHintsRaw d
         effective shortcut caption _=shortcut<>" "<>caption
         key label k mods=(label,Just (Right (V.EvKey k mods)))
         -- Conversation hints stay visible; the latest status follows them.
-        statusNote=[(" | "<>status d,Nothing) | not (T.null (status d))]
+        statusNote=[(" | "<>status d,Nothing) | not (T.null (status d)),Just (status d)/=conversationQueryBlock d]
         submitHint action=(if action/=chatSubmit d then "Ctrl+Enter " else "")<>submitLabel action
         submitLabel SteerSubmit=if conversationSteering d then "Steer" else "Steer unavailable"
         submitLabel QuerySubmit=if agentReplying d then "Queue query" else "Query"
         codeSubmitHints
+          | Just reason<-conversationQueryBlock d=[(" "<>reason,Nothing),codeNewline]
           | conversationSteering d=[codeNewline,codeHint QuerySubmit,codeHint SteerSubmit]
           | otherwise=[codeHint QuerySubmit,codeNewline,codeHint SteerSubmit]
         codeNewline=key " Enter Newline" V.KEnter []
@@ -718,6 +719,7 @@ statusHintsRaw d
           let label="  "<>submitHint action
           in if submitChatAvailable action d then (label,Just (Left (SubmitChat action))) else (keyLabel d label,Nothing)
         proseSubmitHints
+          | Just reason<-conversationQueryBlock d=[(" "<>reason,Nothing)]
           | conversationSteering d=[proseHint (chatSubmit d),proseHint (if chatSubmit d==QuerySubmit then SteerSubmit else QuerySubmit)]
           -- Keep the available action visible first at narrow widths.
           | otherwise=[proseHint QuerySubmit,proseHint SteerSubmit]
@@ -893,7 +895,7 @@ menuRect :: Desktop -> Int -> Rect
 menuRect d i=fst (menuLayoutFor d i)
 
 initialDesktop :: (Int,Int) -> Desktop
-initialDesktop size = Desktop size [] M.empty M.empty S.empty 1 Nothing Nothing Nothing "" Nothing ModernEditing Nothing "" Nothing "" Nothing "" False Nothing Nothing Nothing "" Nothing Nothing Nothing [] False 0 0 False Nothing 0 0 Nothing SourceContext Nothing M.empty MountedInput False False 0 True False False False Nothing Nothing [] 8 Nothing [] False SystemMode True [] Nothing [] False Nothing "" M.empty False (0,Nothing) [] Nothing CurrentView QuerySubmit Nothing 0 M.empty Nothing Nothing False False M.empty [] [] False Nothing False M.empty 0 (0,Nothing) S.empty False 0 Nothing "." [] Nothing Nothing
+initialDesktop size = Desktop size [] M.empty M.empty S.empty 1 Nothing Nothing Nothing "" Nothing ModernEditing Nothing "" Nothing "" Nothing "" False Nothing Nothing Nothing "" Nothing Nothing Nothing [] False 0 0 False Nothing 0 0 Nothing SourceContext Nothing M.empty MountedInput False False 0 True False False False Nothing Nothing [] 8 Nothing [] False SystemMode True [] Nothing [] False Nothing Nothing "" M.empty False (0,Nothing) [] Nothing CurrentView QuerySubmit Nothing 0 M.empty Nothing Nothing False False M.empty [] [] False Nothing False M.empty 0 (0,Nothing) S.empty False 0 Nothing "." [] Nothing Nothing
 
 activeWindow :: Desktop -> Maybe Window
 activeWindow d = listToMaybe (filter (windowVisible d) (windows d))
@@ -1623,7 +1625,7 @@ runCommandCore cmd source = Bifunctor.first (clampHexScroll source) $ go cmd (so
     go (MessagesMove delta) d = (chooseProblem (problemsSelected d+delta) d,[])
     go FocusSource d = (d {problemsFocused=False,sideTree=fmap (\tree->tree {treeFocused=False}) (sideTree d)},[])
     go (SubmitChat action) d
-      | not (submitChatAvailable action d)=(d {status=steeringUnavailable},[])
+      | not (submitChatAvailable action d)=(d {status=submitChatBlocked action d},[])
       | otherwise=submitEditorSlot (if action==QuerySubmit then Editor.DefaultEditor else Editor.AlternateEditor)
           (setComposerInput (composerBuffer d) (composerSelection d) True d)
     go CopyLocation d = case (activeWindow d,activeDocument d) of
@@ -2524,7 +2526,7 @@ selectConversationView target name original=case M.lookup target (conversationVi
           Nothing->windows saved
         frame=windowId <$> find ((==PluginContent reference).windowContent) frames
         retained=M.map (\v->if conversationEditor v/=Nothing then v {conversationEditorFrame=frame} else v) (conversationViews saved)
-        result=saved {windows=frames,childAgentSettings=[],childAgentSteering=False,childAgentContextUsage=Nothing,
+        result=saved {windows=frames,childAgentSettings=[],childAgentSteering=False,childQueryBlock=Nothing,childAgentContextUsage=Nothing,
           conversationTarget=target,conversationViews=M.insert target view {conversationName=name,conversationEditorFrame=frame} retained,
           editorDrafts=M.adjust (\draft->draft {editorDraftFocused=True}) (conversationDraftRef view) (editorDrafts saved),
           contextMenu=Nothing,menu=Nothing}
@@ -2610,8 +2612,9 @@ composerSubmit mods d
              | otherwise=Editor.DefaultEditor
 
 submitEditorSlot :: Editor.EditorSlot -> Desktop -> (Desktop,[Effect])
-submitEditorSlot Editor.AlternateEditor d | not (submitChatAvailable SteerSubmit d) =
-  (d {status=steeringUnavailable},[])
+submitEditorSlot slot d | not (submitChatAvailable action d) =
+  (d {status=submitChatBlocked action d},[])
+  where action=if slot==Editor.DefaultEditor then QuerySubmit else SteerSubmit
 submitEditorSlot slot d=case activeEditorMount d of
   Just mount->(d,[SubmitEditor mount slot Plugin.HumanMenu])
   Nothing->(d,[])
@@ -2620,7 +2623,17 @@ composerQuery :: Bool -> Desktop -> Bool
 composerQuery opposite d=(chatSubmit d==QuerySubmit)/=opposite
 
 submitChatAvailable :: ChatSubmit -> Desktop -> Bool
-submitChatAvailable action d=action==QuerySubmit || not (activeConversation d) || conversationSteering d
+submitChatAvailable action d=not (activeConversation d) ||
+  (conversationQueryBlock d==Nothing && (action==QuerySubmit || conversationSteering d))
+
+conversationQueryBlock :: Desktop -> Maybe Text
+conversationQueryBlock d
+  | T.null (conversationTarget d)=Nothing
+  | otherwise=childQueryBlock d
+
+submitChatBlocked :: ChatSubmit -> Desktop -> Text
+submitChatBlocked action d=fromMaybe fallback (conversationQueryBlock d)
+  where fallback=if action==SteerSubmit then steeringUnavailable else "Query unavailable."
 
 steeringUnavailable :: Text
 steeringUnavailable="Steering unavailable; use Query."

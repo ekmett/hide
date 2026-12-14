@@ -17,7 +17,7 @@
 module Hide.AgentRuntime
   ( AgentRuntime, AgentRequest(..), ProviderCall(..), primaryProviderHost, publishProviderEvent, retireProviderCalls, PrimaryDelivery, deliveryMessage, admitPrimaryDelivery, rejectPrimaryDelivery, completePrimaryDelivery, primaryDeliveryActive, acknowledgePrimaryDelivery, deliveryTurn, deliverySubmission, PrimaryControl(..), requestPrimaryQuery, primaryControlCurrent, rejectPrimaryControl, failPrimaryControl, withAgentRuntime, withAgentRuntimeUsing
   , agentHub, agentAccess, primaryAgent, primaryServers, drainAgentRequests
-  , syncPrimary, recordPrimaryEvent, failPendingPrimary, agentSession, agentDirectoryResources, checkpointAgents, activateAgentCheckpoint, runtimeNotice, requestAgentCreation, requestAgentReconnect
+  , syncPrimary, recordPrimaryEvent, failPendingPrimary, agentSession, agentSavedLaunchAvailable, agentDirectoryResources, checkpointAgents, activateAgentCheckpoint, runtimeNotice, requestAgentCreation, requestAgentReconnect
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -453,6 +453,11 @@ failPendingPrimary runtime = failDeliveries (runtimeState runtime)
 
 agentSession :: AgentRuntime -> AgentId -> IO (Maybe SessionRecord)
 agentSession runtime ident = M.lookup ident . sessions <$> readMVar (runtimeState runtime)
+
+agentSavedLaunchAvailable :: AgentRuntime -> AgentId -> IO Bool
+agentSavedLaunchAvailable runtime ident=do
+  state<-readMVar (runtimeState runtime)
+  pure (M.member ident (sessions state) && M.member ident (launches state))
 
 -- | Return only membership information for directory actions, without passing
 -- private workspace or launch data into the dialog.

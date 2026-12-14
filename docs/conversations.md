@@ -127,6 +127,10 @@ from the provider's advertised models and reasoning settings. Choices are
 disabled during a reply and take effect after confirmation. Providers without
 these options keep a plain title. The lower-left frame shows reported context
 usage, such as `37% · 148k/400k`, or `--` until those values are available.
+While a child is offline or starting, its draft remains editable and Query is
+unavailable. If the child has a saved session that can reconnect, open **Tools >
+Agents** and choose **Reconnect**.
+
 Child conversations use their own advertised settings and usage; model changes
 also wait until their message queue is empty.
 

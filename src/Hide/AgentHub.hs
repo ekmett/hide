@@ -16,7 +16,7 @@
 -- Recovery retains identities and history without replaying queues or implicitly
 -- starting providers. Public descriptions and private resume snapshots differ.
 module Hide.AgentHub
-  ( AgentHub, AgentId(..), AgentSummary(..), agentSummaries, agentSummary, AgentConfigRef, agentConfigAgent, agentConfiguration, agentConfigurationCurrent, agentControlPending, configureAgentAt, Actor(..), HubLimits(..), SpawnSpec(..), Context(..), Workspace(..)
+  ( AgentHub, AgentId(..), AgentSummary(..), agentSummaries, agentSummary, AgentConfigRef, agentConfigAgent, agentQueryTarget, agentConfiguration, agentConfigurationCurrent, agentControlPending, configureAgentAt, Actor(..), HubLimits(..), SpawnSpec(..), Context(..), Workspace(..)
   , AgentDriver(..), DriverEvent(..), StartProvider, StartRequest(..), PrivateSource(..), HubMessage(..)
   , Capabilities(..), ConfigChoice(..)
   , AgentConversationView(..), AgentConversationHistory(..), agentConversationView
@@ -36,7 +36,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl)
 import Data.Foldable (toList)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe,isJust)
+import Data.Maybe (fromMaybe,isJust,isNothing)
 import qualified Data.Sequence as Q
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -74,6 +74,8 @@ data AgentConversationView = AgentConversationView
   , agentViewChoices :: ![ConfigChoice]
   , agentViewUsage :: !(Maybe (Integer,Integer))
   , agentViewQueued :: !Int
+  , agentViewQueryBlock :: !(Maybe Text)
+  , agentViewCanReconnect :: !Bool
   , agentViewCanSteer :: !Bool
   , agentViewBusy :: !Bool
   , agentViewLive :: !Bool
@@ -435,6 +437,25 @@ configureAgentChecked hub ident expected option value=fmap (fmap (const ())) $
 configurationRef :: Entry -> AgentConfigRef
 configurationRef entry=AgentConfigRef (entryId entry) (entryEpoch entry) (entryCapsVersion entry) (entryCancelVersion entry)
 
+-- | Capture a child Query target from the same phase test as message admission.
+agentQueryTarget :: AgentHub -> AgentId -> IO (Either Text AgentConfigRef)
+agentQueryTarget (AgentHub _ _ ref) ident=do
+  state<-readTVarIO ref
+  pure $ do
+    unless (not (hubClosed state)) (Left "Agent directory is closed.")
+    entry<-maybe (Left "Unknown agent.") Right (M.lookup ident (hubEntries state))
+    maybe (Right (configurationRef entry)) Left (queryBlock (entryPhase entry))
+
+queryBlock :: Phase -> Maybe Text
+queryBlock phase=case phase of
+  Idle->Nothing
+  Running->Nothing
+  Starting->Just "Agent is starting."
+  Cancelling->Just "Agent is cancelling."
+  Recovered->Just "Agent is disconnected."
+  Ended->Just "Agent has ended."
+  Failed->Just "Agent is offline."
+
 -- | Read bounded public choices without task/history/private driver retention.
 -- Call on a preparation worker when preparing a large choice list.
 agentConfiguration :: AgentHub -> AgentId -> IO (Either Text (AgentConfigRef,[ConfigChoice]))
@@ -564,7 +585,7 @@ sendAgentChecked (AgentHub _ _ ref) actor ident expected body=atomically $ do
           validActor actor state
           entry<-maybe (Left "Unknown agent.") Right (M.lookup ident (hubEntries state))
           unless (maybe True (==configurationRef entry) expected) (Left "Agent target expired; submit to its current editor.")
-          unless (entryPhase entry `elem` [Idle,Running]) (Left "Agent is not accepting messages.")
+          unless (isNothing (queryBlock (entryPhase entry))) (Left "Agent is not accepting messages.")
           unless (Q.length (entryQueue entry)<32) (Left "Agent message queue is full.")
           unless (not (T.null (T.strip body)) && T.length body<=65536 && not (T.any (=='\0') body)) (Left "Message must contain 1–65536 characters without NUL.")
           pure entry
@@ -755,6 +776,7 @@ agentConversationView (AgentHub _ _ ref) actor ident previous=do
       , agentViewHistoryOmitted=entryNextEvent entry>101 || entryDropped entry>0
       , agentViewChoices=configChoices (entryCaps entry)
       , agentViewUsage=if live then entryUsage entry else Nothing,agentViewQueued=Q.length (entryQueue entry)
+      , agentViewQueryBlock=queryBlock phase,agentViewCanReconnect=entryCanReconnect entry
       , agentViewCanSteer=isJust (eligibleSteeringTurn state entry)
       , agentViewBusy=phase `elem` [Starting,Running,Cancelling] || isJust (entryControl entry)
       , agentViewLive=live,agentViewHistorical=phase `elem` [Recovered,Ended] }

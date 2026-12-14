@@ -327,7 +327,8 @@ guestTransitionAllowed before after effects
       editingInput before==editingInput after &&
       autocompleteWindow before==autocompleteWindow after && autocompleteACPEnabled before==autocompleteACPEnabled after &&
       agentSettings before==agentSettings after && childAgentSettings before==childAgentSettings after &&
-      childAgentSteering before==childAgentSteering after && childAgentContextUsage before==childAgentContextUsage after
+      childAgentSteering before==childAgentSteering after && childQueryBlock before==childQueryBlock after &&
+      childAgentContextUsage before==childAgentContextUsage after
     sameDraft False _=pure False
     sameDraft True (reference,old)=case M.lookup reference (editorDrafts after) of
       Nothing->pure False

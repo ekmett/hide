@@ -1010,6 +1010,25 @@ agentDirectoryChecks=bracket temporary removePathForcibly $ \root->
     let (_,staleRelease)=handleEvent (V.EvMouseUp openX openY (Just V.BLeft)) updated
     check "reconnect refresh invalidates a mouse press from the previous dialog" (null staleRelease)
 
+    let (draft,_)=handleEvent (V.EvPaste "Keep this child draft") conversation
+    check "an idle child advertises Query" (submitChatAvailable QuerySubmit draft)
+    _<-AH.endAgent hub AH.Human first >>= either (error . T.unpack) pure
+    let staleQuery=handleEvent (V.EvKey V.KEnter []) draft
+    check "the stale live view still emits a submission for host validation"
+      (case snd staleQuery of [SubmitEditor _ Editor.DefaultEditor _]->True; _->False)
+    refused<-apply staleQuery
+    check "host validation keeps the draft when the child ends before submission"
+      (contents (composerBuffer refused)=="Keep this child draft" && status refused=="Agent has ended.")
+    ended<-Conversation.tickConversation runtime refused
+    check "ended child removes Query from the status bar"
+      (not (submitChatAvailable QuerySubmit ended) && not ("Enter Query" `T.isInfixOf` snapshot ended) &&
+        "Agent has ended." `T.isInfixOf` snapshot ended)
+    let (blocked,blockedEffects)=handleEvent (V.EvKey V.KEnter []) ended
+        (newline,newlineEffects)=handleEvent (V.EvKey V.KEnter [V.MShift]) ended
+    check "ended child blocks Query and keeps multiline drafts editable"
+      (null blockedEffects && contents (composerBuffer blocked)=="Keep this child draft" &&
+       null newlineEffects && "\n" `T.isInfixOf` contents (composerBuffer newline))
+
 namedLaunchChecks :: IO ()
 namedLaunchChecks=bracket temporary removePathForcibly $ \root->
   bracket (lookupEnv "XDG_CONFIG_HOME" <* setEnv "XDG_CONFIG_HOME" root) restoreConfig $ \_->
