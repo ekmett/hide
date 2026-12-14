@@ -30,6 +30,7 @@ import Hide.Conversation (renderReply)
 import Hide.GuestAccess
 import Hide.Links
 import Hide.Model
+import qualified Hide.Protocol as Protocol
 import Hide.Syntax (linkSpans,styledContents)
 
 checks :: IO ()
@@ -60,6 +61,52 @@ checks=bracket temporary removePathForcibly $ \root->do
       (menu,_)=handleEvent (V.EvMouseDown x y V.BRight []) help
   check "click activates on release, drag remains selection" (null startEffects && clickEffects==[FollowLink (SourceLink (Just (root </> "README.md"))) "docs/install.md"] && null dragEffects)
   check "context menu offers linked target" (case contextKind menu of LinkContext (OpenLink _ "docs/install.md")->True; _->False)
+  let keyboardPath=root </> "keyboard.md"
+      keyboardText="[First](docs/install.md)\n\n"<>T.replicate 70 "A paragraph between links.\n\n"<>
+        "[Last](docs/install.md#linux-fonts)\n"
+  prepared<-prepareMarkdown 76 keyboardPath "" keyboardText
+  let (keyboardHelp,_)=applyLink prepared d
+      noLinkScan=modifyHelpDoc (\value->value {documentLinks=error "Keyboard Help scanned unindexed link ranges"}) keyboardHelp
+      modifyHelpDoc f state=case activeWindow state >>= bufferId of
+        Just ident->state {buffers=M.adjust f ident (buffers state)}
+        Nothing->state
+      tab=V.EvKey (V.KChar '\t') []
+      enter=V.EvKey V.KEnter []
+      (firstLink,firstEffects)=handleEvent tab noLinkScan
+      (lastLink,lastEffects)=handleEvent tab firstLink
+      (backToFirst,backEffects)=Protocol.applyInput (Protocol.Key "Tab" [V.MShift]) lastLink
+      (backWrap,_)=handleEvent (V.EvKey V.KBackTab []) firstLink
+      (forwardWrap,_)=handleEvent tab lastLink
+      firstOffset=case documentLinks (doc keyboardHelp) of (start,_,_):_->Just start; _->Nothing
+      caretAt state=caret . selection <$> activeWindow state
+      offscreen state=maybe False ((>0) . scrollRow) (activeWindow state)
+      openedLink state=snd (handleEvent enter state)
+  check "Tab finds the first Help link without opening it or scanning link ranges"
+    (null firstEffects && caretAt firstLink==firstOffset &&
+      (case openedLink firstLink of [FollowLink _ "docs/install.md"]->True; _->False))
+  check "Tab reveals an offscreen Help link and both Shift+Tab forms navigate"
+    (null lastEffects && offscreen lastLink &&
+      (case openedLink lastLink of [FollowLink _ "docs/install.md#linux-fonts"]->True; _->False) &&
+      null backEffects && caretAt backToFirst==caretAt firstLink && caretAt backWrap==caretAt lastLink &&
+      caretAt forwardWrap==caretAt firstLink)
+  case openedLink lastLink of
+    [FollowLink origin target]->do
+      check "Enter captures the current Help document and attachment"
+        (linkOriginCurrent lastLink origin && linkOriginPath origin==Just keyboardPath &&
+          not (linkOriginCurrent (closeActive lastLink) origin) &&
+          not (linkOriginCurrent lastLink {sessionAttachment=sessionAttachment lastLink+1} origin))
+      let differentFocus=addDocument Nothing (newBuffer "source") lastLink
+          (replaced,_)=applyLink prepared lastLink
+      check "Closed, replaced, or background Help cannot open a pending keyboard link"
+        (not (linkOriginCurrent replaced origin) && not (linkOriginCurrent differentFocus origin))
+      (jumped,_)<-followLink True lastLink (linkOriginPath origin) target
+      check "Keyboard Enter uses relative documentation and fragment navigation"
+        (documentMarkdownPath (doc jumped)==Just (root </> "docs" </> "install.md") && offscreen jumped)
+    _->error "Keyboard Help did not capture a scoped link"
+  guest<-Protocol.applyGuestInput (Protocol.Key "Enter" []) firstLink
+  check "Guest Enter cannot open a Help link" (case guest of Left _->True; _->False)
+  let edited=fst (handleEvent enter (fst (handleEvent tab (addDocument Nothing (newBuffer "") d))))
+  check "Tab and Enter retain their editable-source behavior" (text edited=="  \n")
   let chat=help {buffers=M.adjust (\value->value {documentLabel=Just "Conversation"}) (sourceFixtureBuffer w) (buffers help)}
       hiddenAt=top (composerRect chat w)
       hidden=chat {buffers=M.adjust (\value->value {documentBuffer=newBuffer (T.replicate 50 "link\n"),documentLinks=[(0,249,"https://example.com/")]}) (sourceFixtureBuffer w) (buffers chat)}

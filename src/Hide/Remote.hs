@@ -603,7 +603,7 @@ runRemoteDaemonWithStartup browserOwner owned wake session scale effects tick in
           FollowTreeLink trace resource target -> queueLink stamp (Just (Left trace)) d replies (Just resource) target
           FollowLink origin target
             | not (linkOriginCurrent d origin)->pure (False,d {status="Link body expired."},replies)
-            | otherwise->queueLink stamp (case origin of SourceLink{}->Nothing; WindowLink{}->Just (Right origin)) d replies (linkOriginPath origin) target
+            | otherwise->queueLink stamp (case origin of SourceLink{}->Nothing; _->Just (Right origin)) d replies (linkOriginPath origin) target
           ReadBrowserClipboard -> do
             token<-requestPaste pasteReads d
             pure (False,d,replies++[json "paste-request" ["request" .= value] | Just value<-[token]])

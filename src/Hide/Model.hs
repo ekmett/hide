@@ -28,6 +28,7 @@ import qualified Data.Text as T
 import Data.Text (Text)
 import Data.Time.Clock (UTCTime)
 import qualified Data.Text.Encoding as TE
+import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as M
 import qualified Data.Sequence as Seq
 import qualified Data.Vector as Vec
@@ -80,7 +81,7 @@ inside (Rect x y w h) a b = a >= x && a < x+w && b >= y && b < y+h
 -- | Shared buffer and prepared presentation metadata; split windows reference its ID.
 -- documentOrigin retains canonical privacy provenance for generated source. It
 -- does not authorize saving, filesystem access or debugger source operations.
-data Document = Document { documentBuffer :: Buffer, documentFile :: Maybe FileState, documentLabel :: Maybe Text, documentHighlight :: StyledText, documentHasLayoutMetadata :: !Bool, documentWidth :: Int, documentCursorVisible :: Bool, documentSuggestedName :: Maybe FilePath, documentSourceRows :: Maybe (Seq.Seq SourceRow), documentShellBlocks :: [(Int,Int,Text,Text)], documentLinks :: [(Int,Int,Text)], documentMarkdownPath :: Maybe FilePath, documentOrigin :: Maybe FilePath, documentPrivate :: !Bool } deriving (Eq,Show)
+data Document = Document { documentBuffer :: Buffer, documentFile :: Maybe FileState, documentLabel :: Maybe Text, documentHighlight :: StyledText, documentHasLayoutMetadata :: !Bool, documentWidth :: Int, documentCursorVisible :: Bool, documentSuggestedName :: Maybe FilePath, documentSourceRows :: Maybe (Seq.Seq SourceRow), documentShellBlocks :: [(Int,Int,Text,Text)], documentLinks :: [(Int,Int,Text)], documentHelpLinks :: !(IM.IntMap (Int,Text)), documentMarkdownPath :: Maybe FilePath, documentOrigin :: Maybe FilePath, documentPrivate :: !Bool } deriving (Eq,Show)
 -- Explicit host privacy survives Save and recovery; a label or suggested name
 -- never declassifies recovered input.
 
@@ -106,10 +107,10 @@ documentModified=snapshotDocumentModified . captureDocumentModified
 
 -- Source colors are populated by the session worker, never forced by input or drawing.
 newDocument :: Buffer -> Maybe FileState -> Document
-newDocument b file = restyle (Document b file Nothing [] False 0 True Nothing Nothing [] [] Nothing Nothing False)
+newDocument b file = restyle (Document b file Nothing [] False 0 True Nothing Nothing [] [] IM.empty Nothing Nothing False)
 
 restyle :: Document -> Document
-restyle doc = doc {documentHighlight=[],documentHasLayoutMetadata=False,documentSourceRows=Nothing,documentShellBlocks=[],documentLinks=[],
+restyle doc = doc {documentHighlight=[],documentHasLayoutMetadata=False,documentSourceRows=Nothing,documentShellBlocks=[],documentLinks=[],documentHelpLinks=IM.empty,
   documentWidth=if byteMode (documentBuffer doc) then hexWidth 16 else documentWidth doc}
 
 -- | Preserve paint through a local edit while the syntax worker retokenizes.
@@ -248,7 +249,8 @@ data Command = New | Open | Download | ExportBuffer | ChangeDir | Save | SaveAs 
   | RegisteredMenu Plugin.MenuRef Bool
   | Disabled Text deriving (Eq,Show)
 -- | Host-captured shell metadata in the exact source or prepared-window lifetime.
-data LinkOrigin = SourceLink !(Maybe FilePath) | WindowLink !PluginWindow.WindowRef !PluginWindow.PreparedWindow !(Maybe FilePath) deriving (Eq,Show)
+data LinkOrigin = SourceLink !(Maybe FilePath) | HelpLink !Int !Int !Int !Int !FilePath
+  | WindowLink !PluginWindow.WindowRef !PluginWindow.PreparedWindow !(Maybe FilePath) deriving (Eq,Show)
 
 data ShellOrigin = SourceShell !Int | WindowShell !PluginWindow.WindowRef !PluginWindow.PreparedWindow deriving (Eq,Show)
 
@@ -1434,12 +1436,58 @@ linkAt x y d=do
 -- identity; the existing link worker resolves its base and validates on adoption.
 linkOriginPath :: LinkOrigin -> Maybe FilePath
 linkOriginPath (SourceLink path)=path
+linkOriginPath (HelpLink _ _ _ _ path)=Just path
 linkOriginPath (WindowLink _ _ path)=path
 
 linkOriginCurrent :: Desktop -> LinkOrigin -> Bool
 linkOriginCurrent _ SourceLink{}=True
+linkOriginCurrent d (HelpLink attached wid bid version path)=
+  attached==sessionAttachment d && case focusedHelp d of
+    Just (w,current,doc,base)->(windowId w,current,revision (documentBuffer doc),base)==(wid,bid,version,path)
+    Nothing->False
 linkOriginCurrent d (WindowLink reference prepared _)=reference `S.notMember` retiredPluginWindows d &&
   M.lookup reference (pluginWindows d)==Just prepared && any ((==PluginContent reference).windowContent) (windows d)
+
+focusedHelp :: Desktop -> Maybe (Window,Int,Document,FilePath)
+focusedHelp d=do
+  guard (dialog d==Nothing && menu d==Nothing && contextMenu d==Nothing)
+  w<-activeWindow d
+  guard (windowFocused d w)
+  bid<-bufferId w
+  doc<-M.lookup bid (buffers d)
+  guard (documentLabel doc==Just "hide Help")
+  path<-documentMarkdownPath doc
+  pure (w,bid,doc,path)
+
+-- The worker has indexed rendered offsets. Input only seeks the adjacent
+-- range and moves the existing document caret to make it visible.
+helpLinkKey :: V.Key -> [V.Modifier] -> Desktop -> Maybe (Desktop,[Effect])
+helpLinkKey key mods d=do
+  guard (key `elem` [V.KChar '\t',V.KBackTab,V.KEnter])
+  guard (drag d==Nothing && dragOriginal d==Nothing)
+  (w,bid,doc,path)<-focusedHelp d
+  let links=documentHelpLinks doc
+      range=selection w
+      offset=caret range
+      current=IM.lookupLE offset links >>= \entry@(_, (end,_))->if offset<end then Just entry else Nothing
+      next backwards
+        | backwards=IM.lookupLT offset links <|> IM.lookupMax links
+        | Just (start,(end,_))<-current,range==Selection end start =
+            IM.lookupGT start links <|> IM.lookupMin links
+        | otherwise=IM.lookupGE offset links <|> IM.lookupMin links
+      selectLink backwards=do
+        (start,(end,_))<-next backwards
+        pure (modifyActive (\window->window {selection=Selection end start}) (moveTo False start d),[])
+  case (key,mods) of
+    (V.KChar '\t',[])->selectLink False
+    (V.KChar '\t',[V.MShift])->selectLink True
+    (V.KBackTab,[])->selectLink True
+    (V.KBackTab,[V.MShift])->selectLink True
+    (V.KEnter,[])->do
+      (_,(_,target))<-current
+      let origin=HelpLink (sessionAttachment d) (windowId w) bid (revision (documentBuffer doc)) path
+      pure (d,[FollowLink origin target])
+    _->Nothing
 
 -- Docs: tools/docs-screenshots.hs shell-block-menu -> docs/site/screenshots/shell-block-menu.png (docs/conversations.md).
 shellBlockAt :: Int -> Int -> Desktop -> Maybe Command
@@ -2218,6 +2266,7 @@ dispatchEvent (V.EvKey key mods) d
                  | sourceKeyCommand cmd || commandEnabled d cmd -> runCommand cmd d {prefix=Nothing}
                  | otherwise -> (d {prefix=Nothing},[])
         Nothing -> unboundKey key mods d
+dispatchEvent (V.EvKey key mods) d | Just next<-helpLinkKey key mods d = next
 dispatchEvent (V.EvKey key mods) d | key `elem` [V.KChar '\t',V.KBackTab], V.MAlt `elem` mods =
   case dialog d of
     Just dg -> dialogEvent (V.EvKey (V.KChar '\t') [V.MShift | backwards]) dg d
@@ -3987,6 +4036,7 @@ unboundKey key mods d
   | Just _<-effectiveBindings d, sourceNavigationOwner d,
     not (bindingPlatform d==Bindings.TerminalPlatform && V.MMeta `elem` mods),
     key `elem` [V.KUp,V.KDown,V.KHome,V.KEnd,V.KPageUp,V.KPageDown,V.KLeft,V.KRight,V.KBS,V.KDel] = (d,[])
+unboundKey key mods d | Just next<-helpLinkKey key mods d = next
 unboundKey key mods d | Just next<-vimSourceKey key mods d = next
 unboundKey key mods d | dialog d==Nothing, Just next<-imageKey key mods d = (next,[])
 unboundKey key mods d | activeMarkdown d, dialog d==Nothing,maybe False (windowFocused d) (activeWindow d) = (markdownKey key mods d,[])
@@ -5090,11 +5140,15 @@ openBrowser :: FilePath -> Text -> [Entry] -> Desktop -> Desktop
 openBrowser base pattern entries d = d {dialog=Just (Dialog "Open a file" (Opening base pattern entries) [Input "Name" pattern (T.length pattern),FileList entries 0] 1 ["Open","Cancel"] []),menu=Nothing,drag=Nothing,dragOriginal=Nothing,dragTabs=Nothing,tabDropTarget=Nothing}
 
 addHelpStyled :: StyledText -> Desktop -> Desktop
-addHelpStyled chars d = let opened=addHelp (styledContents chars) d
-                       in case activeWindow opened of
-                         Nothing -> opened
-                         Just w | Just bid<-bufferId w -> opened {buffers=M.adjust (\doc -> (setDocumentHighlight [(c,ProseStyle style) | (c,style)<-chars] doc) {documentLinks=linkSpans chars}) bid (buffers opened)}
-                         _ -> opened
+addHelpStyled chars d=case activeWindow opened >>= bufferId of
+  Just bid->opened {buffers=M.adjust prepare bid (buffers opened)}
+  Nothing->opened
+  where
+    opened=addHelp (styledContents chars) d
+    links=linkSpans chars
+    index=IM.fromDistinctAscList [(start,(end,target)) | (start,end,target)<-links,start<end]
+    prepare doc=(setDocumentHighlight [(c,ProseStyle style) | (c,style)<-chars] doc)
+      {documentLinks=links,documentHelpLinks=index}
 
 addHelp :: Text -> Desktop -> Desktop
 addHelp text d = addReadOnly "hide Help" text d

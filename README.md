@@ -63,6 +63,9 @@ exit. Editing files does not require HLS, THC or an agent provider.
 Click menu names or use F10, arrows and Enter; Escape cancels. Function keys may
 need Fn/Globe. The [editing guide](docs/editing.md) lists platform shortcuts.
 
+In Help, press **Tab** or **Shift+Tab** to select a link and **Enter** to open
+it. Press **F6** or choose **Window > Next** to return to your editor windows.
+
 ## Editing
 
 Browse files and Cabal targets in the sidebar. Tile, cascade or split windows;
