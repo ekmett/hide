@@ -288,12 +288,19 @@ static BOOL sourceText(id value,NSUInteger limit,BOOL multiline,NSUInteger *line
     if (lines) *lines=count;
     return YES;
 }
+static NSString *selectedHelpLink(NSDictionary *source) {
+    id selected=source[@"help"][@"selectedLink"];
+    return selected==NSNull.null ? nil : selected;
+}
 @implementation HideAXSource
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return NO; }
 - (NSView *)hitTest:(NSPoint)point { (void)point;return nil; }
 - (BOOL)isAccessibilityElement { return self.record!=nil; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityStaticTextRole; }
+- (NSString *)accessibilityRoleDescription {
+    return self.record[@"help"] ? @"Help text" : [super accessibilityRoleDescription];
+}
 - (NSString *)accessibilityLabel { return self.record[@"name"]; }
 - (id)accessibilityValue { return self.record[@"value"]; }
 - (id)accessibilityParent { return self.record ? self.superview : nil; }
@@ -302,9 +309,12 @@ static BOOL sourceText(id value,NSUInteger limit,BOOL multiline,NSUInteger *line
 - (BOOL)isAccessibilityFocused { return NO; }
 - (NSString *)accessibilityHelp {
     if (!self.record) return nil;
-    return [NSString stringWithFormat:@"Read-only visible source excerpt, line %@, display column %@.%@",
-        self.record[@"firstLine"],self.record[@"firstColumn"],
-        [self.record[@"truncated"] boolValue] ? @" Some visible content is omitted." : @""];
+    NSString *excerpt=self.record[@"help"] ? @"Help" : @"source";
+    NSString *selected=selectedHelpLink(self.record);
+    return [NSString stringWithFormat:@"Read-only visible %@ excerpt, line %@, display column %@.%@%@",
+        excerpt,self.record[@"firstLine"],self.record[@"firstColumn"],
+        [self.record[@"truncated"] boolValue] ? @" Some visible content is omitted." : @"",
+        selected ? [NSString stringWithFormat:@" Selected link: %@.",selected] : @""];
 }
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
     if (!self.record) return NO;
@@ -324,9 +334,16 @@ static void clearSourceAccessibility(void) {
 }
 static int updateSourceAccessibility(void *native_window,NSDictionary *wrapper,size_t length) {
     NSArray *size=wrapper[@"size"];NSDictionary *snapshot=wrapper[@"source"];
+    id help=nil;
     if (length>262144 || ![size isKindOfClass:NSArray.class] || size.count!=2 || !integer(size[0],512) || !integer(size[1],256) ||
         [size[0] integerValue]<1 || [size[1] integerValue]<1 || ![snapshot isKindOfClass:NSDictionary.class] ||
         !boolean(snapshot[@"present"]) || !boolean(snapshot[@"readOnly"]) || ![snapshot[@"readOnly"] boolValue]) goto invalid;
+    help=snapshot[@"help"];
+    if (help) {
+        if (![snapshot[@"present"] boolValue] || ![help isKindOfClass:NSDictionary.class] || [help count]!=1) goto invalid;
+        id label=help[@"selectedLink"];
+        if (label!=NSNull.null && (!sourceText(label,256,NO,NULL) || [label length]==0)) goto invalid;
+    }
     if (![snapshot[@"present"] boolValue]) { clearSourceAccessibility();return 1; }
     @autoreleasepool {
         NSUInteger lines=0;
@@ -343,7 +360,21 @@ static int updateSourceAccessibility(void *native_window,NSDictionary *wrapper,s
             sourceHost=[[HideAXSource alloc] initWithFrame:window.contentView.bounds];
             sourceHost.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;[window.contentView addSubview:sourceHost];
         }
+        NSDictionary *previous=sourceHost.record;
+        if ([previous isEqual:snapshot]) return 1;
         sourceHost.record=snapshot;
+        if (previous[@"help"] && help && [previous[@"revision"] isEqual:snapshot[@"revision"]]) {
+            NSString *selected=selectedHelpLink(snapshot),*formerlySelected=selectedHelpLink(previous);
+            if (selected && ![selected isEqual:formerlySelected]) {
+                NSString *announcement=[NSString stringWithFormat:@"Selected link: %@",selected];
+                NSAccessibilityPostNotificationWithUserInfo(NSApp,NSAccessibilityAnnouncementRequestedNotification,
+                    @{NSAccessibilityAnnouncementKey:announcement,NSAccessibilityPriorityKey:@(NSAccessibilityPriorityMedium)});
+            }
+            // Selection changes alone leave the accessible excerpt and its geometry intact.
+            NSMutableDictionary *oldExcerpt=[previous mutableCopy];
+            oldExcerpt[@"help"]=help;
+            if ([oldExcerpt isEqual:snapshot]) return 1;
+        }
         NSAccessibilityPostNotification(sourceHost,NSAccessibilityLayoutChangedNotification);return 1;
     }
 invalid:

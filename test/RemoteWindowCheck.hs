@@ -229,6 +229,22 @@ checks = do
        replace "value" (String "unsafe\0") sourceValue,
        replace "id" (toJSON (["source","oops","1"]::[T.Text])) sourceValue])
 
+  let help selected=object ["selectedLink" .= selected]
+      helpFrame metadata=replace "help" metadata sourceValue
+      validHelp label=let value=helpFrame (help label) in case sourceFrame value of
+        Right decoded->case remoteSource decoded of
+          Just bytes->eitherDecodeStrict' bytes==Right (object ["source" .= value,"size" .= ([80,25]::[Int])])
+          _->False
+        _->False
+  check "native receiver preserves optional Help selection including the scalar limit"
+    (all validHelp [Nothing,Just "Configuration",Just (T.replicate 256 "😀")])
+  check "native receiver rejects malformed Help metadata, targets and hidden selection"
+    (all (either (const True) (const False) . sourceFrame)
+      ([helpFrame Null,helpFrame (String "bad"),helpFrame (object []),
+        helpFrame (object ["selectedLink" .= ("Configuration"::T.Text),"url" .= ("/path"::T.Text)]),
+        replace "present" (Bool False) (helpFrame (help (Just ("Configuration"::T.Text))))]
+        ++[helpFrame (help (Just label)) | label<-["","unsafe\n","unsafe\x0085",T.replicate 257 "😀"]]))
+
   let dialogId=["dialog"]::[T.Text]
       modalNode :: [T.Text] -> Maybe [T.Text] -> T.Text -> T.Text -> Maybe T.Text -> Value
       modalNode ident parent role name value=object

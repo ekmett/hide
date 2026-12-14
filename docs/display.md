@@ -42,19 +42,35 @@ and submission; browser GPU execution continues asynchronously.
 
 ## Accessible views
 
-The browser and Mac native frontend expose the visible Files and plugin sidebar
+The browser and native macOS frontends expose the visible Files and plugin sidebar
 as a read-only accessible tree. Names, hierarchy, selection, expansion and
 loading state come from the same prepared rows as the editor frame. Scrolling
 includes the ancestors needed to describe the visible rows. Bounds follow
 window movement, display scale and clipping.
 
-Modal dialogs expose their visible labels, field values, choices and editor
-focus. Opening a dialog hides the underlying sidebar and image descriptions
-from accessibility until it closes. Read these controls through your browser or
-Mac accessibility tools; use the editor's normal controls to change them.
-Reading a control does not change keyboard focus or grant an agent permission
-to operate it. Source-document accessibility and accessibility actions remain
-separate work.
+Modal dialogs expose their visible labels, allowed field values, choices and
+editor focus. Opening a dialog hides the underlying sidebar, image descriptions
+and text excerpt from accessibility until it closes. Use your accessibility
+tools to read these controls and the editor's normal controls to change them.
+
+The browser and native macOS frontends also expose a read-only excerpt of the
+focused source or Help view. In the browser, look for the **Visible source** or
+**Visible Help** region and its multiline read-only text box. On macOS, the
+excerpt is static text with the editor window's title as its accessible label.
+Each excerpt describes its starting line and display column. It contains up to
+256 visible rows, 2,048 Unicode characters per row and 32,768 characters total.
+Scroll in the editor to read another part of the document. Menus also hide the
+excerpt while open.
+
+With focus in the Help editor, press **Tab** for the next link, **Shift+Tab** for
+the previous link, and **Enter** to open the selected link. The browser and macOS
+can announce a selection change when the full link label fits in the excerpt.
+Use the editor keyboard controls to follow the link.
+
+On native Linux and Windows builds, the optional `accesskit` flag enables
+read-only menu accessibility through AT-SPI and UI Automation, respectively.
+The source and Help excerpts described above are available in the browser and
+native macOS frontends.
 
 Display metadata follows streamer mode. The structured views in `editor_screen`
 always apply the agent privacy policy, even when streamer mode is off. Private

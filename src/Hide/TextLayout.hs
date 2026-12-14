@@ -14,7 +14,7 @@
 -- observes its fresh immutable identity, never text or glyph vectors.
 module Hide.TextLayout
   ( TextLayout, LayoutRow(..), LayoutGlyph(..), prepareTextLayout, prepareMappedTextLayout
-  , layoutRows, layoutWidth, layoutPosition, layoutOffset, layoutVisibleGlyphs ) where
+  , layoutRows, layoutWidth, layoutPosition, layoutOffset, layoutVisibleGlyphs, layoutVisibleGlyphsBounded ) where
 
 import Control.Exception (evaluate)
 import Data.Text (Text)
@@ -151,9 +151,15 @@ prepareMappedTextLayout wide requested styled=do
 -- locate both ends logarithmically; clipping never slices a semantic grapheme.
 -- A zero-width window inspects no glyphs. The vector view shares prepared data.
 layoutVisibleGlyphs :: Int -> Int -> LayoutRow -> V.Vector LayoutGlyph
-layoutVisibleGlyphs requested width row
-  | width<=0 || V.null glyphs=V.empty
-  | otherwise=V.map clip (V.slice start (max 0 (end-start)) glyphs)
+layoutVisibleGlyphs requested width row=fst (layoutVisibleGlyphsBounded maxBound requested width row)
+
+-- | Apply the work limit before copying the visible slice. A row can contain
+-- many zero-advance glyphs at the same column.
+layoutVisibleGlyphsBounded :: Int -> Int -> Int -> LayoutRow -> (V.Vector LayoutGlyph,Bool)
+{-# INLINE layoutVisibleGlyphsBounded #-}
+layoutVisibleGlyphsBounded limit requested width row
+  | width<=0 || V.null glyphs=(V.empty,False)
+  | otherwise=(V.map clip (V.slice start (min visible (max 0 limit)) glyphs),visible>limit)
   where
     glyphs=layoutGlyphs row
     count=V.length glyphs
@@ -163,6 +169,7 @@ layoutVisibleGlyphs requested width row
     firstGlyph=glyphs V.! candidate
     start=if layoutColumn firstGlyph+layoutAdvance firstGlyph<=left then candidate+1 else candidate
     end=lastBefore count (\i->layoutColumn (glyphs V.! i)<right)+1
+    visible=max 0 (end-start)
 
     clip glyph
       | layoutRunStep glyph<=0=glyph

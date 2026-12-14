@@ -14,6 +14,7 @@ const dialogAccess = document.querySelector('#semantic-dialog');
 const menuAccess = document.querySelector('#semantic-menu');
 const sourceAccess = document.querySelector('#semantic-source');
 const sourceText = document.querySelector('#semantic-source-text');
+const helpLinkStatus = document.querySelector('#help-link-status');
 const imageAccess = document.querySelector('#semantic-images');
 const gl = canvas.getContext('webgl2', {alpha:false, antialias:false, preserveDrawingBuffer:true});
 if (!gl) {status.textContent='WebGL2 is unavailable in this browser.';throw new Error(status.textContent);}
@@ -397,11 +398,16 @@ sidebarAccess.addEventListener('keydown',event=>{
 // Source text is a complete, bounded excerpt from the host's focused viewport.
 // Reading never grants input authority or rebuilds an inferred editor tree.
 let sourceCovered=false;
+function announceHelpLink(label){
+ const text=label===null?'':`Selected Help link: ${label}`;
+ if(helpLinkStatus.textContent!==text)helpLinkStatus.textContent=text;
+}
 function clearSource(){
+ announceHelpLink(null);
  sourceText.value='';sourceAccess.hidden=true;
  for(const element of [sourceAccess,sourceText]){element.removeAttribute('aria-label');element.removeAttribute('aria-description');}
 }
-function receiveSource(value){
+function receiveSource(value,announce=true){
  const invalid=()=>{clearSource();throw new Error('Invalid source metadata');};
  const integer=n=>Number.isSafeInteger(n)&&n>=0;
  const textWithin=(text,limit,multiline=false,expectedLines=1)=>{
@@ -425,15 +431,26 @@ function receiveSource(value){
    !Number.isSafeInteger(lastLine)||!Array.isArray(r)||r.length!==4||!r.every(integer)||
    r[2]<1||r[3]<1||r[0]+r[2]>cols||r[1]+r[3]>lines||value.lineCount>r[3]||
    !textWithin(value.name,256)||!textWithin(value.value,32768,true,value.lineCount))invalid();
+ const help=Object.hasOwn(value,'help');
+ let selectedLink=null;
+ if(help){
+   const metadata=value.help;
+   if(!metadata||typeof metadata!=='object'||Array.isArray(metadata)||
+     Object.keys(metadata).length!==1||!Object.hasOwn(metadata,'selectedLink'))invalid();
+   selectedLink=metadata.selectedLink;
+   if(selectedLink!==null&&(!textWithin(selectedLink,256)||!selectedLink.trim()||!value.value.includes(selectedLink)))invalid();
+ }
  if(sourceCovered||menuCovered){clearSource();return;}
- const name=value.name||'Source';
- const description=`Read-only visible source excerpt. Lines ${value.firstLine} to ${lastLine}, display column offset ${value.firstColumn}. Limited to 256 lines, 2,048 characters per line and 32,768 characters total. `+
-   (value.truncated?'More source text is not included. ':'Only the visible excerpt is included. ')+'Use editor controls to edit.';
- sourceAccess.setAttribute('aria-label',`Visible source: ${name}`);
- sourceText.setAttribute('aria-label',`Source excerpt: ${name}`);sourceText.setAttribute('aria-description',description);
+ const kind=help?'Help':'Source',name=value.name||kind;
+ const description=`Read-only visible ${help?'Help':'source'} excerpt. Lines ${value.firstLine} to ${lastLine}, display column offset ${value.firstColumn}. Limited to 256 lines, 2,048 characters per line and 32,768 characters total. `+
+   (value.truncated?`More ${help?'Help':'source'} text is not included. `:'Only the visible excerpt is included. ')+
+   (help?'In the editor, Tab and Shift+Tab select links. Enter opens the selected link.':'Use editor controls to edit.');
+ sourceAccess.setAttribute('aria-label',`Visible ${help?'Help':'source'}: ${name}`);
+ sourceText.setAttribute('aria-label',`${kind} excerpt: ${name}`);sourceText.setAttribute('aria-description',description);
  sourceText.readOnly=true;sourceText.setAttribute('aria-readonly','true');sourceText.setAttribute('aria-multiline','true');
  if(sourceText.value!==value.value)sourceText.value=value.value;
  sourceAccess.hidden=false;
+ announceHelpLink(announce?selectedLink:null);
 }
 // A complete current-modal projection grants reading, never editor actions.
 function clearDialog(){
@@ -633,7 +650,7 @@ function connect(){
  retireClipboardPreview();
  socket=new WebSocket(new URL('socket',location.href).href.replace(/^http/,'ws'));
  socket.binaryType='arraybuffer';
- const connection=socket,wireRows=[];let incoming=Promise.resolve(),platformSent=false,stopped=false,transportConnected=false,hasFrame=false;
+ const connection=socket,wireRows=[];let incoming=Promise.resolve(),platformSent=false,stopped=false,transportConnected=null,hasFrame=false;
  function retireClipboardPreview(){
    clipboard='';nativeCopies=[];
    if(frame){delete frame.selection;delete frame.cutReceipt;}
@@ -682,9 +699,13 @@ function connect(){
    }else if(message.type==='remote'){remoteHost=message.host;sessionFrontend=true;peerAttachment=message.attachment;
    }else if(message.type==='session'){
      closeInference();
+     transportConnected=null;
      peerAttachment=message.attachment;attachmentEpoch++;ready=false;hasFrame=false;platformSent=false;frame=null;rows=[];wireRows.length=0;serial=acknowledged=pendingEdit=0;clipboard='';nativeCopies=[];leftDown=false;mouse=[-1,-1];lastSize='';clearClipboardRequest();clearSidebar();clearDialog();clearMenu();clearSource();images.clear();dirty=true;
    }else if(message.type==='connection'){
-     if(!message.connected||message.attachment!=null&&message.attachment!==peerAttachment){retireClipboardPreview();clearClipboardRequest();}
+     if(!message.connected||message.attachment!=null&&message.attachment!==peerAttachment){
+       retireClipboardPreview();clearClipboardRequest();
+       if(frame?.semanticSource?.help)clearSource();
+     }
      transportConnected=message.connected;peerAttachment=message.attachment??peerAttachment;ready=message.connected&&glyphs.size>0&&(!sessionFrontend||hasFrame);if(!message.connected){closeInference();platformSent=false;attachmentEpoch++;if(!message.switching){clearSidebar();clearDialog();clearMenu();clearSource();images.clear();}dirty=true;}status.textContent=message.message|| (ready?'Connected':'Reconnecting…');publishFrontend();
    }else if(message.type==='assets'){
      attachmentEpoch++;retireClipboardPreview();clearClipboardRequest();clearSidebar();clearDialog();clearMenu();clearSource();images.clear();dirty=true;
@@ -700,7 +721,10 @@ function connect(){
      else if(message.reset)clearDialog();
      if(Object.hasOwn(message,'semanticMenu'))receiveMenu(message.semanticMenu);
      else if(message.reset)clearMenu();
-     if(Object.hasOwn(message,'semanticSource'))receiveSource(frame.semanticSource);
+     if(Object.hasOwn(message,'semanticSource')){
+       if(sessionFrontend&&transportConnected===false&&frame.semanticSource?.help)clearSource();
+       else receiveSource(frame.semanticSource,!sessionFrontend||transportConnected===true);
+     }
      else if(message.reset)clearSource();
      if(Object.hasOwn(message,'semanticSidebar'))receiveSidebar(message.semanticSidebar);
      else if(message.reset)clearSidebar();
@@ -710,7 +734,7 @@ function connect(){
      for(const [y,r] of message.rows)rows[y]=r;
      if(oldCursor!==JSON.stringify(frame.cursor))cursorEpoch=performance.now();
      if(!allocate())drawRows(message.rows);
-     hasFrame=true;ready=glyphs.size>0&&(!sessionFrontend||transportConnected);publishFrontend();
+     hasFrame=true;ready=glyphs.size>0&&(!sessionFrontend||transportConnected===true);publishFrontend();
      if(changedMode)lastSize='';resize();
    }else if(message.type==='notice'){status.textContent=message.message;
    }else if(message.type==='download'){

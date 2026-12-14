@@ -26,16 +26,19 @@ import Data.List (nub)
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Hide.Buffer (newBuffer,Selection(..),Buffer(saved,undoStack,redoStack))
+import qualified Graphics.Vty as V
+import Hide.Buffer (newBuffer,bufferContent,Selection(..),Buffer(saved,undoStack,redoStack))
 import Hide.BufferView (BufferView(..))
 import Hide.Browser (Entry(..))
 import Hide.Accessibility
+import Hide.Links (applyLink,prepareMarkdown)
 import qualified Hide.Protocol as Protocol
 import Hide.Model
 import Hide.Plugin.Command (withRegistry)
 import qualified Hide.Plugin.Menu as Menu
 import Hide.Plugin.Tree
 import Hide.Sidebar
+import qualified Hide.TextLayout as Layout
 import SidebarFixture
 
 checks :: AllocationProfile -> IO ()
@@ -237,6 +240,7 @@ checks profile=do
   privateIdentityChecks
   dialogChecks
   sourceChecks
+  helpChecks
   putStrLn "sidebar and dialog semantic checks passed"
 
 
@@ -442,3 +446,47 @@ sourceChecks=do
     (T.length (text limited)<=32768 && maybe False (<=256) (field "lineCount" limited::Maybe Int) && field "truncated" limited==Just True)
   check "terminal output does not masquerade as source accessibility"
     (absent ready {buffers=M.map (\doc->doc {documentLabel=Just "Terminal 1"}) (buffers ready)})
+
+helpChecks :: IO ()
+helpChecks=do
+  prepared<-prepareMarkdown 30 "/help/private-page.md" ""
+    ("# Help\n\n[First link](private-first.md)\n\n"<>
+      T.replicate 40 "Text between links.\n\n"<>"[Last link](private-last.md)\n")
+  let (opened,_)=applyLink prepared (initialDesktop (34,12))
+      tab=Protocol.Key "Tab" []
+      backTab=Protocol.Key "Tab" [V.MShift]
+      advance input=fst . Protocol.applyInput input
+      first=advance tab opened
+      lastLink=advance tab first
+      snapshot=sourceSemantics OwnerSemantics
+      excerpt state=fromMaybe "" (field "value" (snapshot state)::Maybe T.Text)
+      selected state=field "help" (snapshot state) >>= (field "selectedLink" :: Value -> Maybe T.Text)
+      noTargets state=all (\target->not (target `BS.isInfixOf` BL.toStrict (encode (snapshot state))))
+        ["private-first.md","private-last.md","private-page.md"]
+  check ("Help projects its visible text and keyboard-selected link without destinations: "++
+    show (selected first,excerpt first,selection <$> activeWindow first))
+    ("First link" `T.isInfixOf` excerpt first && not ("Last link" `T.isInfixOf` excerpt first) &&
+      selected first==Just "First link" && noTargets first)
+  check "Tab scrolls Help semantics to the next link and Shift+Tab restores it"
+    (selected lastLink==Just "Last link" && not ("First link" `T.isInfixOf` excerpt lastLink) &&
+      selected (advance backTab lastLink)==Just "First link" && noTargets lastLink)
+  let scrolled=modifyActive (\w->w {scrollColumn=1}) first
+      covered=first {menu=Just (0,0)}
+      private=first {guestPrivatePaths=["/help"],buffers=M.map
+        (\doc->doc {documentBuffer=error "private Help payload read"}) (buffers first)}
+  check "Help does not announce horizontally clipped selections"
+    (selected scrolled==Nothing)
+  check "Help obeys modal coverage and guest privacy"
+    (field "present" (snapshot covered)==Just False &&
+      field "present" (sourceSemantics GuestSemantics private)==Just False)
+  case (activeWindow first,activeDocument first) of
+    (Just w,Just doc) | Just target<-windowPresentationTarget first w->do
+      let columns=width (bounds w)-2
+          wide=first {wideSectionTitles=True}
+      layout<-Layout.prepareTextLayout True columns (bufferContent (documentBuffer doc))
+        (indexedHighlightRows (documentHighlight doc))
+      let installed=wide {windowPresentations=M.singleton (windowId w) (WindowPresentation target columns True layout)}
+      check "Help reads prepared visual rows and keeps the selected link"
+        (maybe False (const True) (windowPresentation installed w) &&
+          "Help" `T.isInfixOf` excerpt installed && selected installed==Just "First link" && noTargets installed)
+    _->error "Help test did not acquire the prepared document target"

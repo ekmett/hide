@@ -21,6 +21,7 @@ module Hide.Accessibility
   ) where
 
 import Data.Aeson (Value, object, (.=))
+import qualified Data.IntMap.Strict as IM
 import qualified Data.List as List (foldl',sortOn,mapAccumL)
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust)
@@ -28,12 +29,13 @@ import qualified Data.Sequence as S
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Unsafe as TU
+import qualified Data.Vector as V
 import Hide.GuestAccess (protectedFilePath,privateDialogFieldWith,readableAtWith,streamerReadableAtWith)
 import Hide.Model (Desktop(..), Dialog(..), Field(..), Purpose(..), Rect(..), problemsHeight, treeContentRows,
   Command(..),MenuItem(..),menus,menuLayoutFor,menuCommandAvailable,
   dialogRect,fieldRects,fileListRows,buttonRects,textAreaRect,openComboBox,comboBoxRect,inside,
   Document(..),Window(..),activeWindow,windowFocused,bufferId,windowDocument,
-  syntaxDocument,windowPresentation,windowTitle,windowContentRows,treeWidthOf,privateDocument,privateFilePaths)
+  syntaxDocument,windowPresentation,windowTitle,windowContentRows,windowTextPosition,treeWidthOf,privateDocument,privateFilePaths)
 import Hide.Commands (commandIdentifier)
 import qualified Hide.Plugin.Menu as Menu
 import Hide.BufferView (BufferView(..))
@@ -44,6 +46,7 @@ import Hide.Unicode (DisplayItem,itemScalarCount,itemOverflow,displayItems,itemD
 import Data.Char (isControl)
 import Hide.Plugin.Tree
 import Hide.Sidebar
+import qualified Hide.TextLayout as Layout
 
 -- | Owner display metadata follows streamer mode. Agent screen metadata always
 -- applies the same centralized protected-path policy, independently of that mode.
@@ -368,7 +371,7 @@ menuSemantics audience d
       | count<=0 || size>budget=([],True)
       | otherwise=let (values,limited)=bounded (count-1) (budget-size) rest in (value:values,cut || limited)
 
--- | Read-only excerpt of the focused ordinary source view. Privacy and view
+-- | Read-only excerpt of the focused ordinary source or Help view. Privacy and view
 -- admission precede title or content reads. One measured line seek is followed
 -- by at most 256 visible rows and 32768 text scalars; saved text and Undo are
 -- never inspected. IDs name the view and buffer within the current attachment.
@@ -381,24 +384,33 @@ sourceSemantics audience d
   | isJust (dialog d) || isJust (menu d) || isJust (contextMenu d)=absent
   | Just w<-activeWindow d,windowFocused d w,Just bid<-bufferId w,
     Just doc<-windowDocument (buffers d) w,
-    not (maskPrivate && privateDocument d doc),
-    bufferView w==CurrentView,syntaxDocument doc,
-    Nothing<-windowPresentation d w,Nothing<-inlinePreview d,
+    let help=documentLabel doc==Just "hide Help",
+    not (maskPrivate && (privateDocument d doc || help &&
+      maybe False (protectedFilePath (privateFilePaths d)) (documentMarkdownPath doc))),
+    bufferView w==CurrentView,Nothing<-inlinePreview d,
+    let layout=windowPresentation d w,
+    (help && not (Buffer.byteMode (documentBuffer doc))) || (syntaxDocument doc && not (isJust layout)),
     let Rect wx wy ww _=bounds w,
     Just area@(Rect x y cw ch)<-intersection available
       (Rect (wx+1) (wy+1) (max 0 (ww-2)) (windowContentRows d doc w))=
       let first=max 0 (scrollRow w)+y-wy-1
           column=max 0 (scrollColumn w)+x-wx-1
           content=bufferContent (documentBuffer doc)
-          visible=take (min 256 ch) (contentSourceLinesFrom content first)
-          (texts,cut)=excerpt 32768 column cw visible
+          visible=case layout of
+            Just prepared->
+              [visibleHelpLine column cw row
+              | rowIndex<-[first..first+min 256 ch-1],Just row<-[Layout.layoutRows prepared V.!? rowIndex]]
+            Nothing->map (\line budget->visibleSourceLine budget (const True) 0 cw column line)
+              (take (min 256 ch) (contentSourceLinesFrom content first))
+          (texts,cut)=excerpt 32768 visible
           title=T.take 256 (T.map (\c->if isControl c then ' ' else c) (windowTitle d w))
-      in object ["present" .= True,"readOnly" .= True,
+          helpMetadata=object ["selectedLink" .= selectedHelpLink d w doc first column cw texts]
+      in object (["present" .= True,"readOnly" .= True,
         "id" .= (["source",T.pack (show (windowId w)),T.pack (show bid)]::[Text]),
         "revision" .= max 0 (Buffer.revision (documentBuffer doc)),"name" .= title,
         "bounds" .= rectangle area,"firstLine" .= (first+1),"firstColumn" .= column,
         "lineCount" .= max 1 (length texts),"value" .= T.intercalate "\n" texts,
-        "truncated" .= (cut || ch>256)]
+        "truncated" .= (cut || ch>256)]++["help" .= helpMetadata | help])
   | otherwise=absent
   where
     maskPrivate=audience==GuestSemantics || streamerMode d
@@ -407,14 +419,67 @@ sourceSemantics audience d
     available=Rect paneLeft 1 (max 0 (cols-paneLeft)) (max 0 (rows-problemsHeight d-2))
     absent=object ["present" .= False,"readOnly" .= True]
     rectangle (Rect x y w h)=[x,y,w,h]
-    excerpt _ _ _ []=([],False)
-    excerpt budget column width (line:rest)
+    excerpt _ []=([],False)
+    excerpt budget (line:rest)
       | budget<=0=([],True)
       | otherwise=
-          let (raw,cut)=visibleSourceLine (min 2048 budget) (const True) 0 width column line
+          let (raw,cut)=line (min 2048 budget)
               text=T.stripEnd raw
-              (texts,tailCut)=excerpt (budget-T.length text-1) column width rest
+              (texts,tailCut)=excerpt (budget-T.length text-1) rest
           in (text:texts,cut || tailCut)
+
+-- Report only a complete, visible link selection. The index supplies the span
+-- without touching its target. A bounded slice is checked against the painted
+-- row so clipping and truncation cannot expose a hidden label.
+selectedHelpLink :: Desktop -> Window -> Document -> Int -> Int -> Int -> [Text] -> Maybe Text
+selectedHelpLink d w doc first column width rows=do
+  let Buffer.Selection anchor start=selection w
+      content=bufferContent (documentBuffer doc)
+  (end,_)<-IM.lookup start (documentHelpLinks doc)
+  let count=end-start
+      (row,leftColumn)=windowTextPosition d w content start
+      (lastRow,rightColumn)=windowTextPosition d w content end
+  if anchor/=end || count<=0 || count>256 || row<first || row/=lastRow ||
+     leftColumn<column || rightColumn>column+width || leftColumn>=rightColumn
+    then Nothing
+    else case drop (row-first) rows of
+      painted:_ | let label=Buffer.contentSlice content start count,
+        not (T.null (T.strip label) || T.any isControl label),label `T.isInfixOf` painted -> Just label
+      _->Nothing
+
+-- Prepared Help rows can contain expanded cells and wrapped headings. Borrow
+-- only their bounded visible glyph slice and blank partial graphemes.
+visibleHelpLine :: Int -> Int -> Layout.LayoutRow -> Int -> (Text,Bool)
+visibleHelpLine column width row budget=collect budget column [] (V.toList glyphs)
+  where
+    (glyphs,cut)=Layout.layoutVisibleGlyphsBounded 4096 column width row
+    right=column+width
+    finish pieces truncated=(T.concat (reverse pieces),truncated)
+    collect _ _ pieces []=finish pieces cut
+    collect remaining previous pieces (glyph:rest)
+      | size>remaining=finish pieces True
+      | otherwise=collect (remaining-size) end (paint:pieces) rest
+      where
+        start=Layout.layoutColumn glyph
+        end=start+Layout.layoutAdvance glyph
+        visibleStart=max column start
+        visibleEnd=min right end
+        step=Layout.layoutRunStep glyph
+        drawn=Layout.layoutDisplayText glyph
+        gap=T.replicate (max 0 (visibleStart-previous)) " "
+        cells
+          | visibleEnd<=visibleStart=""
+          | step>0=
+              let first=(visibleStart-start+step-1) `div` step
+                  lastOffset=(visibleEnd-start) `div` step
+              in if first>=lastOffset then T.replicate (visibleEnd-visibleStart) " "
+                 else T.replicate (start+first*step-visibleStart) " "<>
+                      T.take (lastOffset-first) (T.drop first drawn)<>
+                      T.replicate (visibleEnd-start-lastOffset*step) " "
+          | start<column || end>right=T.replicate (visibleEnd-visibleStart) " "
+          | otherwise=drawn
+        paint=gap<>T.map (\c->if isControl c then '·' else c) cells
+        size=T.length paint
 
 -- Shared modal/source display projection. Whole display items are admitted so
 -- clipping or the scalar budget cannot reveal part of a grapheme. Work stops at

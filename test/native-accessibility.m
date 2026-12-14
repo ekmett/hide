@@ -210,6 +210,23 @@ int main(int argc,char **argv) {
         @"accessibilitySelectedText",@"accessibilitySelectedTextRange",@"accessibilityStringForRange:",@"accessibilityRangeForLine:",@"accessibilityFrameForRange:"]) {
         assert(![sourceElement isAccessibilitySelectorAllowed:NSSelectorFromString(selector)]);
     }
+    source[@"help"]=@{@"selectedLink":NSNull.null};assert(publish(sourceWrapper));
+    assert(sourceExcerpt(window)==sourceElement && [[sourceElement accessibilityRoleDescription] isEqual:@"Help text"]);
+    assert([[sourceElement accessibilityHelp] containsString:@"Read-only visible Help"] &&
+        ![[sourceElement accessibilityHelp] containsString:@"Selected link:"]);
+    source[@"help"]=@{@"selectedLink":@"Configuration 😀"};
+    assert(publish(sourceWrapper));assert(publish(sourceWrapper)); // Same identity, revision and selected label.
+    assert(sourceExcerpt(window)==sourceElement && [[sourceElement accessibilityHelp] containsString:@"Selected link: Configuration 😀"]);
+    assert([[sourceElement accessibilityValue] isEqual:@"visible λ <script> text"] &&
+        ![sourceElement isAccessibilitySelectorAllowed:@selector(accessibilityPerformPress)]);
+    NSMutableString *helpLabel=[NSMutableString new];
+    for (int i=0;i<256;++i) [helpLabel appendString:@"😀"];
+    source[@"help"]=@{@"selectedLink":[helpLabel copy]};assert(publish(sourceWrapper));
+    assert([[sourceElement accessibilityHelp] containsString:helpLabel]);
+    source[@"help"]=@{@"selectedLink":NSNull.null};assert(publish(sourceWrapper));
+    assert(![[sourceElement accessibilityHelp] containsString:@"Selected link:"]);
+    [source removeObjectForKey:@"help"];assert(publish(sourceWrapper));
+    assert(![[sourceElement accessibilityRoleDescription] isEqual:@"Help text"]);
     source[@"revision"]=@2;source[@"bounds"]=@[@2,@4,@5,@2];source[@"value"]=@"changed\nvisible";source[@"lineCount"]=@2;source[@"truncated"]=@YES;
     assert(publish(sourceWrapper));assert(findRole(window,NSAccessibilityStaticTextRole,[NSMutableSet new])==sourceElement);
     assert([[sourceElement accessibilityValue] isEqual:@"changed\nvisible"] && [[sourceElement accessibilityHelp] containsString:@"omitted"]);
@@ -240,6 +257,17 @@ int main(int argc,char **argv) {
     assert(findRole(window,NSAccessibilityOutlineRole,[NSMutableSet new]) && findRole(window,NSAccessibilityImageRole,[NSMutableSet new]));
     // All 17 lines remain within their own limit; only the aggregate exceeds it.
     sourceLines[0]=sourceLine;[sourceLines addObject:@"x"];
+    [helpLabel appendString:@"😀"];
+    NSString *helpControl=[NSString stringWithFormat:@"bad%C",(unichar)0x85];
+    for (id help in @[NSNull.null,@"bad",@{},@{@"selectedLink":@""},@{@"selectedLink":@"bad\n"},
+        @{@"selectedLink":helpControl},@{@"selectedLink":helpLabel},@{@"selectedLink":@"Link",@"url":@"/path"}]) {
+        source[@"help"]=@{@"selectedLink":@"Safe"};
+        assert(publish(sourceWrapper));id previous=sourceExcerpt(window);assert(previous);
+        source[@"help"]=help;assert(!publish(sourceWrapper));
+        assert(!sourceExcerpt(window) && ![previous accessibilityHelp]);
+    }
+    [source removeObjectForKey:@"help"];
+
     for (NSDictionary *bad in @[@{@"present":@1},@{@"readOnly":@NO},@{@"id":@[@"source",@"8",@"+9"]},@{@"revision":@9007199254740992},
         @{@"name":[@"x" stringByPaddingToLength:257 withString:@"x" startingAtIndex:0]},@{@"bounds":@[@(cols),@1,@1,@1]},
         @{@"firstLine":@0},@{@"firstLine":@9007199254740991},@{@"firstColumn":@YES},@{@"lineCount":@0},@{@"lineCount":@257},

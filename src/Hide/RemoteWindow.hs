@@ -266,6 +266,10 @@ parseRemoteSource size@(cols,rows) value=withObject "source semantics" (\o->do
   present<-o .: "present"
   readOnly<-o .: "readOnly"
   unless readOnly (fail "Source excerpt must be read-only")
+  forM_ (KM.lookup "help" o) $ withObject "Help excerpt" $ \help->do
+    selected<-help .: "selectedLink" :: Parser (Maybe T.Text)
+    let valid label=not (T.null label) && T.length label<=256 && not (T.any isControl label)
+    unless (present && KM.size help==1 && maybe True valid selected) (fail "Invalid Help excerpt")
   if not present then pure Nothing else do
     ident<-o .: "id" :: Parser [T.Text]
     version<-o .: "revision" :: Parser Integer

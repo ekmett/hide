@@ -21,13 +21,19 @@ class Element {
   querySelectorAll(){return this.children.flatMap(child=>[...(child.getAttribute('role')==='treeitem'?[child]:[]),...child.querySelectorAll()]);}
 }
 const sidebarAccess=new Element(),dialogAccess=new Element(),menuAccess=new Element(),imageAccess=new Element(),sourceAccess=new Element(),sourceText=new Element('textarea'),document={activeElement:{},createElement:tag=>new Element(tag)};
+const helpAnnouncements=[];
+const helpLinkStatus={
+ get textContent(){return helpAnnouncements.at(-1)??'';},
+ set textContent(value){helpAnnouncements.push(value);}
+};
 sourceAccess.append(sourceText);sourceAccess.hidden=true;
 assert.match(fs.readFileSync('assets/web/index.html','utf8'),/id="semantic-sidebar"[^>]*role="tree"[^>]*aria-description="Read-only visible sidebar/);
 sidebarAccess.setAttribute('role','tree');sidebarAccess.hidden=true;
 assert.match(fs.readFileSync('assets/web/index.html','utf8'),/id="semantic-menu"[^>]*role="menu"/);
+assert.match(fs.readFileSync('assets/web/index.html','utf8'),/id="help-link-status"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
 menuAccess.setAttribute('role','menu');menuAccess.hidden=true;
 const packets=[];
-const context=vm.createContext({sidebarAccess,dialogAccess,menuAccess,imageAccess,sourceAccess,sourceText,document,status:{textContent:''},cols:80,lines:25,send:packet=>packets.push(packet)});
+const context=vm.createContext({sidebarAccess,dialogAccess,menuAccess,imageAccess,sourceAccess,sourceText,helpLinkStatus,document,status:{textContent:''},cols:80,lines:25,send:packet=>packets.push(packet)});
 vm.runInContext(source.slice(start,source.indexOf('// Authorized download bytes',start)),context);
 const token='a'.repeat(48),id=name=>['tree',token,name];
 const root={id:['sidebar'],parent:null,role:'tree',name:'Sidebar',bounds:null,selected:false,focused:false,expanded:null,loading:false,childrenKnown:1,moreChildren:false,index:null,generation:1,level:0,posInSet:0,setSize:1};
@@ -153,7 +159,42 @@ for(const invalid of [
  {...excerpt,name:'control\u0000'},{...excerpt,value:'control\u0085\nline'},{...excerpt,value:'unpaired\ud800\nline'},
  {...excerpt,truncated:1},
 ]){sourceExcerpt(excerpt);assert.throws(()=>sourceExcerpt(invalid),/Invalid source/);assert.equal(sourceAccess.hidden,true);assert.equal(sourceText.value,'');}
+const helpExcerpt={...excerpt,id:['source','5','8'],name:'hide Help',firstLine:3,firstColumn:0,
+ value:'  Install <here>  \nConnect an agent',help:{selectedLink:' Install <here> '}};
+sourceExcerpt(helpExcerpt);
+assert.equal(sourceText.value,helpExcerpt.value);
+assert.equal(sourceText.readOnly,true);assert.equal(sourceText.getAttribute('aria-label'),'Help excerpt: hide Help');
+assert.match(sourceText.getAttribute('aria-description'),/In the editor, Tab and Shift\+Tab select links/);
+assert.equal(helpLinkStatus.textContent,'Selected Help link:  Install <here> ');
+const helpCount=helpAnnouncements.length;
+sourceExcerpt({...helpExcerpt,truncated:true});
+assert.equal(helpAnnouncements.length,helpCount); // An unchanged selection in a new viewport does not speak twice.
+sourceExcerpt({...helpExcerpt,help:{selectedLink:'Connect an agent'}});
+assert.equal(helpAnnouncements.length,helpCount+1);assert.equal(helpLinkStatus.textContent,'Selected Help link: Connect an agent');
+sourceExcerpt({...helpExcerpt,help:{selectedLink:null}});
+assert.equal(helpLinkStatus.textContent,'');assert.equal(sourceText.value,helpExcerpt.value);
+sourceExcerpt(helpExcerpt);
+assert.equal(helpLinkStatus.textContent,'Selected Help link:  Install <here> ');
+const boundedHelpLabel='😀'.repeat(256);
+sourceExcerpt({...helpExcerpt,value:boundedHelpLabel+'\nsecond line',help:{selectedLink:boundedHelpLabel}});
+assert.equal(helpLinkStatus.textContent,'Selected Help link: '+boundedHelpLabel);
+for(const invalidHelp of [null,[],{}, {selectedLink:' '},{selectedLink:'not shown'},
+ {selectedLink:'line\nbreak'},{selectedLink:'C1\u0085'},{selectedLink:'unpaired\ud800'},
+ {selectedLink:'😀'.repeat(257)},{selectedLink:'Connect an agent',href:'file:///private'}]){
+ sourceExcerpt(helpExcerpt);
+ assert.throws(()=>sourceExcerpt({...helpExcerpt,help:invalidHelp}),/Invalid source/);
+ assert.equal(helpLinkStatus.textContent,'');assert.equal(sourceAccess.hidden,true);
+}
+await message({type:'frame',rows:[],semanticSource:helpExcerpt});
+assert.equal(helpLinkStatus.textContent,'Selected Help link:  Install <here> ');
+await message({type:'frame',rows:[],semanticDialog:{...modal,nodes:[]},semanticSource:helpExcerpt});
+assert.equal(helpLinkStatus.textContent,'');assert.equal(sourceText.value,'');
+await message({type:'frame',rows:[],semanticDialog:{present:false,readOnly:true,truncated:false,nodes:[]}});
+assert.equal(helpLinkStatus.textContent,''); // Dismissing an overlay cannot replay its covered selection.
+await message({type:'frame',rows:[],semanticSource:helpExcerpt});
+assert.equal(helpLinkStatus.textContent,'Selected Help link:  Install <here> ');
 await message({type:'frame',rows:[],semanticSource:excerpt});document.activeElement=sourceText;
+assert.equal(helpLinkStatus.textContent,'');
 await message({type:'frame',rows:[[0,[]]],cursor:[3,4],semanticSidebar:{...snapshot,nodes:[root,folder,{...file,name:'same revision, new privacy mask'}]}});
 assert.equal(items()[1].children[0].textContent,'same revision, new privacy mask');
 assert.equal(sourceAccess.hidden,false);assert.equal(sourceText.value,excerpt.value);assert.equal(document.activeElement,sourceText);assert.equal(sourceAccess.children[0],sourceText); // Row/cursor deltas retain unchanged metadata and reading focus.
@@ -255,10 +296,15 @@ assert.deepEqual(switchingSocket.sent.map(value=>JSON.parse(value)),[
  {type:'resize',width:91,height:31,attachment:1,seq:context.serial},
 ]);
 clearSent();await message({type:'connection',connected:true,attachment:1});assert.equal(switchingSocket.sent.length,0);
+await message({type:'frame',rows:[],semanticSource:helpExcerpt});
+assert.equal(helpLinkStatus.textContent,'Selected Help link:  Install <here> ');
 inputHandlers.get('compositionstart')();
 clearSent();const switchingDrop=drop([{...uploadFile,arrayBuffer:()=>new Promise(resolve=>{finishRead=resolve;})}]);
 await message({type:'connection',connected:false,switching:true,attachment:2});
 assert.equal(sidebarAccess.hidden,false); // Failed admission can restore the retained surface.
+assert.equal(helpLinkStatus.textContent,'');assert.equal(sourceText.value,'');
+await message({type:'frame',rows:[],semanticSource:helpExcerpt});
+assert.equal(helpLinkStatus.textContent,'');assert.equal(sourceText.value,''); // A late frame cannot restore Help during handoff.
 vm.runInContext("send({type:'key',key:'x'});send({type:'theme',dark:true})",context);
 assert.equal(switchingSocket.sent.length,1);assert.equal(JSON.parse(switchingSocket.sent[0]).type,'theme');assert.equal(JSON.parse(switchingSocket.sent[0]).attachment,2);
 await message({type:'session',session:'b'.repeat(48),attachment:3});
