@@ -4,7 +4,7 @@
 """Exercise HOST:PATH, SSH bootstrap, browser framing, clipboard and reattachment.
 Uses a local SSH stand-in; authentication itself remains OpenSSH's responsibility.
 """
-import base64, hashlib, json, os, pathlib, re, select, socket, struct, subprocess, sys, tempfile, time, urllib.parse, zlib
+import base64, hashlib, json, os, pathlib, re, signal, socket, struct, subprocess, sys, tempfile, time, urllib.parse, zlib
 
 class WebSocket:
     def __init__(self, url):
@@ -37,8 +37,8 @@ class WebSocket:
         while True:
             a,b=self.exact(2);opcode=a&15;n=b&127
             if n==126: n=struct.unpack('!H',self.exact(2))[0]
-            if n==127: n=struct.unpack('!Q',self.exact(8))[0]
-            assert n<=16777216
+            elif n==127: n=struct.unpack('!Q',self.exact(8))[0]
+            assert n<=16777216,(opcode,n)
             mask=self.exact(4) if b&128 else None
             payload=self.exact(n)
             if mask: payload=bytes(v^mask[i%4] for i,v in enumerate(payload))
@@ -76,18 +76,68 @@ class Display:
         raise AssertionError('No expected '+kind)
     def text_rows(self):
         return [''.join(run if isinstance(run,str) else run[0] for span in (row or []) for run in span[4]) for row in self.rows]
+    def wait_frame(self,predicate):
+        if not predicate(): self.until('frame',lambda _:predicate())
+
+def owned_sessions(root):
+    return {path.stem for path in (root/'data/thc-edit/sessions').glob('*.json')
+            if re.fullmatch(r'[a-f0-9]{48}',path.stem)}
+
+def session_endpoint(ident):
+    return pathlib.Path(f'/tmp/thc-edit-{os.geteuid()}')/ident
+
+def owned_daemons(binary,source):
+    output=subprocess.check_output(['ps','-ww','-axo','pid=,command='],text=True,errors='replace')
+    invocation=re.compile(re.escape(binary)+r'(?: .+)? --remote-daemon ([a-f0-9]{48})'
+                          r'(?: --require-checkpoint)? -- '+re.escape(str(source)))
+    owners={}
+    for line in output.splitlines():
+        fields=line.split(None,1)
+        if len(fields)!=2 or not fields[0].isascii() or not fields[0].isdecimal(): continue
+        match=invocation.fullmatch(fields[1])
+        if match: owners[int(fields[0])]=match.group(1)
+    return owners
+
+def clean_daemons(binary,source,sessions):
+    owners=owned_daemons(binary,source)
+    sessions.update(owners.values())
+    for sig in (signal.SIGTERM,signal.SIGKILL):
+        for pid in owners:
+            try: os.kill(pid,sig)
+            except ProcessLookupError: pass
+        deadline=time.monotonic()+3
+        while owners and time.monotonic()<deadline:
+            time.sleep(.05)
+            owners=owned_daemons(binary,source)
+            sessions.update(owners.values())
+    assert not owners,('Browser test daemons still running',owners)
+
+# An extended 16-bit length of 127 still uses only two length bytes.
+reader,writer=socket.socketpair()
+with reader,writer:
+    test_ws=WebSocket.__new__(WebSocket)
+    test_ws.sock=reader
+    boundary=b'x'*127
+    writer.sendall(bytes([0x82,126])+struct.pack('!H',len(boundary))+boundary)
+    assert test_ws.read()==(2,boundary)
 
 binary=str(pathlib.Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory(prefix='thc-remote-browser-') as directory:
-    root=pathlib.Path(directory);source=root/"a b ' λ.txt";source.write_text('original\n')
+    root=pathlib.Path(directory).resolve();source=root/"a b ' λ.txt";source.write_text('original\n')
     saved=root/"a b ' λ.bin";saved_bytes=bytes(range(256));saved.write_bytes(saved_bytes)
     ssh=root/'ssh'
     ssh.write_text('#!/usr/bin/env python3\nimport os,sys\nassert sys.argv[-1]=="hide --remote",sys.argv\nos.execv(os.environ["THC_TEST_EXE"],[os.environ["THC_TEST_EXE"],"--remote"])\n')
     ssh.chmod(0o700)
-    env=dict(os.environ,PATH=str(root)+os.pathsep+os.environ['PATH'],THC_TEST_EXE=binary,THC_EDIT_WEB_OPEN='0',hide_datadir=str(pathlib.Path(__file__).resolve().parents[1]))
+    env=dict(os.environ,PATH=str(root)+os.pathsep+os.environ['PATH'],THC_TEST_EXE=binary,THC_EDIT_WEB_OPEN='0',
+             hide_datadir=str(pathlib.Path(__file__).resolve().parents[1]),XDG_CONFIG_HOME=str(root/'config'),
+             XDG_DATA_HOME=str(root/'data'),XDG_STATE_HOME=str(root/'state'))
+    env.pop('THC_EDIT_SESSION',None)
     with open(root/'log','w+') as log:
-        process=subprocess.Popen([binary,'--web',"test-host:"+str(source)],env=env,cwd=root,stdout=subprocess.DEVNULL,stderr=log)
+        process=subprocess.Popen([binary,'--web',"test-host:"+str(source)],env=env,cwd=root,
+                                 stdout=subprocess.DEVNULL,stderr=log,start_new_session=True)
         ws=None
+        sessions=set()
+        completed=False
         try:
             url=None
             for _ in range(150):
@@ -99,6 +149,8 @@ with tempfile.TemporaryDirectory(prefix='thc-remote-browser-') as directory:
             assert url,text
             ws=WebSocket(url);display=Display(ws)
             display.until('frame')
+            sessions.update(owned_sessions(root))
+            assert len(sessions)==1,('Expected one isolated daemon record',sessions)
             assert source.name in display.meta['title'],display.meta
             help_action=next(item for item in display.meta['menuContributions'] if item['id']=='hide.help.contents')
             ws.send({'type':'command','command':'hide.edit.select-all','seq':1});display.until('ack',lambda m:m['seq']==1)
@@ -108,6 +160,32 @@ with tempfile.TemporaryDirectory(prefix='thc-remote-browser-') as directory:
             ws.send({'type':'command','command':'hide.edit.select-all','seq':4});display.until('ack',lambda m:m['seq']==4)
             ws.send({'type':'command','command':'hide.edit.copy','seq':5});assert display.until('copy')['text']=='remote λ\n'
             display.until('ack',lambda m:m['seq']==5)
+
+            def on_screen(text): return any(text in row for row in display.text_rows())
+            display.wait_frame(lambda:display.meta.get('cutReceipt') and display.meta.get('selection')=='remote λ\n')
+            first_cut=display.meta['cutReceipt']
+            ws.send({'type':'native-cut','receipt':first_cut,'seq':6})
+            display.until('ack',lambda m:m['seq']==6)
+            display.wait_frame(lambda:display.meta.get('dirty') and not on_screen('remote λ'))
+            assert source.read_text()=='remote λ\n', 'Native Cut saved the source'
+            ws.send({'type':'command','command':'hide.edit.undo','seq':7})
+            display.until('ack',lambda m:m['seq']==7)
+            display.wait_frame(lambda:on_screen('remote λ') and not display.meta.get('dirty'))
+
+            ws.send({'type':'command','command':'hide.edit.select-all','seq':8})
+            display.until('ack',lambda m:m['seq']==8)
+            display.wait_frame(lambda:display.meta.get('cutReceipt') and display.meta.get('selection')=='remote λ\n')
+            stale_cut=display.meta['cutReceipt']
+            assert stale_cut!=first_cut
+            ws.send({'type':'key','key':'ArrowRight','seq':9})
+            display.until('ack',lambda m:m['seq']==9)
+            ws.send({'type':'native-cut','receipt':stale_cut,'seq':10})
+            display.until('ack',lambda m:m['seq']==10)
+            display.wait_frame(lambda:on_screen('Selection changed.'))
+            assert on_screen('remote λ') and not display.meta['dirty'] and source.read_text()=='remote λ\n'
+            ws.send({'type':'command','command':'hide.edit.select-all','seq':11})
+            display.until('ack',lambda m:m['seq']==11)
+
             ws.close();ws=None;time.sleep(.3)
             ws=WebSocket(url);display=Display(ws);display.until('frame')
             ws.send({'type':'command','command':'hide.edit.copy','seq':1});assert display.until('copy')['text']=='remote λ\n'
@@ -147,7 +225,32 @@ with tempfile.TemporaryDirectory(prefix='thc-remote-browser-') as directory:
             code=process.wait(timeout=10)
             log.flush();log.seek(0)
             assert code==0,log.read()
+            deadline=time.monotonic()+3
+            while any(session_endpoint(ident).exists() for ident in sessions):
+                assert time.monotonic()<deadline,('Daemon endpoint survived Quit',sessions)
+                time.sleep(.05)
+            completed=True
             print('remote browser bridge checks passed')
         finally:
             if ws: ws.close()
-            if process.poll() is None: process.terminate();process.wait(timeout=10)
+            try:
+                if process.poll() is None:
+                    # Stop the local SSH stand-in as well, so it cannot spawn
+                    # another detached daemon after cleanup has inspected it.
+                    try: os.killpg(process.pid,signal.SIGTERM)
+                    except ProcessLookupError: pass
+                    try: process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try: os.killpg(process.pid,signal.SIGKILL)
+                        except ProcessLookupError: pass
+                        process.wait(timeout=5)
+            finally:
+                if not completed:
+                    sessions.update(owned_sessions(root))
+                    clean_daemons(binary,source,sessions)
+                # Locks live beside checkpoints in the isolated data directory.
+                # Only the sockets and daemon logs use the shared endpoint directory.
+                for ident in sessions:
+                    endpoint=session_endpoint(ident)
+                    endpoint.unlink(missing_ok=True)
+                    endpoint.with_suffix('.log').unlink(missing_ok=True)
