@@ -276,6 +276,14 @@ checks=do
     releasedResult<-waitAgent hub Human owner queuedWhileBusy 1000 >>= right
     ensure "queued message runs when external conversation releases the prompt seat"
       (field "status" releasedResult==Just ("completed"::T.Text))
+    let wrongTurn=actual {driverDeliver= \_ _ _ _->do
+          foreignTurn<-newProviderTurnId
+          completedTurn foreignTurn (pure (Right Null))}
+    _<-updateExternalAgent hub owner wrongTurn >>= right
+    wrongTicket<-sendAgent hub Human owner "Wrong receipt" >>= right
+    wrongResult<-waitAgent hub Human owner wrongTicket 1000 >>= right
+    ensure "a receipt for another turn cannot complete the caller's ticket successfully"
+      (field "status" wrongResult==Just ("failed"::T.Text))
     child<-spawnAgent hub (Agent owner) (spec "Cancelled") >>= right
     atomically (writeTVar gate False)
     firstTicket<-sendAgent hub (Agent owner) child "Blocked delivery" >>= right

@@ -10,7 +10,7 @@ module WardenRuntimeCheck (checks) where
 
 import Control.Concurrent.Async (withAsync,wait)
 import qualified Control.Concurrent.STM as STM
-import Control.Concurrent.MVar (newEmptyMVar,putMVar,takeMVar,tryPutMVar,tryTakeMVar)
+import Control.Concurrent.MVar (newEmptyMVar,putMVar,readMVar,takeMVar,tryPutMVar,tryReadMVar,tryTakeMVar)
 import Control.Exception (finally)
 import Control.Monad (unless,void,forM_,when)
 import Data.Aeson (Value(Null),object,(.=))
@@ -267,6 +267,7 @@ adviceChecks :: IO ()
 adviceChecks=forM_ [False,True] $ \takeover->withSystemOne $ \system->do
   received<-newIORef []
   content<-newIORef (\_ _->pure ())
+  incompleteReply<-newEmptyMVar
   hold<-newEmptyMVar
   entered<-newEmptyMVar
   retired<-newEmptyMVar
@@ -289,7 +290,12 @@ adviceChecks=forM_ [False,True] $ \takeover->withSystemOne $ \system->do
           when (not takeover) (takeMVar releaseScope)
       acquire kind identity launch endpoints context incomingHost incomingRequest emit=do
         maybe (pure ()) (writeIORef content) (providerContent incomingHost)
-        fakeProvider kind identity launch endpoints context incomingHost incomingRequest emit
+        original<-fakeProvider kind identity launch endpoints context incomingHost incomingRequest emit >>= require
+        let deliver turn message extra submission
+              | messageText message=="Review incomplete completion."=
+                  pure (Right (ProviderTurn turn (ProviderReply (tryReadMVar incompleteReply) (readMVar incompleteReply) (pure ())) (pure ())))
+              | otherwise=driverDeliver original turn message extra submission
+        pure (Right original {driverDeliver=deliver})
       config=defaultWardenSettings {wardenMode=WardenEnforce}
       host=ProviderHost (const (pure (finished (Right Nothing)))) Nothing Nothing (Just (\_ _->pure ()))
       request=StartRequest (AgentId "advice-owner") Human
@@ -327,18 +333,22 @@ adviceChecks=forM_ [False,True] $ \takeover->withSystemOne $ \system->do
         barrier "task takeover did not cancel inference" (takeMVar retired)
       publish<-readIORef content
       (privateTurn,privateActive)<-deliver "Review completion."
-      publish (Just privateTurn) (ProviderMessage "Agent" "private-session-reference")
-      publish (Just privateTurn) (ProviderTurnBoundary privateTurn)
+      publish (Just privateTurn) (ProviderMessage "Agent" "private-session-")
+      publish (Just privateTurn) (ProviderMessage "Agent" "reference")
       void (pollProviderReply (providerTurnReply privateActive))
       prior<-count
       privateReply<-prepareWardenAdvice binding
       later<-count
-      check "private reply evidence is unavailable before supplier lookup" (isLeft privateReply && prior==later)
+      check "private reply split across chunks is unavailable before supplier lookup" (isLeft privateReply && prior==later)
       (partialTurn,partialActive)<-deliver "Review incomplete completion."
       publish (Just partialTurn) (ProviderMessage "Agent" "All done.")
-      void (pollProviderReply (providerTurnReply partialActive))
+      pending<-pollProviderReply (providerTurnReply partialActive)
       partial<-prepareWardenAdvice binding
-      check "unstamped completion boundary cannot attest to a complete claim" (isLeft partial)
+      check "streamed text without a terminal receipt is unavailable" (pending==Nothing && isLeft partial)
+      putMVar incompleteReply (Left "Reply interrupted.")
+      void (pollProviderReply (providerTurnReply partialActive))
+      interrupted<-prepareWardenAdvice binding
+      check "failed terminal receipt cannot attest to a complete claim" (isLeft interrupted)
      else do
       (turn,active)<-deliver "Explain the parser."
       absent<-prepareWardenAdvice binding
@@ -360,7 +370,6 @@ adviceChecks=forM_ [False,True] $ \takeover->withSystemOne $ \system->do
       _<-prepareWardenAdvice binding >>= require
       publish<-readIORef content
       publish (Just turn) (ProviderMessage "Agent" "All tests passed.")
-      publish (Just turn) (ProviderTurnBoundary turn)
       void (pollProviderReply (providerTurnReply active))
       claim<-prepareWardenAdvice binding >>= require
       inputs<-readIORef received

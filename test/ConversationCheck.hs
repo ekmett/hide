@@ -667,11 +667,11 @@ draftReceiptChecks=withTextPresentation $ \presentation->
         pure reply}) arguments result
 #endif
 
--- The linked provider boundary controls arrival order without changing the
--- conversation tick. Each reply cell and first-poll observation belongs to its
--- exact turn; public idle state is checked only after that receipt was observed.
+-- Each reply cell and first-poll observation belongs to its exact turn.
+-- Content can arrive before admission or during the terminal receipt poll.
 completionOrderChecks :: IO ()
-completionOrderChecks=bracket temporary removePathForcibly $ \root->
+completionOrderChecks=withTextPresentation $ \presentation->
+  bracket temporary removePathForcibly $ \root->
   scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
   scoped "XDG_DATA_HOME" (Just (root </> "data")) $
   scoped "THC_EDIT_SESSION" Nothing $ do
@@ -679,7 +679,7 @@ completionOrderChecks=bracket temporary removePathForcibly $ \root->
     replies<-STM.newTVarIO []
     let caps=AH.Capabilities False False False []
         stop=STM.atomically $ STM.readTVar replies >>= mapM_ (\cell->void (STM.tryPutTMVar cell (Left "Provider stopped.")))
-        acquire _ _ _ _ _ host _ _=pure $ Right AH.AgentDriver
+        acquire _ _ _ _ _ host _ emit=pure $ Right AH.AgentDriver
           { AH.driverDirectory=root,AH.driverSessionKey="completion-order",AH.driverCapabilities=caps
           , AH.driverConfigure=const (pure (Right caps)),AH.driverCancel=stop,AH.driverStop=stop
           , AH.driverSteer= \_ _ _->pure (Left "No steering in this provider.")
@@ -689,27 +689,31 @@ completionOrderChecks=bracket temporary removePathForcibly $ \root->
               cell<-STM.newEmptyTMVarIO
               firstPoll<-STM.newTVarIO (Nothing,False)
               STM.atomically (STM.modifyTVar' replies (cell:))
-              let publish ident=case ProviderAgent.providerContent host of
-                    Just content->content (Just ident) (ProviderAgent.ProviderTurnBoundary ident)
+              let publish ident text=case ProviderAgent.providerContent host of
+                    Just content->content (Just ident) (ProviderAgent.ProviderMessage "Agent" text)
                     Nothing->error "Primary content callback is missing"
                   finish=STM.atomically (void (STM.tryPutTMVar cell (Right (object ["stopReason" .= AH.messageText query]))))
-                  pollReply=STM.atomically $ do
-                    result<-STM.tryReadTMVar cell
-                    (seen,alreadySucceeded)<-STM.readTVar firstPoll
-                    let first=case seen of Nothing->Just (case result of Just _->True; Nothing->False); Just _->seen
-                        succeeded=case result of Just (Right _)->True; _->False
-                    STM.writeTVar firstPoll (first,alreadySucceeded || succeeded)
+                  pollReply=do
+                    (result,newlySucceeded)<-STM.atomically $ do
+                      result<-STM.tryReadTMVar cell
+                      (seen,alreadySucceeded)<-STM.readTVar firstPoll
+                      let first=case seen of Nothing->Just (case result of Just _->True; Nothing->False); Just _->seen
+                          succeeded=case result of Just (Right _)->True; _->False
+                      STM.writeTVar firstPoll (first,alreadySucceeded || succeeded)
+                      pure (result,succeeded && not alreadySucceeded)
+                    when (newlySucceeded && AH.messageText query=="late") (publish turn "Final late text")
+                    when (newlySucceeded && AH.messageText query=="disconnect") (emit AH.ProviderClosed)
                     pure result
                   retire=STM.atomically (void (STM.tryPutTMVar cell (Left "Turn retired.")))
                   receipt=Provider.ProviderTurn turn (Provider.ProviderReply pollReply (STM.atomically (STM.readTMVar cell)) retire) retire
-              when (AH.messageText query=="early") (publish turn >> finish)
+              when (AH.messageText query=="early") (publish turn "Final early text" >> finish)
               STM.atomically (STM.writeTQueue delivered (turn,publish,finish,firstPoll))
               pure (Right receipt) }
         send runtime text d=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d
           [AgentAction "send" ["0",text,"false","false","false"]]
         await runtime label predicate desktop=timeout 8000000 (loop desktop) >>= maybe (error ("Completion order: "++label)) pure
           where loop d=do
-                  next<-Conversation.tickConversation runtime d
+                  next<-tickPresented presentation runtime d
                   ready<-predicate next
                   if ready then pure next else threadDelay 1000 >> loop next
         completed runtime observation d=do
@@ -720,25 +724,37 @@ completionOrderChecks=bracket temporary removePathForcibly $ \root->
           active<-AR.primaryDeliveryActive (conversationAgents runtime)
           pure (field "replying" value==Just False && agentQueued d==0 && not active)
     C.withConsoles $ \consoles->withConversationAt (Just acquire) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
-      started<-send runtime "early" (initialDesktop (80,25))
+      shown<-snd <$> conversationEffects runtime (\desktop _->pure (False,desktop))
+        (initialDesktop (80,25)) [AgentAction "show" []]
+      started<-send runtime "early" shown
       received<-await runtime "early send admission" (const (not <$> STM.atomically (STM.isEmptyTQueue delivered))) started
       (early,_,_,earlyPoll)<-STM.atomically (STM.readTQueue delivered)
       polled<-await runtime "early exact receipt polled" (const ((/=Nothing) . fst <$> STM.readTVarIO earlyPoll)) received
       check "completed before admission is ready on its first owner poll" . (==(Just True,True)) =<< STM.readTVarIO earlyPoll
-      settled<-await runtime "early completion adopted" (completed runtime earlyPoll) polled
+      settled<-await runtime "early completion and content adopted"
+        (\d->((&& "Final early text" `T.isInfixOf` conversationText d) <$> completed runtime earlyPoll d)) polled
       next<-send runtime "late" settled
       admitted<-await runtime "late send admission" (const (not <$> STM.atomically (STM.isEmptyTQueue delivered))) next
       (late,publish,finish,latePoll)<-STM.atomically (STM.readTQueue delivered)
       pending<-await runtime "late exact receipt polled" (const ((/=Nothing) . fst <$> STM.readTVarIO latePoll)) admitted
       check "second turn has a fresh receipt and first polls pending" . (&&early/=late) . (==(Just False,False)) =<< STM.readTVarIO latePoll
       check "pending exact receipt keeps the owner busy" . not =<< idle runtime pending
-      -- Both boundaries arrive before the terminal reply, as required by the
-      -- adapter. The old boundary must not overwrite the current completion.
-      publish late
-      publish early
+      publish early "Stale old text"
       finish
-      _<-await runtime "late completion survives old boundary" (completed runtime latePoll) pending
-      pure ()
+      settledLate<-await runtime "late completion drains its last content"
+        (\d->((&& "Final late text" `T.isInfixOf` conversationText d) <$> completed runtime latePoll d)) pending
+      check "the stream from the previous turn stays out of the completed transcript"
+        (not ("Stale old text" `T.isInfixOf` conversationText settledLate))
+      disconnecting<-send runtime "disconnect" settledLate
+      disconnectAdmitted<-await runtime "disconnect send admission"
+        (const (not <$> STM.atomically (STM.isEmptyTQueue delivered))) disconnecting
+      (_,_,finishDisconnect,disconnectPoll)<-STM.atomically (STM.readTQueue delivered)
+      finishDisconnect
+      disconnected<-await runtime "disconnect retires the sampled completion"
+        (completed runtime disconnectPoll) disconnectAdmitted
+      state<-agentSettingsReply runtime disconnected >>= id >>= either (error . T.unpack) pure
+      check "a sampled completion cannot overwrite the disconnect from the same drain"
+        (field "connected" state==Just False && status disconnected=="Agent disconnected.")
   where
     scoped name value action=bracket (lookupEnv name <* put value) put (const action)
       where put=maybe (unsetEnv name) (setEnv name)

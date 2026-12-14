@@ -874,11 +874,14 @@ session key never identifies a new acquisition as the old one.
 `AgentDriver.driverDeliver` receives the host's exact `ProviderTurnId`, attributed
 `HubMessage`, additional text blocks and a one-shot `ProviderSubmission`. It
 returns `ProviderTurn` after the prepared prompt enters the transport queue.
-That receipt separately retains the terminal result and exact-turn cancellation;
-sending a prompt is not completing it. Reply preparation and transcript callbacks
-run outside the correlation lock used by cancellation. Canceling an old turn cannot affect a
-newer turn. The host's Hub worker awaits the retained result; primary input can
-acknowledge send admission without waiting for an answer.
+That receipt separately retains the terminal result and exact-turn cancellation.
+Finish that turn's synchronous transcript and event callbacks before settling
+its result. Reply preparation and transcript callbacks run outside the
+correlation lock used by cancellation. Canceling an old turn cannot affect a
+newer turn. The Hub worker awaits the retained result. Primary samples the
+receipt before draining provider events and adopts the result only while the
+same turn remains current. Primary input can acknowledge send admission before
+an answer arrives.
 
 Encoding and byte counting run on the provider worker before admission. The
 prepared enqueue atomically checks provider lifetime and consumes the submission.
@@ -902,7 +905,7 @@ capability refresh preserves the binding. Text passes through cross-chunk
 redaction before publication. Public tool events omit raw arguments/results and
 permission choices. Primary expanded transcript content uses the separate typed
 `ProviderContent` callback; it grants no human-message constructor or editor
-authority. Its exact turn boundary orders final content before terminal adoption.
+authority. The provider receipt alone signals terminal completion.
 Conversation retains the primary transcript and host adoption; ACP decoding and
 request dispatch belong to the adapter.
 

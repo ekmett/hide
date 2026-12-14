@@ -63,15 +63,14 @@ data Entry = Entry
   , entryAdviceIdentity :: !(Maybe Unique) }
 
 -- The chunks are copied at the provider ingress and bounded in both bytes and
--- count. Prepared entries are forced on their worker before publication, so
--- polling cannot inherit text processing. Only a matching terminal receipt can
--- promote a boundary to complete.
+-- count. Polling only marks the chunks complete on an exact successful
+-- receipt. The advice worker joins and validates the chunks when requested.
 -- Child update events have no turn stamp; their exact terminal receipt supplies
 -- the complete text instead. No transcript walk or inferred current turn occurs.
 data ReplyEvidence
   = ReplyMissing
   | ReplyPending !ProviderTurnId ![Text] !Int !Int
-  | ReplyBoundary !ProviderTurnId !Text
+  | ReplyCompleteChunks ![Text]
   | ReplyComplete !ProviderTurnId !Text
   | ReplyUnavailable
 data State = State
@@ -117,7 +116,10 @@ prepareWardenAdvice binding=mask $ \restore->do
       let evidence=entryEvidenceRevision entry
           current s=snapshotCurrent s snapshot && wardenMode config/=WardenOff &&
             maybe False ((==evidence).entryEvidenceRevision) (M.lookup identity (providers s))
-          reply=case entryReply entry of ReplyComplete _ text | not (T.null text)->Just text;_->Nothing
+          reply=case entryReply entry of
+            ReplyCompleteChunks chunks | not (null chunks)->boundedReply entry (T.concat (reverse chunks))
+            ReplyComplete _ text | not (T.null text)->Just text
+            _->Nothing
           rows=reverse (entryObservations entry)
           prepared=do
             task<-entryTask entry
@@ -473,7 +475,7 @@ captureContent cell identity (Just turn) content=atomically $ do
   case M.lookup identity (providers s) of
     Just entry | not (closed s),wardenMode (settings s)/=WardenOff,
       entryAdmitting entry,entryTurn entry==Just turn->case content of
-        ProviderMessage "Agent" text->case entryReply entry of
+        ProviderMessage "Agent" text | not (T.null text)->case entryReply entry of
           ReplyPending actual chunks bytes count | actual==turn->do
             let next=case boundedReply entry text of
                   Just copied | count<64,let size=BS.length (TE.encodeUtf8 copied),bytes+size<=8192->
@@ -481,20 +483,12 @@ captureContent cell identity (Just turn) content=atomically $ do
                   _->advanceEvidence entry {entryReply=ReplyUnavailable}
             next `seq` writeTVar cell s {providers=M.insert identity next (providers s)}
           _->pure ()
-        ProviderTurnBoundary actual | actual==turn->case entryReply entry of
-          ReplyPending expected chunks _ _ | expected==turn->do
-            let complete=T.concat (reverse chunks)
-                next=case boundedReply entry complete of
-                  Just text->entry {entryReply=ReplyBoundary turn text}
-                  Nothing->advanceEvidence entry {entryReply=ReplyUnavailable}
-            next `seq` writeTVar cell s {providers=M.insert identity next (providers s)}
-          _->pure ()
         _->pure ()
     _->pure ()
 
--- Primary completion polling is cheap: its ingress already copied the bounded
--- text before the terminal receipt was published. Child completion runs on its
--- Hub worker and obtains text only from the exact captured turn's receipt.
+-- Primary polling retains its already bounded chunk list without joining it.
+-- Child completion runs on its Hub worker and obtains text only from the exact
+-- captured turn's receipt.
 captureReply :: TVar State -> ProviderKind -> ProviderIdentity -> Unique -> ProviderTurnId
   -> ProviderReply Value -> ProviderReply Value
 captureReply cell kind identity revision turn original=original
@@ -513,12 +507,13 @@ captureReply cell kind identity revision turn original=original
         Just entry | not (closed s),wardenMode (settings s)/=WardenOff,
           entryAdmitting entry,entryRevision entry==revision,entryTurn entry==Just turn->
           case entryReply entry of
+            ReplyCompleteChunks{}->pure ()
             ReplyComplete{}->pure ()
             ReplyUnavailable->pure ()
             _->do
               let evidence=case (kind,reply) of
                     (PrimaryProvider,Right _)->case entryReply entry of
-                      ReplyBoundary actual text | actual==turn->ReplyComplete turn text
+                      ReplyPending actual chunks _ _ | actual==turn->ReplyCompleteChunks chunks
                       _->ReplyUnavailable
                     (ChildProvider,Right (Object fields))
                       | Just (String text)<-KM.lookup "text" fields,Just (Bool False)<-KM.lookup "truncated" fields->

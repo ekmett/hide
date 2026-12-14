@@ -390,12 +390,7 @@ pump runtime=do
                     Left "ACP provider requires authentication. Sign in using the agent's own tools on the host running Hide, then retry."
                 | otherwise->Left "ACP request failed."
               Right response->Right response
-          prepared<-evaluate (force value)
-          when (method=="session/prompt") $ do
-            current<-readIORef (activeTurn runtime)
-            forM_ current $ \(turn,request)->when (request==ident && providerKind runtime==PrimaryProvider)
-              (emitContent runtime (ProviderTurnBoundary turn))
-          pure prepared
+          evaluate (force value)
         modifyMVar_ (pending runtime) $ \requests->case M.lookup ident requests of
           Just (_,owner) | owner==reply->do
             when (method=="session/prompt") $ modifyIORef' (activeTurn runtime) $ \active->case active of

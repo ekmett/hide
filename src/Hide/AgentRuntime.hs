@@ -243,7 +243,6 @@ primaryProviderHost runtime identity root=ProviderHost
         ProviderMessage _ text->pure (BS.length (TE.encodeUtf8 text))
         ProviderTool value->pure (fromIntegral (BL.length (encode value)))
         ProviderPlan value->pure (fromIntegral (BL.length (encode value)))
-        ProviderTurnBoundary _->pure 64
       publishBounded state bytes (ProviderContentEvent owner turn content)
 
 -- Called by the adapter worker before mailbox publication, including typed

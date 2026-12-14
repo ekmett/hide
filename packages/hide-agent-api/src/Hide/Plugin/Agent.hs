@@ -79,6 +79,10 @@ data AgentDriver = AgentDriver
 -- Deliver returns only after the original submission commits; its returned turn
 -- owns terminal completion and exact cancellation. The Hub's worker awaits that
 -- result; Primary's host acknowledges its captured draft at send admission.
+-- Before settling the reply, finish every synchronous content and event
+-- callback belonging to the turn. Do not publish more content for that turn
+-- afterwards. On transport disconnect publish ProviderClosed before settling
+-- outstanding replies. An ordinary failed prompt can leave the driver open.
 -- Extra text blocks preserve mutable editor context/skill attribution separately
 -- from the authenticated message. Steering uses the same one-shot send boundary.
 -- | Bounded, redacted public projection or a typed lifecycle/configuration event.
@@ -121,7 +125,7 @@ data ProviderTerminals = ProviderTerminals
 -- | Private primary transcript updates, separate from bounded public Hub events.
 -- Protocol IDs and human-author constructors are absent. Tool/plan payloads are
 -- scrubbed on the adapter worker before publication to the original host owner.
-data ProviderContent = ProviderMessage !Text !Text | ProviderTool !Value | ProviderPlan !Value | ProviderTurnBoundary !ProviderTurnId
+data ProviderContent = ProviderMessage !Text !Text | ProviderTool !Value | ProviderPlan !Value
   deriving (Eq,Show)
 -- | Host-issued callbacks bound before acquisition. Native capabilities are
 -- advertised only when their actual host services are supplied.

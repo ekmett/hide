@@ -239,7 +239,7 @@ data State = State
   { conversationWarden :: Maybe WardenRuntime
   , sessionIdentity :: !Unique
   , provider :: ProviderLaunch, connection :: Maybe AH.AgentDriver, connectionIdentity :: Maybe ProviderIdentity, providerFactory :: Maybe StartAgentProvider,
-    currentTurn :: Maybe ProviderTurnId, completedTurn :: Maybe ProviderTurnId, activeTurn :: Maybe ProviderTurn, queuedDelivery :: Maybe AR.PrimaryDelivery, session :: Maybe Text, project :: FilePath
+    currentTurn :: Maybe ProviderTurnId, activeTurn :: Maybe ProviderTurn, queuedDelivery :: Maybe AR.PrimaryDelivery, session :: Maybe Text, project :: FilePath
   , pending :: M.Map Int Phase, queuedPrompt :: Maybe (Text,Maybe AR.PrimaryControl), transcript :: !Transcript.PrimaryTranscript, nextRecord :: !Int
   , reads :: M.Map FilePath Snapshot, approvals :: [(Int,Approval)], presented :: Maybe Int, deferredApproval :: Bool, nextApproval :: Int
   , queuedQueries :: [QueuedQuery]
@@ -310,7 +310,7 @@ withGuardedConversationAt warden factory presenter primary child consoles root a
   editors<-newIORef M.empty
   identity<-newUnique
   ref<-newIORef State
-    { conversationWarden=warden,sessionIdentity=identity,provider=launch,connection=Nothing,connectionIdentity=Nothing,providerFactory=factory,currentTurn=Nothing,completedTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,project=root
+    { conversationWarden=warden,sessionIdentity=identity,provider=launch,connection=Nothing,connectionIdentity=Nothing,providerFactory=factory,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,project=root
     , pending=M.empty,queuedPrompt=Nothing,transcript=Transcript.emptyPrimaryTranscript,nextRecord=0,reads=M.empty
     , approvals=[],presented=Nothing,deferredApproval=False,nextApproval=1,queuedQueries=[]
     , ownedTerminals=S.empty,terminalWaiters=M.empty,terminalPoll=Nothing,lastMessageAt=Nothing
@@ -754,7 +754,7 @@ changeConversationSession runtime@(ConversationState _ ref _ agents)
       d<-cancelQuestion runtime "Question cancelled." selected
       AR.failPendingPrimary agents "Agent session changed."
       retired<-retireProviderResources runtime "Agent session changed."
-      writeIORef ref retired {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,completedTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),transcript=Transcript.emptyPrimaryTranscript,toolExpansions=S.filter ((/="").fst) (toolExpansions s),lastMessageAt=Nothing,reads=maybe M.empty (const (sourceSnapshots d)) resume,approvals=[],presented=Nothing,deferredApproval=False,ownedTerminals=S.empty,terminalWaiters=M.empty}
+      writeIORef ref retired {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),transcript=Transcript.emptyPrimaryTranscript,toolExpansions=S.filter ((/="").fst) (toolExpansions s),lastMessageAt=Nothing,reads=maybe M.empty (const (sourceSnapshots d)) resume,approvals=[],presented=Nothing,deferredApproval=False,ownedTerminals=S.empty,terminalWaiters=M.empty}
       start runtime resume d
 
 changeConversationSession _ _ _ original=pure original {status="Invalid conversation session receipt."}
@@ -891,7 +891,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
               let original=maybe (AH.HubMessage 0 AH.Human query True) AR.deliveryMessage (queuedDelivery s)
               sending<-async (AH.driverDeliver driver turn (original {AH.messageText=query}) extra submission)
               modifyIORef' ref (\state->state {promptPreparation=Just (SendingPrompt turn submission text context control sending),
-                currentTurn=Just turn,completedTurn=Nothing})
+                currentTurn=Just turn})
               pure d {status="Sending agent query...",agentReplying=True}
           _->do
             let err=either id (const "Agent control expired; draft kept.") prepared
@@ -904,19 +904,22 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
       Nothing->pure d
       Just result->do
         retireProviderSubmission submission
-        case either (const (Left "Provider send interrupted; draft kept.")) id result of
+        let admitted=case result of
+              Left _->Left "Provider send interrupted; draft kept."
+              Right (Right receipt) | providerTurnId receipt/=turn->Left "Provider returned a receipt for the wrong turn."
+              Right outcome->outcome
+        case admitted of
           Left err->do
             mapM_ (AR.rejectPrimaryControl err) control
-            modifyIORef' ref (\state->state {promptPreparation=Nothing,queuedPrompt=Nothing,currentTurn=Nothing,completedTurn=Nothing,activeTurn=Nothing})
+            modifyIORef' ref (\state->state {promptPreparation=Nothing,queuedPrompt=Nothing,currentTurn=Nothing,activeTurn=Nothing})
             completeConversationDelivery runtime (Left err)
             pure (if isNothing control then restoreEmptyPrimaryDraft text d else d) {status=err}
-          Right receipt | providerTurnId receipt==turn->do
+          Right receipt->do
             modifyIORef' ref (\state->state {promptPreparation=Nothing,queuedPrompt=Nothing,queuedDelivery=Nothing,
               activeTurn=Just receipt,pending=M.singleton 1 Prompting,deliveredContext=Just context})
             AR.acknowledgePrimaryDelivery agents
             forM_ control $ \request->case request of AR.QueryPrimary _ _ _ _ _ _ reply->void (tryPutMVar reply (Right ())); _->pure ()
             pure d {status="Agent is replying...",agentReplying=True}
-          Right receipt->cancelProviderTurn receipt >> pure d
     Just (SteeringPrompt submission text context control worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
       Just result->do
@@ -950,7 +953,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
           Right (HumanProvider launch)->do
             cancelled<-performPrimary runtime "cancel" [] d
             retired<-retireProviderResources runtime "Agent configuration changed."
-            writeIORef ref retired {provider=launch,connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,completedTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),approvals=[],presented=Nothing,deferredApproval=False}
+            writeIORef ref retired {provider=launch,connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries retired),approvals=[],presented=Nothing,deferredApproval=False}
             pure cancelled {status="Agent configuration saved."}
     Just (Configuring control worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
@@ -963,37 +966,23 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
             case control of AR.ConfigurePrimary _ _ _ reply->void (tryPutMVar reply (Right caps)); _->pure ()
             pure d {agentSettings=publicAgentSettings caps,contextMenu=Nothing,status="Conversation settings updated."}
 
--- Consume the supplying owner's terminal cell after draining its typed content.
-pollProviderTurn :: ConversationState -> Desktop -> IO Desktop
-pollProviderTurn runtime@(ConversationState _ ref _ _) d=do
-  s<-readIORef ref
-  case activeTurn s of
-    Nothing->pure d
-    Just turn->pollProviderReply (providerTurnReply turn) >>= \ready->case ready of
-      Nothing->pure d
-      Just result->do
-        -- The adapter enqueues the boundary before filling an ordinary reply.
-        -- Observing a failure may race the tick's earlier mailbox drain, so
-        -- drain again after that receipt before classifying a failed pump.
-        drained<-case result of
-          Left _ | completedTurn s/=Just (providerTurnId turn)->drainConversationAgents runtime d
-          _->pure d
-        latest<-readIORef ref
-        if currentTurn latest/=Just (providerTurnId turn) then pure drained
-          else if completedTurn latest==Just (providerTurnId turn) then do
-            modifyIORef' ref (\state->state {pending=M.empty,activeTurn=Nothing,currentTurn=Nothing})
-            completeConversationDelivery runtime result
-            pure drained {status=either id (\value->"Agent: "<>fromMaybe "finished" (field "stopReason" value)) result}
-          else case result of
-            Left err->do
-              -- A failed pump cannot publish its successful content boundary.
-              -- Retire this acquisition and its original native calls.
-              completeConversationDelivery runtime (Left err)
-              closed<-case connectionIdentity latest of
-                Just owner->receiveProviderEvent runtime drained owner AH.ProviderClosed
-                Nothing->pure drained
-              pure closed {status=err}
-            Right _->pure drained
+-- Sample before draining the mailbox. A ready receipt implies the provider has
+-- published all preceding content. The drain can retire this acquisition, so
+-- only adopt a completion that still owns the current turn afterwards.
+pollProviderTurn :: State -> IO (Maybe (ProviderTurnId,Either Text Value))
+pollProviderTurn s=case activeTurn s of
+  Nothing->pure Nothing
+  Just turn->fmap (fmap (\result->(providerTurnId turn,result))) (pollProviderReply (providerTurnReply turn))
+
+adoptProviderTurn :: ConversationState -> Maybe (ProviderTurnId,Either Text Value) -> Desktop -> IO Desktop
+adoptProviderTurn runtime@(ConversationState _ ref _ _) ready d=case ready of
+  Just (ident,result)->do
+    latest<-readIORef ref
+    if currentTurn latest/=Just ident then pure d else do
+      modifyIORef' ref (\state->state {pending=M.empty,activeTurn=Nothing,currentTurn=Nothing})
+      completeConversationDelivery runtime result
+      pure d {status=either id (\value->"Agent: "<>fromMaybe "finished" (field "stopReason" value)) result}
+  Nothing->pure d
 
 -- Supply guidance once per connection and again when its saved value changes.
 -- A separate text block preserves the user's query and the visible transcript.
@@ -1015,6 +1004,7 @@ preparePrompt state query=do
 tickConversation :: ConversationState -> Desktop -> IO Desktop
 tickConversation runtime@(ConversationState _ ref _ _) original = do
   fresh<-pruneChildApprovals runtime original
+  terminal<-readIORef ref >>= pollProviderTurn
   initial<-drainConversationAgents runtime fresh
   currentQuestion<-readIORef ref
   ready<-case waitingQuestion currentQuestion of
@@ -1024,7 +1014,7 @@ tickConversation runtime@(ConversationState _ ref _ _) original = do
     _->pure initial
   let d=ready
   flushTerminalWaiters runtime
-  received<-pollProviderTurn runtime d
+  received<-adoptProviderTurn runtime terminal d
   captured<-pollFileCaptures runtime received
   childPrepared<-pollQueuedChildEditor runtime captured
   updated<-pollPromptPreparation runtime childPrepared
@@ -1204,7 +1194,7 @@ receiveProviderEvent runtime@(ConversationState _ ref _ agents) d owner event=do
       retired<-retireProviderResources runtime "Agent disconnected."
       writeIORef ref (appendPrimary [PrimaryDisconnect "Agent disconnected."] retired
         {connection=Nothing,connectionIdentity=Nothing,session=Nothing,pending=M.empty,
-         currentTurn=Nothing,completedTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,queuedPrompt=Nothing,
+         currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,queuedPrompt=Nothing,
          queuedQueries=childQueries (queuedQueries retired),approvals=[],presented=Nothing,deferredApproval=False,
          ownedTerminals=S.empty,terminalWaiters=M.empty})
       pure (dismissPermission cleared) {status="Agent disconnected.",agentSteering=False}
@@ -1223,11 +1213,10 @@ receiveProviderContent (ConversationState _ ref _ _) d owner turn content=do
       now<-getCurrentTime
       zone<-getCurrentTimeZone
       modifyIORef' ref (recordChunk role text . stampReply now zone)
-    ProviderTool update->do
+    ProviderTool update | turn==currentTurn s->do
       now<-getCurrentTime
       modifyIORef' ref (\state->recordToolUpdate update state {lastMessageAt=Just now})
-    ProviderPlan update->modifyIORef' ref (appendPrimary [PrimaryPlan update])
-    ProviderTurnBoundary ident | Just ident==currentTurn s->modifyIORef' ref (\state->state {completedTurn=Just ident})
+    ProviderPlan update | turn==currentTurn s->modifyIORef' ref (appendPrimary [PrimaryPlan update])
     _->pure ()
   pure d
 
@@ -2053,7 +2042,7 @@ drainConversationAgents runtime@(ConversationState _ ref _ agents) d=do
       cleared<-cancelQuestion runtime "Agent session ended." desktop
       _<-retireProviderResources runtime "Agent session ended."
       AR.failPendingPrimary agents "Agent session ended."
-      modifyIORef' ref (\state -> state {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,completedTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries state),approvals=[],presented=Nothing})
+      modifyIORef' ref (\state -> state {connection=Nothing,connectionIdentity=Nothing,currentTurn=Nothing,activeTurn=Nothing,queuedDelivery=Nothing,session=Nothing,pending=M.empty,queuedPrompt=Nothing,queuedQueries=childQueries (queuedQueries state),approvals=[],presented=Nothing})
       pure cleared {status="Agent session ended."}
     apply desktop (AR.ProviderEvent identity event)=receiveProviderEvent runtime desktop identity event
     apply desktop (AR.ProviderContentEvent identity turn content)=receiveProviderContent runtime desktop identity turn content

@@ -206,14 +206,14 @@ checks=bracket temporary removePathForcibly $ \root -> do
   -- Primary input retains the editor's domain; child coordination messages keep
   -- their smaller public bound. Use real admission/reply receipts here as well:
   -- cancelling an old completed turn must not touch the next active prompt.
-  boundaryGate<-newIORef Nothing
+  finalContentGate<-newIORef Nothing
   publicationFailure<-newIORef False
   let primaryEmit ProviderClosed=readIORef publicationFailure >>= \failed->when failed (ioError (userError "closed publication failed"))
       primaryEmit event=emit event
-      content _ (ProviderTurnBoundary _)=do
+      content _ (ProviderMessage _ "private-")=do
         failed<-readIORef publicationFailure
         when failed (ioError (userError "content publication failed"))
-        gate<-readIORef boundaryGate
+        gate<-readIORef finalContentGate
         forM_ gate $ \(entered,released)->putMVar entered () >> readMVar released
       content _ _=pure ()
   identity<-newProviderIdentity
@@ -241,22 +241,22 @@ checks=bracket temporary removePathForcibly $ \root -> do
     check "old-turn cancellation and uncommitted steering leave the active prompt intact" (field "stopReason" finished==Just ("end_turn"::T.Text))
     entered<-newEmptyMVar
     released<-newEmptyMVar
-    writeIORef boundaryGate (Just (entered,released))
+    writeIORef finalContentGate (Just (entered,released))
     flip finally (void (tryPutMVar released ())) $ do
       finalizing<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
         turn<-newProviderTurnId
-        driverDeliver running turn (HubMessage 6 Human "ordinary" True) [] submission >>= right "finalizing prompt admission"
-      _<-timeout 2000000 (readMVar entered) >>= maybe (error "terminal boundary callback missing") pure
-      check "terminal reply waits for the content boundary" . maybe True (const False) =<< pollProviderReply (providerTurnReply finalizing)
+        driverDeliver running turn (HubMessage 6 Human "final-tail" True) [] submission >>= right "finalizing prompt admission"
+      _<-timeout 2000000 (readMVar entered) >>= maybe (error "final content callback missing") pure
+      check "terminal reply waits for final streamed content" . maybe True (const False) =<< pollProviderReply (providerTurnReply finalizing)
       cancelled<-timeout 2000000 (cancelProviderTurn finalizing) `finally` void (tryPutMVar released ())
       check "exact-turn cancellation does not wait for terminal content adoption" (cancelled==Just ())
-      ended<-timeout 2000000 (awaitProviderReply (providerTurnReply finalizing)) >>= maybe (error "terminal boundary never completed") (right "terminal boundary completion")
+      ended<-timeout 2000000 (awaitProviderReply (providerTurnReply finalizing)) >>= maybe (error "terminal reply never completed") (right "terminal reply completion")
       check "terminal reply survives cancellation while content is being adopted" (field "stopReason" ended==Just ("end_turn"::T.Text))
-    writeIORef boundaryGate Nothing
+    writeIORef finalContentGate Nothing
     writeIORef publicationFailure True
     broken<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
       turn<-newProviderTurnId
-      driverDeliver running turn (HubMessage 7 Human "ordinary" True) [] submission >>= right "publication failure prompt admission"
+      driverDeliver running turn (HubMessage 7 Human "final-tail" True) [] submission >>= right "publication failure prompt admission"
     failed<-timeout 2000000 (awaitProviderReply (providerTurnReply broken))
     check "failed content and closed-event publication still resolve the original turn"
       (case failed of Just (Left _)->True; _->False)
@@ -272,7 +272,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
         when first (readMVar closingRelease)
         atomicModifyIORef' closedEvents (\n->(n+1,()))
       closingEvent _=pure ()
-      brokenContent _ ProviderTurnBoundary{}=ioError (userError "held final publication")
+      brokenContent _ (ProviderMessage _ "private-")=ioError (userError "held final publication")
       brokenContent _ _=pure ()
   closingIdentity<-newProviderIdentity
   closing<-startACPProvider PrimaryProvider closingIdentity launch [] ""
@@ -280,7 +280,7 @@ checks=bracket temporary removePathForcibly $ \root -> do
   flip finally (void (tryPutMVar closingRelease ()) >> driverStop closing) $ do
     pendingClose<-bracket newProviderSubmission retireProviderSubmission $ \submission->do
       turn<-newProviderTurnId
-      driverDeliver closing turn (HubMessage 8 Human "ordinary" True) [] submission >>= right "closing prompt admission"
+      driverDeliver closing turn (HubMessage 8 Human "final-tail" True) [] submission >>= right "closing prompt admission"
     _<-timeout 2000000 (readMVar closingEntered) >>= maybe (error "closing callback not reached") pure
     stopped<-timeout 2000000 (driverStop closing)
     check "stop joins interrupted retirement publication" (stopped==Just ())
@@ -449,6 +449,8 @@ fixture=unlines
   , "  elif 'split' in text:"
   , "   for part in ['Output private-','child-','key suffix']: update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':part}}); reply(999,{})"
   , "   reply(i,{'stopReason':'end_turn'})"
+  , "  elif 'final-tail' in text:"
+  , "   update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'private-'}}); reply(i,{'stopReason':'end_turn'})"
   , "  elif 'large' in text:"
   , "   for n in range(24): update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'x'*9000}})"
   , "   reply(i,{'stopReason':'end_turn'})"

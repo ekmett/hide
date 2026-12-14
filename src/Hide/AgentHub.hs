@@ -344,13 +344,17 @@ worker hub@(AgentHub _ _ ref) ident = do
       submission<-newProviderSubmission
       result<-safeCall (do
         admitted<-driverDeliver driver turn message [] submission
-        either (pure . Left) (awaitProviderReply . providerTurnReply) admitted) `finally` retireProviderSubmission submission
+        case admitted of
+          Left err->pure (Left err)
+          Right receipt
+            | providerTurnId receipt==turn->awaitProviderReply (providerTurnReply receipt)
+            | otherwise->pure (Left "Provider returned a receipt for the wrong turn.")) `finally` retireProviderSubmission submission
       atomically $ modifyTVar' ref $ \state -> state
         {hubEntries = M.adjust (finish message result) ident (hubEntries state)}
       worker hub ident
   where
     finish message result entry
-      | not (active entry)=entry
+      | not (active entry) || (messageTicket <$> entryCurrent entry)/=Just (messageTicket message)=entry
       | otherwise=let completed=if entryPhase entry==Cancelling then Left "Agent prompt cancelled." else fmap boundedValue result
                       results=M.insert (messageTicket message) (either (Left . boundedError) Right completed) (entryResults entry)
                   in appendEvent "message_finished" (Agent ident) (ticketValue (messageTicket message) completed)
