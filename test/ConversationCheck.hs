@@ -38,6 +38,7 @@ import SourceWindowFixture (sourceFixtureBuffer)
 import Control.Concurrent (threadDelay)
 
 import Control.Concurrent.Async (withAsync,wait,cancel,poll)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import qualified Control.Concurrent.STM as STM
 import Control.Exception (bracket, evaluate)
 import Control.DeepSeq (force)
@@ -66,7 +67,7 @@ import System.IO (hClose,openTempFile)
 #ifndef mingw32_HOST_OS
 import Control.Concurrent.Async (Async)
 import System.IO (hFlush)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, isEmptyMVar, tryPutMVar)
+import Control.Concurrent.MVar (MVar, isEmptyMVar)
 import qualified Hide.Plugin.Command as Command
 import Hide.Plugin.Input (InputDeclaration(..))
 import Hide.Plugin.ConversationInput (ChildInputServices(..),PrimaryInputServices(..))
