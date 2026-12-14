@@ -61,6 +61,11 @@ To edit a saved launch, switch to it first, then reopen **Options > Agents…**
 and choose **Edit current launch…**. If the previous save failed, the chooser
 offers **Retry unsaved launch…** alongside the saved entries.
 
+To remove an unused entry, choose **Remove saved launch…**, select the launch,
+and confirm **Remove**. The current launch and saved default are protected.
+Removal only changes the launch catalogue. Existing providers and saved session
+records keep their own launch settings.
+
 To switch providers after chatting, let the active reply finish or use
 **Tools > Cancel reply** before changing the launch. Changing the executable,
 arguments, or environment disconnects the primary conversation from its

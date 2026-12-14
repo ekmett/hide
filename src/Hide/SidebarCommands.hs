@@ -44,7 +44,7 @@ import Data.Char (toLower)
 import System.Mem.StableName
 import Text.Read (readMaybe)
 import Hide.Browser
-import Hide.Buffer (Buffer,bufferLength,bufferBytes,byteMode,captureDirty,snapshotDirty,bufferLineChanges,prepareBuffer,Selection(..))
+import Hide.Buffer (Buffer,bufferLength,bufferBytes,byteMode,columnOffset,captureDirty,snapshotDirty,bufferLineChanges,prepareBuffer,Selection(..))
 import Hide.Plugin.BufferHost (ContentVersion,captureVersion,versionCurrent)
 import Hide.Files (FileState(..),FileRepresentation(..),loadFileForDisplay,fileBuffer)
 import Hide.Plugin.Canvas (isImageContent)
@@ -1032,9 +1032,15 @@ adoptForm (SidebarHost _ ref _ _ _ _) opening prepared d=do
     modifyIORef' ref (\s->s {inputForm=Just prepared,inputPopup=Nothing})
     let spec=Form.formSpec prepared
         choiceIndex value=maybe 0 id (Form.formChoiceIndex prepared value)
+        confirmationBody=wrap (max 1 (width (dialogRect d (Dialog "" Information [] 0 [] []))-6))
+          where
+            wrap columns text
+              | T.null text=[]
+              | otherwise=let count=max 1 (columnOffset text columns)
+                          in T.take count text:wrap columns (T.drop count text)
         build=case spec of
           Form.ConfirmationFormSpec _ label _->Dialog (Form.formTitle spec) (PluginInputForm reference)
-            [] 0 [Form.formSubmit spec,"Cancel"] [label]
+            [] 0 [Form.formSubmit spec,"Cancel"] (confirmationBody label)
           Form.InputFormSpec _ label initial _->Dialog (Form.formTitle spec) (PluginInputForm reference)
             [SelectedInput label initial (Selection 0 (T.length initial))] 0 [Form.formSubmit spec,"Cancel"] []
           Form.InputsFormSpec _ inputs _->Dialog (Form.formTitle spec) (PluginInputsForm reference (map Form.inputId inputs))
@@ -1042,7 +1048,7 @@ adoptForm (SidebarHost _ ref _ _ _ _) opening prepared d=do
             0 [Form.formSubmit spec,"Cancel"] []
           Form.ChoiceFormSpec _ label choices initial _->Dialog (Form.formTitle spec) (PluginChoiceForm reference (Form.formRevision prepared))
             [ListBox label (map snd choices) (choiceIndex initial)] 0 [Form.formSubmit spec,"Cancel"] []
-        refresh dg=dg {purpose=case spec of Form.ChoiceFormSpec{}->PluginChoiceForm reference (Form.formRevision prepared); _->purpose dg,dialogTitle=Form.formTitle spec,buttons=[Form.formSubmit spec,"Cancel"],body=case spec of Form.ConfirmationFormSpec _ label _->[label]; _->[],fields=case spec of
+        refresh dg=dg {purpose=case spec of Form.ChoiceFormSpec{}->PluginChoiceForm reference (Form.formRevision prepared); _->purpose dg,dialogTitle=Form.formTitle spec,buttons=[Form.formSubmit spec,"Cancel"],body=case spec of Form.ConfirmationFormSpec _ label _->confirmationBody label; _->[],fields=case spec of
           Form.ConfirmationFormSpec{}->[]
           Form.InputFormSpec _ label _ _->[case field of SelectedInput _ text selected->SelectedInput label text selected; _->field | field<-fields dg]
           Form.InputsFormSpec _ inputs _->[case field of
@@ -1213,6 +1219,7 @@ forceFormReply reply@(SidebarConversation request)=do
     Conversation.OpenConversation{}->pure ()
     Conversation.ConfigureConversation _ selection->case selection of
       Conversation.SelectProvider name->evaluate (T.length name) >> pure ()
+      Conversation.RemoveProvider name->evaluate (T.length name) >> pure ()
       Conversation.SaveProvider name launch->evaluate (T.length name) >>
         evaluate (force (Provider.executable launch,Provider.arguments launch,Provider.environment launch)) >> pure ()
     Conversation.OpenConversationContext _ scope->evaluate scope >> pure ()

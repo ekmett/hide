@@ -77,9 +77,9 @@ readAgentLaunches directory=do
 
 -- | Re-read the private catalogue under the host lock, then compare only the
 -- profile the user selected or edited. Preserve unrelated daemon updates.
-updateAgentLaunches :: FilePath -> Maybe Text -> M.Map Text ProviderLaunch -> ProviderSelection
+updateAgentLaunches :: FilePath -> Maybe Text -> Maybe Text -> M.Map Text ProviderLaunch -> ProviderSelection
   -> IO (Either (Text,Maybe AgentLaunches) AgentLaunches)
-updateAgentLaunches directory editing expected selection=do
+updateAgentLaunches directory active editing expected selection=do
   outcome<-try $ withMVar catalogueWriteLock $ \_->do
     createDirectoryIfMissing True directory
     withSessionLock (directory </> "agents.json.lock") $ do
@@ -100,6 +100,11 @@ updateAgentLaunches directory editing expected selection=do
       SelectProvider name->do
         unchanged current name
         pure current {selectedLaunchName=name}
+      RemoveProvider name->do
+        unchanged current name
+        when (Just name==active) (Left "The current launch cannot be removed.")
+        when (name==selectedLaunchName current) (Left "The saved default cannot be removed. Select a different launch first.")
+        pure current {namedLaunches=M.delete name (namedLaunches current)}
       SaveProvider input launch->do
         name<-agentLaunchName input
         checked<-validateLaunch launch

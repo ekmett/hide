@@ -43,10 +43,11 @@ data ConversationOperationTarget receipt = ConversationOperationTarget
   , operationCurrentProviderName :: !(Maybe Text)
     -- ^ Saved name for the current launch, independent of any unsaved form input.
   , operationProviderNames :: ![Text]
+  , operationRemovableProviderNames :: ![Text]
   , operationProviderRetry :: !Bool
   , operationConfigurable :: !Bool }
 
-data ProviderSelection = SelectProvider !Text | SaveProvider !Text !ProviderLaunch
+data ProviderSelection = SelectProvider !Text | SaveProvider !Text !ProviderLaunch | RemoveProvider !Text
   deriving Eq
 
 agentLaunchName :: Text -> Either Text Text

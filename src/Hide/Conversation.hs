@@ -128,7 +128,7 @@ data SessionAttempt = SessionAttempt
   , attemptProviderClosed :: !(IORef Bool)
   }
 
-data HumanPreparation = SavingLaunch | PreparingContext !ConversationSessionReceipt
+data HumanPreparation = UpdatingLaunchCatalogue | PreparingContext !ConversationSessionReceipt
 
 data PromptPreparation
   = StartingClient !(Maybe SessionAttempt) !(Async (Either Text (FilePath,AH.AgentDriver)))
@@ -582,7 +582,11 @@ captureConversationOperation (ConversationState _ ref _ _) d=do
     captured<-evaluate Session.ConversationOperationTarget
       { Session.operationReceipt=receipt, Session.operationProvider=prefill
       , Session.operationProviderName=name, Session.operationCurrentProviderName=currentSaved
-      , Session.operationProviderNames=M.keys catalog, Session.operationProviderRetry=not (isNothing (providerRetry s))
+      , Session.operationProviderNames=M.keys catalog
+      , Session.operationRemovableProviderNames=
+          [candidate | candidate<-M.keys catalog,Just candidate/=providerName s,
+            candidate/=selectedLaunchName (providerCatalogue s)]
+      , Session.operationProviderRetry=not (isNothing (providerRetry s))
       , Session.operationConfigurable=not (primaryBusy s) }
     pure (Right captured)
 
@@ -605,15 +609,18 @@ operationCurrent _ _ _=pure False
 
 data HumanResult
   = HumanProvider !AgentLaunches
+  | HumanProviderRemoved !(Either (Text,Maybe AgentLaunches) AgentLaunches)
   | HumanProviderFailed !Text !(Maybe AgentLaunches) !(Maybe (Text,ProviderLaunch))
   | HumanContext !FilePath !Document
 
 prepareHuman :: FilePath -> FilePath -> Session.ConversationRequest ConversationSessionReceipt -> IO (Either Text HumanResult)
 prepareHuman directory root request=case request of
-  Session.ConfigureConversation (ConversationOperationReceipt _ _ _ _ _ _ _ _ (AgentLaunchSnapshot _ catalog editing)) selection->do
-    outcome<-updateAgentLaunches directory editing catalog selection
-    let retry=case selection of Session.SaveProvider name launch->Just (name,launch); _->Nothing
-    pure (Right (either (\(err,latest)->HumanProviderFailed err latest retry) HumanProvider outcome))
+  Session.ConfigureConversation (ConversationOperationReceipt _ _ _ _ _ _ _ active (AgentLaunchSnapshot _ catalog editing)) selection->do
+    outcome<-updateAgentLaunches directory active editing catalog selection
+    pure (Right (case selection of
+      Session.RemoveProvider{}->HumanProviderRemoved outcome
+      Session.SaveProvider name launch->providerResult (Just (name,launch)) outcome
+      Session.SelectProvider{}->providerResult Nothing outcome))
   Session.OpenConversationContext _ scope->do
     base<-B.resolveBuildRootFrom root
     path<-if scope==Session.GlobalContext then permissionConfigPath else projectConfigPath base
@@ -629,6 +636,8 @@ prepareHuman directory root request=case request of
             doc<-evaluate ((newDocument buffer (Just file)) {documentPrivate=True})
             pure (Right (HumanContext (filePath file) doc))
   _->pure (Left "Unsupported prepared human operation.")
+  where
+    providerResult retry=either (\(err,latest)->HumanProviderFailed err latest retry) HumanProvider
 
 applyConversationOperation :: ConversationState -> Session.ConversationRequest ConversationSessionReceipt -> Desktop -> IO Desktop
 applyConversationOperation runtime@(ConversationState directory ref _ _) request d=do
@@ -651,10 +660,10 @@ applyConversationOperation runtime@(ConversationState directory ref _ _) request
     Session.ConfigureConversation{} | primaryBusy s->pure d {status="Cancel the current reply before changing agent configuration."}
     _ | not (isNothing (promptPreparation s))->pure d {status="Wait for the current preparation before changing conversation options."}
       | ConversationOperationReceipt _ _ _ _ root _ _ _ _<-receipt->do
-          -- A launch save owns the catalogue independently of the connection.
+          -- Launch updates own the catalogue independently of the connection.
           -- Context preparation still follows the captured view and provider.
           let preparation=case request of
-                Session.ConfigureConversation{}->SavingLaunch
+                Session.ConfigureConversation{}->UpdatingLaunchCatalogue
                 _->PreparingContext receipt
           worker<-async (prepareHuman directory root request)
           modifyIORef' ref (\state->state {promptPreparation=Just (PreparingHuman preparation worker)})
@@ -1015,7 +1024,7 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
         modifyIORef' ref (\state->state {promptPreparation=Nothing})
         latest<-readIORef ref
         (ownerCurrent,presentationCurrent)<-case preparation of
-          SavingLaunch->pure (not (questionsClosed latest),True)
+          UpdatingLaunchCatalogue->pure (not (questionsClosed latest),True)
           PreparingContext receipt->(,) <$> operationOwnerCurrent receipt latest <*> operationCurrent receipt latest d
         if not ownerCurrent then pure d {status="Conversation options were prepared; provider ownership changed before adoption."} else case either (Left . T.pack . show) id outcome of
           Left err->pure d {status=err}
@@ -1034,6 +1043,12 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
             modifyIORef' ref (\state->state {providerCatalogue=fromMaybe (providerCatalogue state) catalogue,providerRetry=unsaved})
             pure d {status=err<>if isNothing unsaved then "" else
               " Open Agents to retry the unsaved launch. Save under a new name to keep the saved launch."}
+          Right (HumanProviderRemoved result)->do
+            let (notice,catalogue)=case result of
+                  Right updated->("Saved launch removed.",Just updated)
+                  Left failure->failure
+            modifyIORef' ref (\state->state {providerCatalogue=fromMaybe (providerCatalogue state) catalogue})
+            pure d {status=notice}
           Right (HumanProvider catalogue)->do
             let launch=selectedLaunch catalogue
                 selected=Just (selectedLaunchName catalogue)
@@ -1547,7 +1562,7 @@ retireRequests ref = mask $ \restore -> do
   -- in this queue, even if their command already began or no worker exists yet.
   mapM_ (void . Editor.abortEditorSubmission) queuedPrimary
   let (launchSave,providerPreparation)=case promptPreparation s of
-        job@(Just (PreparingHuman SavingLaunch _))->(job,Nothing)
+        job@(Just (PreparingHuman UpdatingLaunchCatalogue _))->(job,Nothing)
         job->(Nothing,job)
       captures=fileCaptures s
       workers=map captureCancel captures++map cancel (maybe [] pure (terminalPoll s))++map preparationCancel (maybe [] pure providerPreparation)++

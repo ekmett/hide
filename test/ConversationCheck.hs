@@ -84,6 +84,7 @@ import qualified Hide.ScreenCapture as ScreenCapture
 import Hide.Buffer
 import qualified Hide.App as App
 import Hide.GuestAccess (guestCommandAllowed, protectedBuffer, readableAt)
+import Hide.Accessibility (SemanticAudience(..),dialogSemantics)
 import qualified Hide.AgentTranscript as AgentTranscript
 import qualified Hide.ConversationInput as ConversationInput
 import qualified Hide.ConversationMenus as ConversationMenus
@@ -1273,6 +1274,11 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
               case target of
                 Right captured | Session.operationProviderRetry captured->pure (next,captured)
                 _->threadDelay 1000 >> wait next
+        awaitNotice runtime notice d=timeout 5000000 (wait d) >>= maybe (error ("Missing launch notice: "++T.unpack notice)) pure
+          where
+            wait desktop=do
+              next<-Conversation.tickConversation runtime desktop
+              if notice `T.isInfixOf` status next then pure next else threadDelay 1000 >> wait next
         expectedRetry=Provider.ProviderLaunch "unsaved" ["--keep"] [("TOKEN","unsaved-value")]
     createDirectoryIfMissing True directory
     let flat=encode (object ["executable" .= ("original"::T.Text),"arguments" .= (["--stdio"]::[T.Text]),
@@ -1293,6 +1299,42 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
       check "switching restores all original launch values and keeps the unsent draft"
         (Session.operationProvider selected==originalLaunch && restoredDraft &&
          Session.operationProviderNames selected==["Alternate","Default","Independent"])
+      withConversationMenuOwners (Just first) $ \forms menuOwner->do
+        let effects=SidebarHost.sidebarEffects forms (MenuHost.menuEffects menuOwner (conversationEffects first (\desktop _->pure (False,desktop))))
+            act (desktop,requests)=snd <$> effects desktop requests
+            tick desktop=MenuHost.tickMenus menuOwner effects desktop >>= SidebarHost.tickSidebar forms effects >>= Conversation.tickConversation first
+            awaitForm title d=timeout 5000000 (wait d) >>= maybe (error ("Missing removal form: "++T.unpack title)) pure
+              where
+                wait desktop=do
+                  next<-tick desktop
+                  if (dialogTitle <$> dialog next)==Just title then pure next else threadDelay 1000 >> wait next
+            choose label desktop=case dialog desktop of
+              Just dg | [ListBox prompt options _]<-fields dg,
+                        index:_<-[n | (n,value)<-zip [0..] options,value==label]->
+                act (runCommand DialogAccept desktop {dialog=Just dg {fields=[ListBox prompt options index]}})
+              _->error "Missing removal choice"
+        beforeCancel<-BL.readFile file
+        metadata<-HideMenu.menuSnapshot (MenuHost.menuContributions menuOwner)
+        launched<-act (runCommand AgentOptions restored {contributedMenus=metadata,menusActive=True})
+        options<-awaitForm "Agents" launched
+        candidates<-choose "Remove saved launch…" options >>= awaitForm "Remove saved launch"
+        confirmation<-choose "Alternate" candidates >>= awaitForm "Remove saved launch?"
+        let masked audience desktop=not ("Alternate" `T.isInfixOf` TE.decodeUtf8 (BL.toStrict (encode (dialogSemantics audience desktop))))
+        check "candidate and confirmation names stay private to guests and streamer mode"
+          (all (masked GuestSemantics) [candidates,confirmation] &&
+           all (\desktop->masked OwnerSemantics desktop {streamerMode=True}) [candidates,confirmation])
+        cancelled<-act (runCommand DialogCancel confirmation)
+        afterCancel<-BL.readFile file
+        check "Cancelling removal preserves the saved catalogue exactly"
+          (dialog cancelled==Nothing && beforeCancel==afterCancel)
+      _<-save second ["Independent"] initial
+      activeRefused<-submitLaunch first restored selected (Session.RemoveProvider "Default") >>=
+        awaitNotice first "current launch cannot be removed"
+      afterRefusal<-current first activeRefused
+      check "removal may not delete the current launch even when another editor changed the saved default"
+        (Session.operationProvider afterRefusal==originalLaunch &&
+         "Default" `notElem` Session.operationRemovableProviderNames afterRefusal &&
+         "Default" `elem` Session.operationProviderNames afterRefusal)
       secondDefault<-save second ["Default"] initial
       secondChanged<-save second ["Default","changed","[]","{}"] secondDefault
       pendingEdit<-submitLaunch first restored selected (Session.SaveProvider "Default" expectedRetry)
@@ -1314,7 +1356,31 @@ namedLaunchChecks=bracket temporary removePathForcibly $ \root->
       check "reopening a retry does not authorize overwriting the newly saved launch"
         (Session.operationProvider overwriteRetry==expectedRetry && "already saved" `T.isInfixOf` status rejectedOverwrite)
 
-      savedCopy<-save first ["Draft Copy","unsaved","[\"--keep\"]","{\"TOKEN\":\"unsaved-value\"}"] rejectedOverwrite
+      selectedAlternate<-save second ["Alternate"] secondChanged
+      updatedAlternate<-save second ["Alternate","new-alternate","[]","{}"] selectedAlternate
+      independent<-save second ["Independent"] updatedAlternate
+      removal<-submitLaunch first rejectedOverwrite overwriteRetry (Session.RemoveProvider "Alternate")
+      staleRemoval<-awaitNotice first "changed in another editor" removal
+      fresh<-current first staleRemoval
+      check "a stale removal preserves both the updated target and the retry"
+        ("Alternate" `elem` Session.operationProviderNames fresh && Session.operationProvider fresh==expectedRetry)
+      savedDefault<-save second ["Alternate"] independent
+      blocked<-submitLaunch first staleRemoval fresh (Session.RemoveProvider "Alternate") >>=
+        awaitNotice first "saved default cannot be removed"
+      reviewed<-current first blocked
+      check "a concurrent selection makes the new saved default ineligible for removal"
+        ("Alternate" `notElem` Session.operationRemovableProviderNames reviewed)
+      _<-save second ["Independent"] savedDefault
+      removed<-submitLaunch first blocked reviewed (Session.RemoveProvider "Alternate") >>=
+        awaitNotice first "Saved launch removed."
+      afterRemoval<-current first removed
+      rawRemoval<-decodeStrict' <$> BS.readFile file
+      check "removal retains the independent saved default, other launches, and the full retry"
+        (Session.operationProvider afterRemoval==expectedRetry && Session.operationProviderRetry afterRemoval &&
+         Session.operationProviderNames afterRemoval==["Default","Independent"] &&
+         (rawRemoval >>= field "selected")==Just ("Independent"::T.Text))
+
+      savedCopy<-save first ["Draft Copy","unsaved","[\"--keep\"]","{\"TOKEN\":\"unsaved-value\"}"] removed
       selectedCopy<-current first savedCopy
       keptDraft<-sameDraftRoot restored savedCopy
       saved<-decodeStrict' <$> BS.readFile file

@@ -131,6 +131,7 @@ checks=do
           (Just (if receipt==22 || receipt==23 then "Unsaved" else "Default"))
           (if receipt==23 then Nothing else Just "Default")
           (if receipt==20 then ["Default","Other"] else ["Default"])
+          (if receipt==20 then ["Other"] else [])
           (receipt==22 || receipt==23) (receipt/=10))
         check label condition=unless condition (error label)
     ConversationMenus.withConversationMenus forms publisher captured operation SessionRequest cancelConversationAction $ do
@@ -177,13 +178,35 @@ checks=do
       case chooser of
         Right (SessionForm prepared)->do
           check "saved agent chooser privately identifies the current launch separately from the choices" (case Form.formSpec prepared of
-            Form.ChoiceFormSpec _ "Current launch: Default" [("edit",_),("launch:Default","Use Default"),("launch:Other","Use Other")] "launch:Default" _->
+            Form.ChoiceFormSpec _ "Current launch: Default" [("edit",_),("launch:Default","Use Default"),("launch:Other","Use Other"),("remove","Remove saved launch…")] "launch:Default" _->
               Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm
             _->False)
           selected<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "launch:Other")
           check "choosing a saved launch injects only its name and the original receipt" (case selected of
             Right (SessionRequest (ConfigureConversation 20 (SelectProvider "Other")))->True
             _->False)
+          removal<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "remove")
+          case removal of
+            Right (SessionForm candidates)->do
+              check "removal lists only eligible launches in a private form"
+                (Form.formDisclosure (Form.formReference candidates)==Form.PrivateForm && case Form.formSpec candidates of
+                  Form.ChoiceFormSpec _ _ [("Other","Other")] "Other" "Continue"->True
+                  _->False)
+              proposed<-Form.invokeFormAction candidates (HumanMenu,21) (Form.TextValue "Other")
+              case proposed of
+                Right (SessionForm confirmation)->do
+                  check "removal confirmation identifies the launch and stays private"
+                    (Form.formDisclosure (Form.formReference confirmation)==Form.PrivateForm && case Form.formSpec confirmation of
+                      Form.ConfirmationFormSpec _ "Remove “Other” from the launch catalogue." "Remove"->True
+                      _->False)
+                  denied<-Form.invokeFormAction confirmation (AgentMenu,21) (Form.TextValue "")
+                  check "an agent cannot submit a retained removal confirmation"
+                    (case denied of Left CommandRejected{}->True; _->False)
+                  confirmed<-Form.invokeFormAction confirmation (HumanMenu,21) (Form.TextValue "")
+                  check "confirmation submits only the captured name and receipt"
+                    (case confirmed of Right (SessionRequest (ConfigureConversation 20 (RemoveProvider "Other")))->True; _->False)
+                _->error "Removal did not require confirmation"
+            _->error "Removal did not show eligible launches"
           edit<-Form.invokeFormAction prepared (HumanMenu,21) (Form.TextValue "edit")
           check "the chooser can open the current launch for editing" (case edit of
             Right (SessionForm form)->case Form.formSpec form of Form.InputsFormSpec{}->True; _->False

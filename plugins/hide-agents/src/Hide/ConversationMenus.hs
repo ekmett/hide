@@ -86,9 +86,24 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
     Right ()->case (,) <$> agentLaunchName (fields M.! "name") <*> parseProvider fields of
       Left err->providerForm receipt err fields
       Right (name,launch)->pure (Right (inject (ConfigureConversation receipt (SaveProvider name launch)))))
+  removeProvider<-command "hide.agents.remove" "Remove saved launch" (\ctx (receipt,name)->pure $
+    either (Left . CommandRejected) (\()->Right (inject (ConfigureConversation receipt (RemoveProvider name)))) (human ctx))
+  confirmRemoval<-command "hide.agents.confirm-removal" "Confirm saved launch removal" (\ctx (captured,name)->case human ctx of
+    Left err->pure (Left (CommandRejected err))
+    Right () | name `elem` operationRemovableProviderNames captured->do
+      prepared<-Form.prepareForm Form.PrivateForm
+        (Form.ConfirmationFormSpec "Remove saved launch?" ("Remove “"<>name<>"” from the launch catalogue.") "Remove")
+        (Form.formAction registry removeProvider (const (operationReceipt captured,name)) (\_ reply->pure reply))
+      pure (Sidebar.formReply forms <$> prepared)
+    _->pure (Left (InvalidArguments "That launch is unavailable for removal.")))
   chooseProvider<-command "hide.agents.select" "Select agent launch" (\ctx (captured,choice)->case human ctx of
     Left err->pure (Left (CommandRejected err))
     Right () | choice=="edit"->editProvider captured
+    Right () | choice=="remove", names@(first:_)<-operationRemovableProviderNames captured->do
+      prepared<-Form.prepareForm Form.PrivateForm
+        (Form.ChoiceFormSpec "Remove saved launch" "Launch to remove" [(name,name) | name<-names] first "Continue")
+        (Form.formAction registry confirmRemoval ((,) captured) (\_ reply->pure reply))
+      pure (Sidebar.formReply forms <$> prepared)
     Right () | Just name<-T.stripPrefix "launch:" choice, name `elem` operationProviderNames captured->
       pure (Right (inject (ConfigureConversation (operationReceipt captured) (SelectProvider name))))
     _->pure (Left (InvalidArguments "Unknown agent launch.")))
@@ -100,7 +115,8 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
     Right captured->do
       let names=operationProviderNames captured
           editLabel=if operationProviderRetry captured then "Retry unsaved launch…" else "Edit current launch…"
-          choices=("edit",editLabel):[("launch:"<>name,"Use "<>name) | name<-names]
+          choices=("edit",editLabel):[("launch:"<>name,"Use "<>name) | name<-names]++
+            [("remove","Remove saved launch…") | not (null (operationRemovableProviderNames captured))]
           initial=case operationCurrentProviderName captured of
             Just name | not (operationProviderRetry captured),name `elem` names->"launch:"<>name
             _->"edit"
