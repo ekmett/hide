@@ -510,8 +510,11 @@ function retireMenuItem(item){
  for(const name of ['role','aria-label','aria-description','aria-current','aria-checked','aria-disabled'])item.removeAttribute(name);
 }
 function semanticCovering(){
+ const covered=sourceCovered||menuCovered;
  for(const element of [sourceAccess,sidebarAccess,imageAccess]){
-   if(sourceCovered||menuCovered)element.setAttribute('aria-hidden','true');else element.removeAttribute('aria-hidden');
+   // aria-hidden alone leaves the sidebar and image controls in the Tab order.
+   element.inert=covered;
+   if(covered)element.setAttribute('aria-hidden','true');else element.removeAttribute('aria-hidden');
  }
 }
 function clearMenu(){

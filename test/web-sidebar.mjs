@@ -8,7 +8,7 @@ const source=fs.readFileSync('assets/web/editor.js','utf8');
 const start=source.indexOf('// Complete sidebar metadata');
 assert.ok(start>=0,'browser semantic sidebar consumer is present');
 class Element {
-  constructor(tag='div'){this.tag=tag;this.tagName=tag.toUpperCase();this.children=[];this.attributes=new Map();this.dataset={};this.events=new Map();this.hidden=false;}
+  constructor(tag='div'){this.tag=tag;this.tagName=tag.toUpperCase();this.children=[];this.attributes=new Map();this.dataset={};this.events=new Map();this.hidden=false;this.inert=false;}
   setAttribute(name,value){this.attributes.set(name,String(value));}
   getAttribute(name){return this.attributes.get(name)??null;}
   removeAttribute(name){this.attributes.delete(name);}
@@ -76,13 +76,19 @@ const button={...field,id:['dialog','button','0'],role:'button',name:'Accept',va
 const modal={present:true,readOnly:true,truncated:false,nodes:[dialogRoot,field,checkbox,button]};
 function dialog(value){context.value=value;vm.runInContext('receiveDialog(value)',context);}
 function dialogItems(){return dialogAccess.children;}
+function checkCovered(covered){
+ for(const region of [sourceAccess,sidebarAccess,imageAccess]){
+  assert.equal(region.inert,covered);
+  assert.equal(region.getAttribute('aria-hidden'),covered?'true':null);
+ }
+}
 const priorFocus=document.activeElement;
 dialog(modal);assert.equal(dialogAccess.hidden,false);assert.equal(document.activeElement,priorFocus);
 assert.equal(dialogAccess.getAttribute('aria-label'),dialogRoot.name);
 assert.equal(dialogItems()[0].value,field.value);assert.equal(dialogItems()[0].readOnly,true);assert.equal(dialogItems()[0].tabIndex,-1);
 assert.match(dialogItems()[0].getAttribute('aria-description'),/Focused in editor/);
 assert.equal(dialogItems()[1].getAttribute('aria-checked'),'true');assert.equal(dialogItems()[2].getAttribute('role'),'button');
-assert.equal(sidebarAccess.getAttribute('aria-hidden'),'true');assert.equal(imageAccess.getAttribute('aria-hidden'),'true');
+checkCovered(true);assert.equal(dialogAccess.inert,false);
 dialog({...modal,nodes:[dialogRoot,{...field,value:'Replacement at same structural ID',multiline:true},checkbox,button]});
 assert.equal(dialogItems()[0].value,'Replacement at same structural ID');assert.equal(dialogItems()[0].getAttribute('aria-multiline'),'true');
 const readingField=dialogItems()[0];document.activeElement=readingField;
@@ -97,8 +103,8 @@ assert.equal(dialogItems()[0],comboWrapper);assert.equal(comboWrapper.children[0
 assert.equal(readingCombo.value,'UTF-16');assert.equal(comboWrapper.children[1].children[0].getAttribute('aria-selected'),'false');
 
 dialog({...modal,nodes:[]});assert.equal(dialogAccess.hidden,true);assert.equal(dialogItems().length,0);
-assert.equal(sidebarAccess.getAttribute('aria-hidden'),'true'); // A private current modal still covers the underlying surface.
-dialog({present:false,readOnly:true,truncated:false,nodes:[]});assert.equal(sidebarAccess.getAttribute('aria-hidden'),null);assert.equal(imageAccess.getAttribute('aria-hidden'),null);
+checkCovered(true); // A private current modal still covers the underlying surface.
+dialog({present:false,readOnly:true,truncated:false,nodes:[]});checkCovered(false);
 for(const invalid of [
  {...modal,readOnly:false},{...modal,present:false}, {...modal,nodes:[dialogRoot,{...field,id:['dialog','field',0]}]}, {...modal,nodes:[dialogRoot,{...field,value:'x'.repeat(2049)}]},
  {...modal,nodes:[dialogRoot,{...field,name:'x'.repeat(257)}]}, {...modal,nodes:[dialogRoot,{...field,bounds:[79,2,2,1]}]},
@@ -274,6 +280,7 @@ function menuSnapshot(value){context.value=value;vm.runInContext('receiveMenu(va
 vm.runInContext('clearDialog();clearMenu();',context);
 const beforeMenuPackets=packets.length;
 menuSnapshot(openMenu);assert.equal(menuAccess.hidden,false);assert.equal(menuAccess.getAttribute('role'),'menu');
+checkCovered(true);assert.equal(menuAccess.inert,false);
 const oldMenuItem=menuAccess.children[0],oldRadio=menuAccess.children[1];
 assert.equal(oldMenuItem.textContent,'Close <script>');assert.equal(oldMenuItem.getAttribute('aria-disabled'),'true');
 assert.equal(oldMenuItem.getAttribute('aria-current'),'true');assert.equal(oldMenuItem.getAttribute('aria-checked'),null);
@@ -287,6 +294,7 @@ assert.equal(document.activeElement,menuAccess);assert.equal(menuAccess.getAttri
 assert.equal(packets.length,beforeMenuPackets);
 sourceExcerpt(excerpt);assert.equal(sourceText.value,'');assert.equal(sourceAccess.getAttribute('aria-hidden'),'true');
 menuSnapshot({present:false,readOnly:true,truncated:false,nodes:[]});
+checkCovered(false);
 assert.equal(menuAccess.hidden,true);assert.equal(oldMenuItem.textContent,'');assert.equal(oldMenuItem.getAttribute('aria-label'),null);
 assert.equal(oldMenuItem.parentElement,null);assert.equal(sourceText.value,'');
 for(const bad of [{...openMenu,nodes:[menuRoot,menuItem,menuItem]},
