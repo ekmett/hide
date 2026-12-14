@@ -15,7 +15,7 @@ module Hide.SidebarCommands
   ( SidebarHost, SidebarContext(..), SidebarReply(..), SystemOneChoice(..), withSidebarCommands
   , sidebarRegistry, sidebarCapabilities, publishTreeFromHost, retireTreeFromHost, sidebarEffects
   , tickSidebar, refreshTreeFromHost, initializeSidebar, awaitFileOpening, prepareSidebarFile, publishFormRefreshFromHost
-  , sidebarInvocationContext, adoptForm, adoptPopupForm
+  , sidebarInvocationContext, adoptForm, adoptPopupForm, adoptHelpSearchForm
   ) where
 
 import Hide.FileIO (withFileRead)
@@ -79,19 +79,44 @@ data SidebarContext = SidebarContext
   , sidebarConversationOperation :: !(Either Text (Conversation.ConversationOperationTarget ConversationSessionReceipt))
   , sidebarSelectedAgent :: !(Either Text Hide.AgentHub.AgentId)
   , sidebarWardenAdvice :: !(Either Text (ConversationAdviceTarget,WardenBinding))
-  , sidebarHelpLocation :: !(Maybe Int,Maybe LinkOrigin) }
+  , sidebarHelpLocation :: !HelpSearchLocation }
+-- The modal owns its input; this small receipt identifies the editor surface
+-- underneath it without retaining a desktop, document, or provider.
+data HelpSearchLocation = HelpSearchLocation !Int !(Maybe (Int,WindowContent)) !HelpSearchFocus !(Maybe LinkOrigin)
+data HelpSearchFocus = HelpSearchFiles | HelpSearchMessages | HelpSearchComposer !Editor.DraftRef | HelpSearchWindow deriving Eq
+
+captureHelpSearchLocation :: Desktop -> HelpSearchLocation
+captureHelpSearchLocation d=HelpSearchLocation (sessionAttachment d) (helpSearchWindow d) (helpSearchFocus d)
+  (helpLinkOrigin d <$> focusedHelp d)
+
+helpSearchWindow :: Desktop -> Maybe (Int,WindowContent)
+helpSearchWindow d=(\w->(windowId w,windowContent w)) <$> activeWindow d
+
+helpSearchFocus :: Desktop -> HelpSearchFocus
+helpSearchFocus d
+  | problemsFocused d=HelpSearchMessages
+  | maybe False treeFocused (sideTree d)=HelpSearchFiles
+  | composerActive d,Just mount<-activeEditorMount d=HelpSearchComposer (Editor.mountDraft mount)
+  | otherwise=HelpSearchWindow
+
+helpSearchCurrent :: HelpSearchLocation -> Desktop -> Bool
+helpSearchCurrent (HelpSearchLocation attachment window focus origin) d=
+  menu d==Nothing && contextMenu d==Nothing &&
+    attachment==sessionAttachment d && window==helpSearchWindow d && focus==helpSearchFocus d &&
+    maybe True (linkOriginCurrent (d {dialog=Nothing})) origin
+
 -- Supplier choice is a closed human intent, carried by the existing form worker.
 -- Adoption happens only after that exact form's submission receipt is consumed.
 data SystemOneChoice = ConfiguredSystemOne !SystemOne !(Maybe DecisionProvider)
   | BrowserSystemOne !SystemOne !SystemOneBrowser.BrowserOffer
 
-data SidebarReply = SidebarHelpSearch !Int !(Maybe Int) !(Maybe LinkOrigin) !LinkResult | SidebarWardenAdvice !ConversationAdviceTarget !WardenAdvice !Buffer | SidebarWarden !WardenSettingsRef !WardenMode | SidebarSystemOne !SystemOneChoice | SidebarPopupForm !(Form.PreparedForm SidebarContext SidebarReply) | SidebarExportFile !Int !Text !BS.ByteString | SidebarPackageDebug !PackageBuildTarget !(Either Text FilePath) | SidebarBuild !BuildAction !PackageBuildTarget | SidebarRename !P.TreeRef !Rename.PreparedRename | SidebarForm !(Form.PreparedForm SidebarContext SidebarReply) | SidebarSession !SessionSidebarRequest | SidebarConversation !(Conversation.ConversationRequest ConversationSessionReceipt) | SidebarRecoveredSources !Int !FilePath !Recovery.RecoveredSources | SidebarExisting !FilePath !Int !Int !ContentVersion | SidebarDocument !FilePath !Document | SidebarPrepared !LinkResult | SidebarAgent !AgentSidebarRequest | SidebarDebug !DebugSidebarRequest | SidebarExistingImage !FilePath !Int !PluginWindow.WindowRef | SidebarImage !(Maybe FilePath) !PluginWindow.PreparedWindow | SidebarUpload !Document | SidebarWindow !PluginWindow.WindowUpdate | SidebarEditorWindow !(PluginWindow.EditorWindowUpdate SidebarContext SidebarReply) | SidebarEditorUpdate !Editor.EditorUpdate
+data SidebarReply = SidebarHelpSearchForm !HelpSearchLocation !(Form.PreparedForm SidebarContext SidebarReply) | SidebarHelpSearch !LinkResult | SidebarWardenAdvice !ConversationAdviceTarget !WardenAdvice !Buffer | SidebarWarden !WardenSettingsRef !WardenMode | SidebarSystemOne !SystemOneChoice | SidebarPopupForm !(Form.PreparedForm SidebarContext SidebarReply) | SidebarExportFile !Int !Text !BS.ByteString | SidebarPackageDebug !PackageBuildTarget !(Either Text FilePath) | SidebarBuild !BuildAction !PackageBuildTarget | SidebarRename !P.TreeRef !Rename.PreparedRename | SidebarForm !(Form.PreparedForm SidebarContext SidebarReply) | SidebarSession !SessionSidebarRequest | SidebarConversation !(Conversation.ConversationRequest ConversationSessionReceipt) | SidebarRecoveredSources !Int !FilePath !Recovery.RecoveredSources | SidebarExisting !FilePath !Int !Int !ContentVersion | SidebarDocument !FilePath !Document | SidebarPrepared !LinkResult | SidebarAgent !AgentSidebarRequest | SidebarDebug !DebugSidebarRequest | SidebarExistingImage !FilePath !Int !PluginWindow.WindowRef | SidebarImage !(Maybe FilePath) !PluginWindow.PreparedWindow | SidebarUpload !Document | SidebarWindow !PluginWindow.WindowUpdate | SidebarEditorWindow !(PluginWindow.EditorWindowUpdate SidebarContext SidebarReply) | SidebarEditorUpdate !Editor.EditorUpdate
 
 data ChildJob = ChildJob !TreeRequest !Menu.MenuOrigin !(Async (Either CommandError (P.PreparedPage SidebarContext SidebarReply))) !Bool
 data ActionJob = ActionJob ![P.TreeHit] !CommandRef !Menu.MenuOrigin !Int !(Async (Either CommandError SidebarReply)) !Bool
   | FileJob !Menu.MenuOrigin !(Maybe Int) !Int !(Async (Either CommandError SidebarReply)) !Bool
   | ExportJob !Int !Int !ContentVersion ![Integer] !(Async (Either CommandError SidebarReply)) !Bool
-  | FormJob !Form.FormRef !(Async (Either CommandError SidebarReply)) !Bool
+  | FormJob !Form.FormRef !(Maybe HelpSearchLocation) !(Async (Either CommandError SidebarReply)) !Bool
   | EditorJob !Editor.DraftSubmission !(Async (Either CommandError SidebarReply)) !Bool
 data FileRequest = FilePathRequest !Menu.MenuOrigin !FilePath | FileBytesRequest !Text !BS.ByteString
 data PendingFile = PendingFile !(Maybe Int) !Int !FileRequest
@@ -108,6 +133,7 @@ data State = State
   , badgeJob :: !(Maybe (StableName (M.Map Int Document),Async (M.Map FilePath (Bool,Int,Int))))
   , sidebarRevision :: !Integer, inputForm :: !(Maybe (Form.PreparedForm SidebarContext SidebarReply))
   , inputPopup :: !(Maybe (Hide.AgentHub.AgentHub,ChoicePopupTarget))
+  , inputHelpSearch :: !(Maybe HelpSearchLocation)
   , editorBindings :: !(M.Map Editor.DraftRef (PluginWindow.WindowRef,Editor.PreparedEditor SidebarContext SidebarReply)) }
 -- Prepared alongside visible rows; owner applies at most four branch changes.
 data RecoveryProjection = RecoveryProjection !(Maybe SidebarHints)
@@ -135,7 +161,7 @@ withSidebarCommands :: (SidebarHost -> IO a) -> IO a
 withSidebarCommands use=PluginWindow.withWindowScope $ \scope->withRegistry $ \registry->bracket (acquire scope registry) close use
   where
     acquire scope registry=do
-      state<-newIORef (State scope M.empty M.empty [] [] Nothing Nothing [] Nothing Nothing Nothing 0 Nothing Nothing M.empty)
+      state<-newIORef (State scope M.empty M.empty [] [] Nothing Nothing [] Nothing Nothing Nothing 0 Nothing Nothing Nothing M.empty)
       publications<-newTBQueueIO 32
       cancellation<-newTBQueueIO 32
       closed<-newTVarIO False
@@ -171,7 +197,7 @@ actionWorker :: ActionJob -> Async (Either CommandError SidebarReply)
 actionWorker (ActionJob _ _ _ _ worker _)=worker
 actionWorker (FileJob _ _ _ worker _)=worker
 actionWorker (ExportJob _ _ _ _ worker _)=worker
-actionWorker (FormJob _ worker _)=worker
+actionWorker (FormJob _ _ worker _)=worker
 actionWorker (EditorJob _ worker _)=worker
 -- | Withdrawal belongs to the session owner, so queued/late results cannot race
 -- adoption. Cancellation is scheduled to a worker and never waits under UI lock.
@@ -183,7 +209,7 @@ retireTreeFromHost (SidebarHost _ ref _ _ _ _) owner d=do
   pure (fitTreeScroll d {sideTree=fmap (removeRoot owner) (sideTree d),contextMenu=Nothing,contextTarget=Nothing})
 
 context :: Menu.MenuOrigin -> Desktop -> SidebarContext
-context origin d=SidebarContext origin (maybe (startingDirectory d) treeRoot (sideTree d)) (startingDirectory d) Nothing (privateFilePaths d) (max 20 (min 76 (fst (screenSize d)-treeWidthOf d-4))) Nothing Nothing [] (fst (pendingFileExport d)) (sessionAttachment d) (Left "No captured conversation session.") (Left "No captured conversation operation.") (Left "No captured conversation agent.") (Left "Select an empty conversation draft to review Warden advice.") (Nothing,Nothing)
+context origin d=SidebarContext origin (maybe (startingDirectory d) treeRoot (sideTree d)) (startingDirectory d) Nothing (privateFilePaths d) (max 20 (min 76 (fst (screenSize d)-treeWidthOf d-4))) Nothing Nothing [] (fst (pendingFileExport d)) (sessionAttachment d) (Left "No captured conversation session.") (Left "No captured conversation operation.") (Left "No captured conversation agent.") (Left "Select an empty conversation draft to review Warden advice.") (captureHelpSearchLocation d)
 
 -- | Shallow immutable menu input for this same form owner. It retains no desktop,
 -- source contents or Undo. The menu owner supplies its captured session receipt.
@@ -191,7 +217,7 @@ sidebarInvocationContext :: Menu.MenuOrigin -> Desktop -> SidebarContext
 sidebarInvocationContext origin d=SidebarContext origin workspace workspace Nothing []
   (max 20 (min 76 (fst (screenSize d)-treeWidthOf d-4))) Nothing Nothing [] 0 (sessionAttachment d)
   (Left "No captured conversation session.") (Left "No captured conversation operation.") (Left "No captured conversation agent.") (Left "Select an empty conversation draft to review Warden advice.")
-  (windowId <$> activeWindow d,helpLinkOrigin d <$> focusedHelp d)
+  (captureHelpSearchLocation d)
   where workspace=startingDirectory d
 metadata :: P.NodeDef c r -> (P.NodeInfo,Maybe CommandRef,[(Text,P.TreeMenuTarget)])
 metadata node=(P.nodeInfo node,fmap P.actionReference (P.nodeAction node),map P.menuTarget (P.nodeMenus node))
@@ -739,7 +765,7 @@ finishAction host@(SidebarHost _ ref _ cancellation _ _) core d=do
     Nothing->pure d
     Just (FileJob origin active serial worker cancelled)->finishFileJob host origin active serial worker cancelled d
     Just (ExportJob wid bid version view worker cancelled)->finishExport host wid bid version view worker cancelled d
-    Just (FormJob reference worker cancelled)->finishFormJob host core d reference worker cancelled
+    Just (FormJob reference location worker cancelled)->finishFormJob host core d reference location worker cancelled
     Just (EditorJob submitted worker cancelled)->finishEditorJob host core d submitted worker cancelled
     Just (ActionJob trace reference origin columns worker cancelled)->do
       let owner=case trace of P.TreeHit value _ _:_->Just value; _->Nothing
@@ -802,6 +828,7 @@ finishAction host@(SidebarHost _ ref _ cancellation _ _) core d=do
               Right (Right SidebarWardenAdvice{})->d {status="Warden advice requires its captured human menu owner."}
               Right (Right SidebarWarden{})->d {status="Warden settings require their submitted human form."}
               Right (Right SidebarSystemOne{})->d {status="Supplier selection requires its submitted human form."}
+              Right (Right SidebarHelpSearchForm{})->d {status="Documentation search requires its human menu."}
               Right (Right SidebarHelpSearch{})->d {status="Documentation search requires its submitted human form."}
               Right (Right SidebarConversation{})->d {status="Conversation session result requires its menu owner."}
               Right (Right SidebarRename{})->d {status="Sidebar result expired."}
@@ -1032,7 +1059,8 @@ adoptForm (SidebarHost _ ref _ _ _ _) opening prepared d=do
   accepted<-if owned then Form.admitForm present prepared else pure False
   if not accepted then pure d else do
     when opening (mapM_ (Form.retireForm . Form.formReference) (inputForm state))
-    modifyIORef' ref (\s->s {inputForm=Just prepared,inputPopup=Nothing})
+    modifyIORef' ref (\s->s {inputForm=Just prepared,inputPopup=Nothing,
+      inputHelpSearch=if opening then Nothing else inputHelpSearch s})
     let spec=Form.formSpec prepared
         choiceIndex value=maybe 0 id (Form.formChoiceIndex prepared value)
         confirmationBody=wrap (max 1 (width (dialogRect d (Dialog "" Information [] 0 [] []))-6))
@@ -1064,6 +1092,19 @@ adoptForm (SidebarHost _ ref _ _ _ _) opening prepared d=do
               in ListBox label (map snd choices) retained
             _->field | field<-fields dg]}
     pure d {dialog=if opening then Just build else refresh <$> dialog d,contextMenu=Nothing,contextTarget=Nothing}
+adoptHelpSearchForm :: SidebarHost -> HelpSearchLocation -> Form.PreparedForm SidebarContext SidebarReply -> Desktop -> IO Desktop
+adoptHelpSearchForm host@(SidebarHost _ ref _ _ _ _) location prepared d
+  | not (helpSearchCurrent location d)=do
+      Form.retireForm (Form.formReference prepared)
+      pure d {status="Documentation search expired."}
+  | otherwise=do
+      opened<-adoptForm host True prepared d
+      let reference=Form.formReference prepared
+      if formDialog reference opened then do
+        modifyIORef' ref (\state->state {inputHelpSearch=Just location})
+        pure opened
+      else Form.retireForm reference >> pure opened {status="Documentation search expired."}
+
 -- | Popup presentation shares the single installed form and action worker.
 -- Only finite-choice metadata may be projected; the fixed hub/configuration and
 -- small window/view/geometry receipt govern every adoption and submission.
@@ -1077,7 +1118,7 @@ adoptPopupForm (SidebarHost _ ref _ _ _ _) hub target prepared d=do
     then Form.admitForm False prepared else pure False
   if not accepted then Form.retireForm (Form.formReference prepared) >> pure d {status="Conversation choices expired; invoke them again."} else do
     mapM_ (Form.retireForm . Form.formReference) (inputForm state)
-    modifyIORef' ref (\current->current {inputForm=Just prepared,inputPopup=Just (hub,target)})
+    modifyIORef' ref (\current->current {inputForm=Just prepared,inputPopup=Just (hub,target),inputHelpSearch=Nothing})
     pure (installChoicePopup target prepared 0 d)
 
 installChoicePopup :: ChoicePopupTarget -> Form.PreparedForm c r -> Int -> Desktop -> Desktop
@@ -1134,15 +1175,18 @@ tickForm (SidebarHost _ ref _ _ _ _) d=do
       owned<-case inputPopup state of
         Nothing->pure (formDialog (Form.formReference prepared) d || submitted)
         Just owner->popupCurrent submitted prepared owner d
-      if live && owned then pure d else do
+      let helpCurrent=maybe True (`helpSearchCurrent` d) (inputHelpSearch state)
+      if live && owned && helpCurrent then pure d else do
         Form.retireForm (Form.formReference prepared)
-        modifyIORef' ref (\next->next {inputForm=Nothing,inputPopup=Nothing})
+        modifyIORef' ref (\next->next {inputForm=Nothing,inputPopup=Nothing,inputHelpSearch=Nothing})
         let popupOwned=case contextKind d of
               FormChoicesContext reference _ _->reference==Form.formReference prepared
               SubmittedChoicesContext reference _->reference==Form.formReference prepared
               _->False
         pure (if popupOwned then d {contextMenu=Nothing,contextKind=SourceContext,contextTarget=Nothing,status="Conversation choices expired."}
-              else if formDialog (Form.formReference prepared) d then d {dialog=Nothing,status="Input form expired."} else d)
+              else if formDialog (Form.formReference prepared) d then d {dialog=Nothing,
+                status=if helpCurrent then "Input form expired." else "Documentation search expired."}
+              else d)
 -- Resolve indices only through the exact installed form; labels grant no action.
 submitChoiceForm :: SidebarHost -> Form.FormRef -> Integer -> Int -> Menu.MenuOrigin -> Desktop -> IO Desktop
 submitChoiceForm host@(SidebarHost _ ref _ _ _ _) reference version selected origin d=do
@@ -1165,7 +1209,9 @@ submitForm host@(SidebarHost _ ref _ _ _ _) reference value origin d=do
   state<-readIORef ref
   case inputForm state of
     Just prepared | origin==Menu.HumanMenu,Form.formReference prepared==reference,formDialog reference d->
-      startFormSubmission host prepared value (sidebarInvocationContext origin d) d
+      if maybe True (`helpSearchCurrent` d) (inputHelpSearch state)
+        then startFormSubmission host prepared value (sidebarInvocationContext origin d) d
+        else tickForm host d
     _->pure d {status="Input form expired."}
 
 startFormSubmission :: SidebarHost -> Form.PreparedForm SidebarContext SidebarReply -> Form.FormValue -> SidebarContext -> Desktop -> IO Desktop
@@ -1182,7 +1228,7 @@ startFormSubmission (SidebarHost _ ref _ _ _ _) prepared value captured d=mask $
       let reference=Form.formReference prepared
       if not accepted then pure d {status="Input form expired."} else do
         worker<-async (restore (Form.invokeFormAction prepared captured value >>= traverse forceFormReply)) `onException` Form.retireForm reference
-        modifyIORef' ref (\next->next {actionJob=Just (FormJob reference worker False)})
+        modifyIORef' ref (\next->next {actionJob=Just (FormJob reference (inputHelpSearch state) worker False)})
         pure d {dialog=Nothing,status="Submitting input form..."}
 -- Fixed agent/file rename replies require their owning checked adoption routes.
 -- Other typed form handlers require their own checked host result route.
@@ -1238,8 +1284,8 @@ acceptedFormRequest ConfigureAgent{}=True
 acceptedFormRequest ConfigureCompletion{}=True
 acceptedFormRequest _=False
 finishFormJob :: SidebarHost -> (Desktop -> [Effect] -> IO (Bool,Desktop)) -> Desktop -> Form.FormRef
-  -> Async (Either CommandError SidebarReply) -> Bool -> IO Desktop
-finishFormJob host@(SidebarHost _ ref _ cancellation _ _) core d reference worker cancelled=do
+  -> Maybe HelpSearchLocation -> Async (Either CommandError SidebarReply) -> Bool -> IO Desktop
+finishFormJob host@(SidebarHost _ ref _ cancellation _ _) core d reference location worker cancelled=do
   state<-readIORef ref
   live<-case inputForm state of
     Just prepared | Form.formReference prepared==reference->Form.submissionCurrent prepared
@@ -1248,7 +1294,8 @@ finishFormJob host@(SidebarHost _ ref _ cancellation _ _) core d reference worke
     (Just prepared,Just owner)->popupCurrent True prepared owner d
     (_,Nothing)->pure True
     _->pure False
-  let current=live && surface && not cancelled && dialog d==Nothing
+  let helpCurrent=maybe True (`helpSearchCurrent` d) location
+      current=live && surface && helpCurrent && not cancelled && dialog d==Nothing
       adopted=case inputPopup state of
         Just _->d {contextKind=SourceContext,contextTarget=Nothing}
         Nothing->d
@@ -1257,7 +1304,7 @@ finishFormJob host@(SidebarHost _ ref _ cancellation _ _) core d reference worke
     Nothing | not current && not cancelled->do
       Form.retireForm reference
       queued<-atomically $ do full<-isFullTBQueue cancellation; if full then pure False else writeTBQueue cancellation (Cancellation worker) >> pure True
-      modifyIORef' ref (\s->s {actionJob=Just (FormJob reference worker queued)})
+      modifyIORef' ref (\s->s {actionJob=Just (FormJob reference location worker queued)})
       pure d
     Nothing->pure d
     Just result->do
@@ -1268,13 +1315,9 @@ finishFormJob host@(SidebarHost _ ref _ cancellation _ _) core d reference worke
         Right (Right (SidebarForm prepared)) | consumed,Nothing<-inputPopup state->adoptForm host True prepared d
         Right (Right (SidebarAgent request)) | consumed,acceptedFormRequest request->snd <$> core adopted [AgentSidebarAction request]
         Right (Right (SidebarSession request@SessionDeleted{})) | consumed->snd <$> core d [SessionSidebarAction request]
-        Right (Right (SidebarHelpSearch attachment window origin prepared)) | consumed->
-          if attachment/=sessionAttachment d || window/=(windowId <$> activeWindow d) ||
-             not (maybe True (linkOriginCurrent d) origin)
-            then pure d {status="Documentation search expired."}
-            else do
-              let (opened,_)=maybe (applyLink prepared d) (\link->applyEditorLink link prepared d) origin
-              pure opened {status="Documentation search results."}
+        Right (Right (SidebarHelpSearch prepared)) | consumed,Just (HelpSearchLocation _ _ _ origin)<-location->do
+          let (opened,_)=maybe (applyLink prepared d) (\link->applyEditorLink link prepared d) origin
+          pure opened {status="Documentation search results."}
         Right (Right (SidebarConversation request)) | consumed->snd <$> core d [ConversationSessionAction request]
         Right (Right (SidebarWarden settingsRef mode)) | consumed->do
           selected<-chooseWardenMode settingsRef mode
@@ -1300,7 +1343,7 @@ finishFormJob host@(SidebarHost _ ref _ cancellation _ _) core d reference worke
               Right renamed->let (old,new)=Rename.renamePaths prepared in
                 refreshRenamedPath host old new renamed {status="File renamed."}
         Right (Left err) | consumed->pure d {status="Input form submission failed: "<>T.pack (show err)}
-        _->pure d {status=if not consumed then "Input form expired." else "Input form submission failed."}
+        _->pure d {status=if not helpCurrent then "Documentation search expired." else if not consumed then "Input form expired." else "Input form submission failed."}
 
 -- A frame close retains one binding per draft. Scope/registration retirement
 -- drops the binding and preserves unsent input as an ordinary private document,

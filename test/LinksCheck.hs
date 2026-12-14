@@ -15,7 +15,7 @@ import qualified Data.ByteString.Base64 as B64
 import qualified Data.Text.Encoding as TE
 import SourceWindowFixture (sourceFixtureBuffer)
 import Control.Exception (bracket)
-import Control.Monad (unless,forM_)
+import Control.Monad (unless,forM,forM_)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
 import qualified Data.ByteString as BS
@@ -24,6 +24,7 @@ import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Graphics.Vty as V
 import System.Directory
+import System.Environment (lookupEnv,setEnv,unsetEnv)
 import System.FilePath
 import System.IO
 import Hide.Buffer
@@ -34,7 +35,7 @@ import Hide.GuestAccess
 import Hide.Links
 import Hide.Model
 import qualified Hide.Protocol as Protocol
-import Hide.Syntax (linkSpans,styledContents)
+import Hide.Syntax (Style(LinkStyle,Literal,Plain),linkSpans,styledContents,styledText)
 
 checks :: IO ()
 checks=bracket temporary removePathForcibly $ \root->do
@@ -53,6 +54,52 @@ checks=bracket temporary removePathForcibly $ \root->do
   check "relative doc and anchor navigation" (documentMarkdownPath (doc installation)==Just (root </> "docs" </> "install.md") && maybe False ((>0).scrollRow) (activeWindow installation))
   (home,_)<-followLink True installation (documentMarkdownPath (doc installation)) "../README.md"
   check "nested link resolves against current document" (documentMarkdownPath (doc home)==Just (root </> "README.md"))
+  bracket (lookupEnv "hide_datadir" <* setEnv "hide_datadir" root)
+    (maybe (unsetEnv "hide_datadir") (setEnv "hide_datadir")) $ \_->do
+      let guide="docs/hits.md"
+          longPrefix="This introduction deliberately wraps across a tiny viewport before "
+          raw=["Preamble.","","Headingless match.","","# Repeated","","A repeated match.","",
+            "A middle paragraph.","","A repeated match.","",longPrefix++"the narrow target."]
+          hits=[helpSearchTarget guide 3 0 Nothing,
+            helpSearchTarget guide 7 0 (Just (5,"Repeated")),
+            helpSearchTarget guide 11 0 (Just (5,"Repeated")),
+            helpSearchTarget guide 13 (length longPrefix) (Just (5,"Repeated"))]
+          query=concat [styledText (LinkStyle target Literal) ("hits.md:"<>T.pack (show line))<>
+            styledText Plain "\n\n" | (line,target)<-zip ([3,7,11,13]::[Int]) hits]
+          narrow=(initialDesktop (24,12)) {defaultDirectory=Just root}
+          row state=scrollRow <$> activeWindow state
+          topText state=case row state of
+            Just first->T.unwords [bufferLineAt (documentBuffer (doc state)) n | n<-[first,first+1]]
+            Nothing->""
+      writeFile (root </> guide) (unlines raw)
+      preparedHits<-prepareHelpSearchResults 20 root query
+      let (results,_)=applyLink preparedHits narrow
+          (selected,_)=handleEvent (V.EvKey (V.KChar '\t') []) results
+      matches<-forM hits $ \target->fst <$> followLink True narrow (documentMarkdownPath (doc results)) target
+      case matches of
+        [headingless,firstHit,secondHit,wrapped]->do
+          check "headingless Help search skips the opening paragraph"
+            (maybe False (>0) (row headingless) && "Headingless match." `T.isInfixOf` topText headingless)
+          check "two hits under one heading reach distinct matching rows"
+            (row firstHit<row secondHit && all (T.isInfixOf "A repeated match." . topText) [firstHit,secondHit])
+          check "narrow Help search jumps to the wrapped match, not the start of its paragraph"
+            (row secondHit<row wrapped && "the narrow target." `T.isInfixOf` topText wrapped)
+        _->error "Expected four Help search hits"
+      case snd (handleEvent (V.EvKey V.KEnter []) selected) of
+        [FollowLink origin target]->do
+          (hit,_)<-followEditorLink True selected origin target
+          let (back,_)=runCommand HelpBack hit
+          check "Help search Back restores the selected hit"
+            ((selection <$> activeWindow back)==(selection <$> activeWindow selected))
+        _->error "Expected the selected Help search link"
+      let refused origin target=do
+            (state,reply)<-followLink True narrow origin target
+            pure (reply==Nothing && activeDocument state==Nothing)
+      refusedOrdinary<-refused (Just (root </> "README.md")) (helpSearchTarget guide 3 0 Nothing)
+      refusedTraversal<-refused (documentMarkdownPath (doc results)) "hide-doc:docs/%2e%2e/README.md#L1:0"
+      refusedExternal<-refused (documentMarkdownPath (doc results)) "https://example.test/"
+      check "synthetic Help targets are confined to search results and the bundled corpus"
+        (refusedOrdinary && refusedTraversal && refusedExternal)
   let a=case documentLinks (doc help) of (start,_,_):_->start; []->error "missing link"
       (row,col)=bufferLineColumn (documentBuffer (doc help)) a
       w=maybe (error "window") id (activeWindow help)

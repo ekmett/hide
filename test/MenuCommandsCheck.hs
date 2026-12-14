@@ -24,7 +24,7 @@ import Hide.Commands (configuredBindings, contributedBindingCommands)
 import qualified Hide.Bindings as Bindings
 import qualified Data.Map.Strict as M
 import qualified Hide.App as App
-import Hide.Buffer (bufferLineAt,contents)
+import Hide.Buffer (bufferLineAt,contents,newBuffer)
 import Hide.DocumentationHost
 import Hide.Accessibility (SemanticAudience(..),sourceSemantics)
 import System.FilePath ((</>))
@@ -86,10 +86,45 @@ helpSearchChecks=bracket temporary removePathForcibly $ \directory->
             check label condition=unless condition (error label)
             position state=(\w->(selection w,scrollRow w,scrollColumn w)) <$> activeWindow state
             isResult state=maybe False documentPrivate (activeDocument state)
+            expired state=status state=="Documentation search expired."
+            reattach state=state {sessionAttachment=sessionAttachment state+1}
+            openSearch label state=do
+              (_,pending)<-menuEffects host core state [InvokeMenu reference Plugin.HumanMenu Nothing]
+              await label ((/=Nothing) . dialog) pending
         (_,denied)<-menuEffects host core initial [InvokeMenu reference Plugin.AgentMenu Nothing]
         check "guest cannot open the documentation search form" (dialog denied==Nothing)
-        (_,pending)<-menuEffects host core initial [InvokeMenu reference Plugin.HumanMenu Nothing]
-        form<-await "Documentation search form did not open" ((/=Nothing) . dialog) pending
+        (_,attachmentPending)<-menuEffects host core initial [InvokeMenu reference Plugin.HumanMenu Nothing]
+        expiredAttachment<-await "Help search opening survived attachment replacement" expired (reattach attachmentPending)
+        check "pending Help search cannot install its form on another attachment" (dialog expiredAttachment==Nothing)
+        (_,windowPending)<-menuEffects host core initial [InvokeMenu reference Plugin.HumanMenu Nothing]
+        let replacedWindow=addDocument Nothing (newBuffer "other window") windowPending
+        expiredWindow<-await "Help search opening survived a window change" expired replacedWindow
+        check "pending Help search cannot install its form on another window" (dialog expiredWindow==Nothing)
+
+        visible<-openSearch "Help search form did not open before attachment replacement" initial
+        let typedVisible=fst (applyInput (Protocol.Paste query) visible)
+        closed<-tick (reattach typedVisible)
+        check "attachment replacement retires only the old visible Help form" (expired closed && dialog closed==Nothing)
+        replacing<-openSearch "Help search form did not open before replacing the dialog" initial
+        let otherDialog=Dialog "Another dialog" Information [] 0 ["OK"] []
+        keptDialog<-tick ((reattach replacing) {dialog=Just otherDialog})
+        check "retiring a stale Help form leaves an unrelated modal intact" (dialog keptDialog==Just otherDialog)
+        beforeSubmit<-openSearch "Help search form did not reopen" initial
+        let typedBeforeSubmit=fst (applyInput (Protocol.Paste query) beforeSubmit)
+            (staleSubmit,staleRequest)=handleEvent enter (reattach typedBeforeSubmit)
+        (_,refused)<-core staleSubmit staleRequest
+        check "stale Help form is rejected before a worker starts" (expired refused && dialog refused==Nothing)
+
+        let source=addDocument Nothing (newBuffer "ordinary source") initial
+        sourceForm<-openSearch "Help search from an ordinary source did not open" source
+        let (sourceSubmit,sourceRequest)=handleEvent enter (fst (applyInput (Protocol.Paste query) sourceForm))
+        (_,sourceRunning)<-core sourceSubmit sourceRequest
+        let messagesFocused=sourceRunning {problemsFocused=True}
+        rejectedResult<-await "Help search result took focus from Messages" expired messagesFocused
+        check "Help search on the same window does not take over a different focus owner"
+          (problemsFocused rejectedResult && not (isResult rejectedResult) && dialog rejectedResult==Nothing)
+
+        form<-openSearch "Documentation search form did not open" initial
         check "documentation search query is private" (not (guestKeyboardAllowed form))
         let typed=fst (applyInput (Protocol.Paste query) form)
             (submitted,request)=handleEvent enter typed
@@ -99,12 +134,12 @@ helpSearchChecks=bracket temporary removePathForcibly $ \directory->
             excerpts=[sourceSemantics GuestSemantics results,sourceSemantics OwnerSemantics results {streamerMode=True}]
         check "help search links only to the bundled corpus and renders snippets inertly"
           (query `T.isInfixOf` contents (documentBuffer result) &&
-            map (\(_,_,target)->target) (documentLinks result)==["hide-doc:docs/start.md#chapter"] &&
+            map (\(_,_,target)->target) (documentLinks result)==["hide-doc:docs/start.md#L3:0:1:chapter"] &&
             all (==object ["present" .= False,"readOnly" .= True]) excerpts)
         let selected=fst (handleEvent tab results)
         case snd (handleEvent enter selected) of
           [FollowLink origin target]->do
-            forM_ ["hide-doc:outside.md","hide-doc:docs/%2e%2e/outside.md","hide-doc:https://example.test/"] $ \outside->do
+            forM_ ["hide-doc:outside.md#L1:0","hide-doc:docs/%2e%2e/outside.md#L1:0","hide-doc:https://example.test/#L1:0"] $ \outside->do
               (refused,packet)<-followEditorLink True selected origin outside
               check "Help result targets cannot leave the bundled corpus"
                 (packet==Nothing && isResult refused && position refused==position selected)

@@ -29,7 +29,7 @@ import Data.IORef
 import Data.List (find, sortOn)
 import qualified Data.Text as T
 import qualified Data.Map.Strict as M
-import Hide.Buffer (BufferContent, bufferContent, contentLength, contentLineAt, contentLineOffset, contentLineCount, contentByteMode, prepareBuffer, Selection(..),DirtySnapshot,captureDirty,snapshotDirty)
+import Hide.Buffer (BufferContent, bufferContent, columnOffset, contentLength, contentLineAt, contentLineOffset, contentLineCount, contentByteMode, prepareBuffer, Selection(..),DirtySnapshot,captureDirty,snapshotDirty)
 import Hide.GuestAccess (protectedPath,protectedFilePath,protectedBuffer)
 import Hide.Files (FileState(..),loadFile)
 import Hide.Plugin.BufferHost (ContentVersion,captureVersion,versionCurrent)
@@ -48,7 +48,7 @@ import qualified Hide.Plugin.EditorHost as Editor
 import qualified Hide.Plugin.Form as Form
 import Hide.Syntax (Style(LinkStyle,Literal,Plain),styledText)
 import qualified Hide.Syntax as Syntax
-import Hide.SidebarCommands (SidebarHost,SidebarContext(..),SidebarReply(..),sidebarInvocationContext,adoptForm,adoptPopupForm)
+import Hide.SidebarCommands (SidebarHost,SidebarContext(..),SidebarReply(..),sidebarInvocationContext,adoptForm,adoptPopupForm,adoptHelpSearchForm)
 import Hide.Conversation (ConversationState,captureConversationSession,captureConversationOperation,captureConversationChoices,captureConversationAdvice,adoptConversationAdvice,conversationAgents)
 import qualified Hide.AgentHub as AgentHub
 import qualified Hide.AgentRuntime as AgentRuntime
@@ -146,12 +146,11 @@ withHelpSearchMenu docs host sidebar use=withRegistry $ \registry->do
       case result of
         Left err->pure (Left err)
         Right (root,value)->do
-          prepared<-prepareHelpSearch (sidebarColumns captured) root value
-          let (window,origin)=sidebarHelpLocation captured
-          pure (SidebarHelpSearch (sidebarAttachment captured) window origin <$> prepared)) >>= required
+          prepared<-prepareHelpSearch (sidebarColumns captured) (T.strip query) root value
+          pure (SidebarHelpSearch <$> prepared)) >>= required
   open<-registerCommand registry (CommandDef "hide.help.search" "Search documentation…" hidden hidden $ \captured ()->
     if sidebarOrigin captured/=Plugin.HumanMenu then pure (Left (CommandRejected "Documentation search requires the human.")) else
-      fmap SidebarForm <$> Form.prepareForm Form.PrivateForm
+      fmap (SidebarHelpSearchForm (sidebarHelpLocation captured)) <$> Form.prepareForm Form.PrivateForm
         (Form.InputFormSpec "Search documentation" "Search text" "" "Search")
         (Form.formAction registry search ((,) captured) (\_ reply->pure reply))) >>= required
   let publisher=menuSidebarCapabilities host sidebar
@@ -163,8 +162,8 @@ withHelpSearchMenu docs host sidebar use=withRegistry $ \registry->do
     required :: Show e => Either e a -> IO a
     required=either (ioError . userError . show) pure
 
-prepareHelpSearch :: Int -> FilePath -> Value -> IO (Either CommandError LinkResult)
-prepareHelpSearch columns root value=case parseEither parseResults value of
+prepareHelpSearch :: Int -> T.Text -> FilePath -> Value -> IO (Either CommandError LinkResult)
+prepareHelpSearch columns query root value=case parseEither parseResults value of
   Left _->pure (Left (CommandRejected "Could not read documentation search results."))
   Right (entries,more)->do
     let styled=styledText (Syntax.Heading 1) "Documentation search\n\n"<>
@@ -181,16 +180,25 @@ prepareHelpSearch columns root value=case parseEither parseResults value of
       relative<-o .: "path"
       line<-o .: "line" :: Parser Int
       text<-o .: "text"
-      heading<-o .:? "heading" >>= traverse (withObject "documentation heading" (.: "title"))
+      heading<-o .:? "heading" >>= traverse (withObject "documentation heading" (\h->(,) <$> h .: "line" <*> h .: "title"))
       case readArguments "editor" relative 1 1 of
         Left _->fail "Invalid documentation result path"
         Right _->do
-          let file=T.pack (takeFileName relative)
-              label=clean (max 12 columns) (maybe file (\title->file<>" · "<>title) heading)
-              target=helpSearchTarget relative heading
+          let suffix=":"<>T.pack (show line)
+              label=clean (max 1 (columns-T.length suffix)) (T.pack (takeFileName relative))<>suffix
+              (before,match)=T.breakOn (T.toCaseFold query) (T.toCaseFold text)
+              column=if T.null match then 0 else sourceColumn (T.length before) text
+              target=helpSearchTarget relative line column heading
           pure (styledText (LinkStyle target Literal) label<>
-            styledText Plain ("\n"<>clean columns ("Line "<>T.pack (show line)<>"  "<>T.strip text)<>"\n\n"))
-    clean limit=T.copy . T.map (\c->if isControl c then ' ' else c) . T.take limit
+            styledText Plain ("\n"<>clean columns (T.strip (T.drop column text))<>"\n\n"))
+    clean limit text=
+      let visible=T.map (\c->if isControl c then ' ' else c) (T.take limit text)
+      in T.copy (T.take (columnOffset visible limit) visible)
+    sourceColumn remaining text
+      | remaining>0, Just (c,rest)<-T.uncons text,
+        let width=T.length (T.toCaseFold (T.singleton c)), remaining>=width=
+          1+sourceColumn (remaining-width) rest
+      | otherwise=0
 
 menuContributions :: MenuHost -> Plugin.Menus MenuContext MenuReply
 menuContributions (MenuHost menus _ _ _ _ _ _)=menus
@@ -452,11 +460,18 @@ tickMenus host@(MenuHost menus _ sourceRefs _ ref closed conversation) core orig
               current=dialog d==Nothing && (not exactRow || reference `elem` windowRowMenuRefsFor target d) && (exactRow || columns d==invocationColumns context) &&
                 any ((==reference) . Plugin.menuReference) (contributedMenus d) &&
                 maybe True (\captured->contextTargetCurrent d {contextTarget=Just captured}) target
-          if not live || not current then pure d {status="Menu result expired; invoke it again."} else case result of
+          if not live || not current then case result of
+            Right (Right (PreparedSidebar _ (SidebarHelpSearchForm _ prepared)))->do
+              Form.retireForm (Form.formReference prepared)
+              pure d {status="Documentation search expired."}
+            _->pure d {status="Menu result expired; invoke it again."}
+          else case result of
             Left err->pure d {status="Menu action failed: "<>T.pack (displayException err)}
             Right (Left err)->pure d {status="Menu action failed: "<>T.pack (show err)}
             Right (Right (PreparedSidebar sidebar (SidebarPopupForm prepared))) | invocationOrigin context==Plugin.HumanMenu,Just popupTarget<-invocationPopup context,Just runtime<-conversation->
               adoptPopupForm sidebar (AgentRuntime.agentHub (conversationAgents runtime)) popupTarget prepared d
+            Right (Right (PreparedSidebar sidebar (SidebarHelpSearchForm location prepared))) | invocationOrigin context==Plugin.HumanMenu->
+              adoptHelpSearchForm sidebar location prepared d
             Right (Right (PreparedSidebar sidebar (SidebarForm prepared))) | invocationOrigin context==Plugin.HumanMenu->adoptForm sidebar True prepared d
             Right (Right (PreparedSidebar _ (SidebarConversation request))) | invocationOrigin context==Plugin.HumanMenu->snd <$> core d [ConversationSessionAction request]
             Right (Right (PreparedSidebar _ (SidebarWardenAdvice captured advice prepared))) | invocationOrigin context==Plugin.HumanMenu,Just runtime<-conversation->
