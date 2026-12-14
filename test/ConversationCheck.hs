@@ -1110,14 +1110,38 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
       target<-captureConversationSession runtime cancelled >>= either (error . T.unpack) pure
       replacement<-action runtime [ConversationSessionAction (Session.NewConversation (Session.conversationReceipt target))] cancelled
       check "explicit replacement revokes the outgoing bearer before startup completes" . (==Nothing) =<< resolveAgentAccess access liveToken
-      _<-await runtime "replacement completes with the same session key" (\d->do
+      replaced<-await runtime "replacement completes with the same session key" (\d->do
         issued<-readIORef grants
         pure (length issued==3 && not (agentReplying d))) replacement
-      [_,_,(_,freshToken)]<-readIORef grants
+      [_,_,(freshOwner,freshToken)]<-readIORef grants
       AR.publishProviderEvent agents oldOwner ProviderAgent.ProviderClosed
       AR.publishProviderEvent agents liveOwner ProviderAgent.ProviderClosed
       check "late close of an older acquisition preserves the new bearer" . (==Just primary) =<< resolveAgentAccess access freshToken
       check "replacement preserves independent access to the stable agent" . (==Just primary) =<< resolveAgentAccess access independent
+
+      let profileDraft=edit "keep my draft after disconnect" replaced
+          savedLaunch=Provider.ProviderLaunch "saved-after-disconnect" ["--fixture"] []
+          waitForDisk=do
+            catalogue<-decodeStrict' <$> BS.readFile (config </> "agents.json")
+            if (catalogue >>= field "selected")==Just ("Saved"::T.Text) then pure ()
+              else threadDelay 1000 >> waitForDisk
+      profile<-captureConversationOperation runtime profileDraft >>= either (error . T.unpack) pure
+      preparingSave<-action runtime [ConversationSessionAction (Session.ConfigureConversation
+        (Session.operationReceipt profile) (Session.SaveProvider "Saved" savedLaunch))] profileDraft
+      queuedSave<-submit runtime QuerySubmit preparingSave
+      check "query remains pending behind profile preparation" (agentQueued queuedSave==1)
+      _<-timeout 5000000 waitForDisk >>= maybe (error "Profile write did not reach disk before disconnect") pure
+      -- Provider events drain before the worker result is polled, even if the write finished.
+      AR.publishProviderEvent agents freshOwner ProviderAgent.ProviderClosed
+      disconnectedSave<-await runtime "persisted profile is adopted after provider disconnect"
+        (pure . (=="Agent configuration saved.") . status) queuedSave
+      afterSave<-captureConversationOperation runtime disconnectedSave >>= either (error . T.unpack) pure
+      draftKept<-sameDraftRoot profileDraft disconnectedSave
+      check "visible catalogue retains the committed profile and unchanged draft"
+        (Session.operationProviderName afterSave==Just "Saved" && Session.operationProvider afterSave==savedLaunch &&
+          Session.operationProviderNames afterSave==["Alternate","Default","Saved"] && draftKept && agentQueued disconnectedSave==0)
+      check "profile adoption after disconnect does not start a provider" .
+        (==["default-fixture","alternate-fixture","alternate-fixture"]) =<< readIORef launches
 
     withConversationAt Nothing (Just AgentTranscript.presentConversation)
       (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do

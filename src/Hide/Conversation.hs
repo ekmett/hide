@@ -128,12 +128,14 @@ data SessionAttempt = SessionAttempt
   , attemptProviderClosed :: !(IORef Bool)
   }
 
+data HumanPreparation = SavingLaunch | PreparingContext !ConversationSessionReceipt
+
 data PromptPreparation
   = StartingClient !(Maybe SessionAttempt) !(Async (Either Text (FilePath,AH.AgentDriver)))
   | ContextPrompt !Bool !Text !(Maybe AR.PrimaryControl) !(Async (Either Text ([Text],Value)))
   | SendingPrompt !ProviderTurnId !ProviderSubmission !Text !Value !(Maybe AR.PrimaryControl) !(Async (Either Text ProviderTurn))
   | SteeringPrompt !ProviderSubmission !Text !Value !AR.PrimaryControl !(Async (Either Text ()))
-  | PreparingHuman !ConversationSessionReceipt !(Async (Either Text HumanResult))
+  | PreparingHuman !HumanPreparation !(Async (Either Text HumanResult))
   | Configuring !AR.PrimaryControl !(Async (Either Text AH.Capabilities))
 preparationCancel :: PromptPreparation -> IO ()
 preparationCancel (StartingClient _ worker)=do
@@ -649,12 +651,13 @@ applyConversationOperation runtime@(ConversationState directory ref _ _) request
     Session.ConfigureConversation{} | primaryBusy s->pure d {status="Cancel the current reply before changing agent configuration."}
     _ | not (isNothing (promptPreparation s))->pure d {status="Wait for the current preparation before changing conversation options."}
       | ConversationOperationReceipt _ _ _ _ root _ _ _ _<-receipt->do
-          -- This owner check admits the exact captured filesystem operation.
-          -- The single preparation slot prevents another options operation from
-          -- replacing it. Provider adoption follows this owner; only context
-          -- presentation also follows the original focus.
+          -- A launch save owns the catalogue independently of the connection.
+          -- Context preparation still follows the captured view and provider.
+          let preparation=case request of
+                Session.ConfigureConversation{}->SavingLaunch
+                _->PreparingContext receipt
           worker<-async (prepareHuman directory root request)
-          modifyIORef' ref (\state->state {promptPreparation=Just (PreparingHuman receipt worker)})
+          modifyIORef' ref (\state->state {promptPreparation=Just (PreparingHuman preparation worker)})
           pure d {status="Preparing conversation options…"}
       | otherwise->pure d
 
@@ -1006,13 +1009,14 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
             modifyIORef' ref (\state->appendPrimary [PrimaryMessage UserSpeaker (composerMarkdown text)] state {deliveredContext=Just context})
             case control of AR.SteerPrimary _ _ _ _ _ reply->void (tryPutMVar reply (Right ())); _->pure ()
             pure d {status="Follow-up added to the active turn."}
-    Just (PreparingHuman receipt worker)->poll worker >>= \ready->case ready of
+    Just (PreparingHuman preparation worker)->poll worker >>= \ready->case ready of
       Nothing->pure d
       Just outcome->do
         modifyIORef' ref (\state->state {promptPreparation=Nothing})
         latest<-readIORef ref
-        ownerCurrent<-operationOwnerCurrent receipt latest
-        presentationCurrent<-operationCurrent receipt latest d
+        (ownerCurrent,presentationCurrent)<-case preparation of
+          SavingLaunch->pure (not (questionsClosed latest),True)
+          PreparingContext receipt->(,) <$> operationOwnerCurrent receipt latest <*> operationCurrent receipt latest d
         if not ownerCurrent then pure d {status="Conversation options were prepared; provider ownership changed before adoption."} else case either (Left . T.pack . show) id outcome of
           Left err->pure d {status=err}
           Right (HumanContext _ _) | not presentationCurrent->pure d {status="Agent context file prepared; the current view was kept."}
@@ -1542,12 +1546,15 @@ retireRequests ref = mask $ \restore -> do
   -- Invocation is not query admission. Retire all primary intents still waiting
   -- in this queue, even if their command already began or no worker exists yet.
   mapM_ (void . Editor.abortEditorSubmission) queuedPrimary
-  let captures=fileCaptures s
-      workers=map captureCancel captures++map cancel (maybe [] pure (terminalPoll s))++map preparationCancel (maybe [] pure (promptPreparation s))++
+  let (launchSave,providerPreparation)=case promptPreparation s of
+        job@(Just (PreparingHuman SavingLaunch _))->(job,Nothing)
+        job->(Nothing,job)
+      captures=fileCaptures s
+      workers=map captureCancel captures++map cancel (maybe [] pure (terminalPoll s))++map preparationCancel (maybe [] pure providerPreparation)++
         [cancel worker | Just (_,worker)<-[activeInput]]
   if null workers then writeIORef ref retired >> pure retired else do
     reaper<-async (restore (sequence_ workers))
-    let next=retired {fileCaptures=[],terminalPoll=Nothing,promptPreparation=Nothing,agentControls=M.delete "" (agentControls s),
+    let next=retired {fileCaptures=[],terminalPoll=Nothing,promptPreparation=launchSave,agentControls=M.delete "" (agentControls s),
           retiringRequests=retiringRequests s++[(length workers,reaper)]}
     writeIORef ref next
     pure next
