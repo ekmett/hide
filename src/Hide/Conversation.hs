@@ -146,7 +146,7 @@ data PromptPreparation
   | SendingPrompt !ProviderTurnId !ProviderSubmission !Text !Value !(Maybe AR.PrimaryControl) !(Async (Either Text ProviderTurn))
   | SteeringPrompt !ProviderSubmission !Text !Value !AR.PrimaryControl !(Async (Either Text ()))
   | PreparingHuman !HumanPreparation !(Async (Either Text HumanResult))
-  | Configuring !AR.PrimaryControl !(Async (Either Text AH.Capabilities))
+  | Configuring !AR.PrimaryControl !(Async ())
 preparationCancel :: PromptPreparation -> IO ()
 preparationCancel (StartingClient _ _ _ worker)=do
   cancel worker
@@ -1182,18 +1182,14 @@ pollPromptPreparation runtime@(ConversationState _ ref _ agents) d=do
           retiringRequests=retiringRequests state++reaper})
         pure (cancelledConfiguration d)
       else case ready of
-        Nothing->pure d
-        Just result->do
+        Just (Left _)->do
+          -- A worker that could not publish a receipt must release the
+          -- control, without adopting or inventing a provider snapshot.
+          let err="Configuration interrupted."
+          AR.rejectPrimaryControl err control
           modifyIORef' ref (\state->state {promptPreparation=Nothing})
-          let outcome=either (const (Left "Configuration interrupted.")) id result
-          accepted<-case control of
-            AR.ConfigurePrimary _ _ _ reply->tryPutMVar reply outcome
-            _->pure False
-          if not accepted then pure (cancelledConfiguration d) else case outcome of
-            Left err->pure d {status=err}
-            Right caps->do
-              modifyIORef' ref (\state->state {agentCapabilities=caps})
-              pure d {agentSettings=publicAgentSettings caps,contextMenu=Nothing,status="Conversation settings updated."}
+          pure d {status=err}
+        _->pure d
 
 cancelledConfiguration :: Desktop -> Desktop
 cancelledConfiguration d
@@ -2351,13 +2347,30 @@ drainConversationAgents runtime@(ConversationState _ ref _ agents) d=do
             else submitPrimaryPrompt runtime admitted (Just control) text (False,False,False) desktop
         AR.ConfigurePrimary _ _ settings _
           | not (busy state),null (retiringRequests state),Just driver<-connection state->mask_ $ do
-              worker<-async (AH.driverConfigure driver settings)
+              worker<-asyncWithUnmask $ \unmask->unmask
+                (AH.driverConfigure driver settings >>= AR.publishPrimaryConfiguration agents control)
               modifyIORef' ref (\s->s {promptPreparation=Just (Configuring control worker)})
               pure desktop {status="Updating conversation settings...",agentReplying=True}
         AR.SteerPrimary _ _ turn msg _ _
           | currentTurn state==Just turn,Prompting `elem` M.elems (pending state),not (steeringPending state)->
               beginPromptPreparation ref Nothing True (AH.messageText msg) (Just control) desktop
         _->AR.rejectPrimaryControl "The primary turn changed before control admission; draft kept." control >> pure desktop
+    apply desktop (AR.PrimaryConfigurationFinished control outcome)=do
+      state<-readIORef ref
+      case (promptPreparation state,control) of
+        (Just (Configuring pendingControl _),AR.ConfigurePrimary _ _ _ reply) | pendingControl==control->do
+          current<-AR.primaryControlCurrent agents control (connectionIdentity state) (session state)
+          if not current then pure desktop else do
+            accepted<-tryPutMVar reply outcome
+            if not accepted then pure desktop else do
+              modifyIORef' ref (\s->s {promptPreparation=Nothing})
+              case outcome of
+                Left err->pure desktop {status=err}
+                Right caps->do
+                  modifyIORef' ref (\s->s {agentCapabilities=caps})
+                  publishPrimaryEvent runtime (AH.ProviderCapabilities caps)
+                  pure desktop {agentSettings=publicAgentSettings caps,contextMenu=Nothing,status="Conversation settings updated."}
+        _->pure desktop
     apply desktop (AR.CancelPrimary target)=do
       s<-readIORef ref
       if primaryCancellation s==Just target then performPrimary runtime "cancel" [] desktop else pure desktop

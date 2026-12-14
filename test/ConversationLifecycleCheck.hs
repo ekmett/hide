@@ -2,12 +2,12 @@
 {-# LANGUAGE CPP, OverloadedStrings #-}
 -- | Resume sidecar, acquisition queue, and launch catalogue integration checks.
 module ConversationLifecycleCheck
-  ( resumePersistenceChecks, disconnectedQueueChecks, launchCatalogueChecks, namedLaunchChecks, configurationCancellationChecks
+  ( resumePersistenceChecks, disconnectedQueueChecks, launchCatalogueChecks, namedLaunchChecks, configurationCancellationChecks, configurationOrderChecks
   ) where
 
 import AgentHubCheck (completedTurn,emptyTurnResult)
 import ConversationFixture
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (myThreadId,threadDelay,yield)
 import Control.Concurrent.Async (wait,withAsync)
 import Control.Concurrent.MVar (newEmptyMVar,putMVar,takeMVar,tryPutMVar,tryReadMVar)
 import qualified Control.Concurrent.STM as STM
@@ -22,6 +22,7 @@ import Data.Maybe (fromMaybe,isJust)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Graphics.Vty as V
+import GHC.Conc (ThreadStatus(..),threadStatus)
 import Hide.Accessibility (SemanticAudience(..),dialogSemantics)
 import Hide.AgentAccess (grantAgentAccess,resolveAgentAccess)
 import qualified Hide.AgentHub as AH
@@ -50,7 +51,13 @@ import System.Posix.Files (createNamedPipe)
 import System.Timeout (timeout)
 
 configurationCancellationChecks :: IO ()
-configurationCancellationChecks=bracket temporary removePathForcibly $ \root->
+configurationCancellationChecks=configurationChecks True
+
+configurationOrderChecks :: IO ()
+configurationOrderChecks=configurationChecks False
+
+configurationChecks :: Bool -> IO ()
+configurationChecks cancelControl=bracket temporary removePathForcibly $ \root->
   scoped "XDG_CONFIG_HOME" (Just (root </> "config")) $
   scoped "XDG_DATA_HOME" (Just (root </> "data")) $
   scoped "THC_EDIT_SESSION" Nothing $
@@ -59,43 +66,61 @@ configurationCancellationChecks=bracket temporary removePathForcibly $ \root->
     entered<-newEmptyMVar
     release<-newEmptyMVar
     ended<-newEmptyMVar
-    let caps model=AH.Capabilities False False False
+    let initialModel=if cancelControl then "old" else "requested"
+        caps model=AH.Capabilities False False False
           [AH.ConfigChoice "model" "model" model [("old","Old"),("requested","Requested"),("verified","Verified")]]
         acquire _ identity _ _ _ _ request emit=do
           let directory=AH.spawnDirectory (AH.startSpec request)
           putMVar owner (identity,directory,emit)
-          pure (Right (AH.AgentDriver directory "configuration" (caps "old")
-            (\_->(putMVar entered () >> takeMVar release >> pure (Right (caps "requested"))) `finally` putMVar ended ())
+          pure (Right (AH.AgentDriver directory "configuration" (caps initialModel)
+            (\_->(myThreadId >>= putMVar entered >> takeMVar release >> pure (Right (caps "requested"))) `finally` putMVar ended ())
             (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult)))
             (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))))
         await label action=timeout 5000000 action >>= maybe (error label) pure
         untilTick runtime predicate d=do
           next<-Conversation.tickConversation runtime d
           if predicate next then pure next else threadDelay 1000 >> untilTick runtime predicate next
+        waitForWorker worker=threadStatus worker >>= \workerStatus->case workerStatus of
+          ThreadFinished->pure ()
+          ThreadDied->error "configuration worker died"
+          _->yield >> waitForWorker worker
     withConversationAt (Just acquire) (Just AgentTranscript.presentConversation) (Just ConversationInput.primaryInput) Nothing consoles root $ \runtime->do
       let desktop=(initialDesktop (80,25)) {defaultDirectory=Just root}
       opening<-sessionMenuAction runtime AgentNew Nothing desktop
       opened<-await "configuration fixture provider didn't open" $
-        untilTick runtime ((==["old"]) . map settingCurrent . agentSettings) opening
+        untilTick runtime ((==[initialModel]) . map settingCurrent . agentSettings) opening
       (identity,directory,emit)<-await "configuration provider identity" (takeMVar owner)
       let agents=conversationAgents runtime
           cancelBeforePublication=AR.primaryCancellationAction agents directory (Just identity) "configuration" Nothing
           exercise d=withAsync (AH.configureAgent (AR.agentHub agents) (AR.primaryAgent agents) "model" "requested") $ \configure->do
             configuring<-await "configuration was not admitted" $
               untilTick runtime ((=="Updating conversation settings...") . status) d
-            await "configuration worker did not start" (takeMVar entered)
-            when finishFirst $ putMVar release () >> await "configuration worker did not finish" (takeMVar ended)
-            -- The idle cancellation action can resolve its control reply
-            -- independently of the editor's next tick.
-            cancelBeforePublication
-            result<-await "cancelled configuration reply did not settle" (wait configure)
-            check "cancelled configuration did not acknowledge success" (either (const True) (const False) result)
-            emit (ProviderAgent.ProviderCapabilities (caps "verified"))
-            retired<-await "editor did not drop the cancelled configuration" $
-              untilTick runtime (not . agentReplying) configuring
-            unless finishFirst (await "editor did not cancel the configuration worker" (takeMVar ended))
-            check "verified settings survive cancelled configuration adoption"
-              (map settingCurrent (agentSettings retired)==["verified"] && status retired=="Conversation settings cancelled.")
+            worker<-await "configuration worker did not start" (takeMVar entered)
+            let notify=emit (ProviderAgent.ProviderCapabilities (caps "verified"))
+                finish=putMVar release () >> await "configuration worker did not finish" (waitForWorker worker)
+            if cancelControl then do
+              when finishFirst finish
+              -- The idle cancellation action can resolve its control reply
+              -- independently of the editor's next tick.
+              cancelBeforePublication
+              result<-await "cancelled configuration reply did not settle" (wait configure)
+              check "cancelled configuration did not acknowledge success" (either (const True) (const False) result)
+              notify
+              retired<-await "editor did not drop the cancelled configuration" $
+                untilTick runtime (not . agentReplying) configuring
+              unless finishFirst (await "editor did not cancel the configuration worker" (takeMVar ended))
+              check "verified settings survive cancelled configuration adoption"
+                (map settingCurrent (agentSettings retired)==["verified"] && status retired=="Conversation settings cancelled.")
+            else do
+              if finishFirst then finish >> notify else notify >> finish
+              settled<-await "ordered configuration did not settle" $
+                untilTick runtime (not . agentReplying) configuring
+              await "configuration success reply" (wait configure) >>= either (error . T.unpack) pure
+              let model=if finishFirst then "verified" else "requested"
+              check ("latest publication owns the displayed model: "++T.unpack model)
+                (map settingCurrent (agentSettings settled)==[model] && status settled=="Conversation settings updated.")
+              settings<-AH.agentConfiguration (AR.agentHub agents) (AR.primaryAgent agents) >>= either (error . T.unpack) pure
+              check "Hub settings use the same publication order" (map AH.configCurrent (snd settings)==[model])
       exercise opened
   where
     scoped name value action=bracket (lookupEnv name <* put value) put (const action)

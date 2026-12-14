@@ -17,7 +17,7 @@
 module Hide.AgentRuntime
   ( AgentRuntime, AgentRequest(..), ProviderCall(..), primaryProviderHost, publishProviderEvent, retireProviderCalls, PrimaryDelivery, deliveryMessage, admitPrimaryDelivery, rejectPrimaryDelivery, completePrimaryDelivery, primaryDeliveryActive, acknowledgePrimaryDelivery, deliveryTurn, deliverySubmission, PrimaryControl(..), requestPrimaryQuery, primaryControlCurrent, rejectPrimaryControl, failPrimaryControl, withAgentRuntime, withAgentRuntimeUsing
   , agentHub, agentAccess, primaryAgent, beginPrimaryAcquisition, primaryServers, retirePrimaryAcquisition, drainAgentRequests
-  , PrimaryCancellation(..), primaryCancellationAction, syncPrimary, recordPrimaryEvent, failPendingPrimary, agentSession, agentSavedLaunchAvailable, agentDirectoryResources, checkpointAgents, activateAgentCheckpoint, runtimeNotice, requestAgentCreation, requestAgentReconnect
+  , PrimaryCancellation(..), primaryCancellationAction, syncPrimary, recordPrimaryEvent, publishPrimaryConfiguration, failPendingPrimary, agentSession, agentSavedLaunchAvailable, agentDirectoryResources, checkpointAgents, activateAgentCheckpoint, runtimeNotice, requestAgentCreation, requestAgentReconnect
   ) where
 
 import Control.Concurrent (ThreadId, threadDelay)
@@ -64,6 +64,7 @@ import Hide.Session
 -- Consumers must reject stale requests already resolved elsewhere.
 data AgentRequest = DeliverPrimary !PrimaryDelivery
   | ControlPrimary PrimaryControl
+  | PrimaryConfigurationFinished !PrimaryControl !(Either Text Capabilities)
   | CancelPrimary !PrimaryCancellation | EndPrimary
   | ProviderPermission AgentId ProviderPermission (MVar (Either Text (Maybe Text)))
   | forall a. NativeProviderRequest !ProviderIdentity !FilePath !(ProviderCall a) !(MVar (Either Text a))
@@ -313,6 +314,13 @@ publishProviderEvent runtime identity event=do
     ProviderCapabilities caps->evaluate (length (show caps))
     _->pure 64
   publishBounded (runtimeState runtime) bytes (ProviderEvent identity event)
+
+-- Configuration returns use the same publication order as capability events.
+publishPrimaryConfiguration :: AgentRuntime -> PrimaryControl -> Either Text Capabilities -> IO ()
+publishPrimaryConfiguration runtime control result=do
+  -- Charge up to four UTF-8 bytes per error character without encoding it.
+  bytes<-evaluate (either ((4*) . T.length . T.take (4*1024*1024+1)) (length . show) result)
+  publishBounded (runtimeState runtime) bytes (PrimaryConfigurationFinished control result)
 
 publishBounded :: MVar RuntimeState -> Int -> AgentRequest -> IO ()
 publishBounded state bytes event=modifyMVar_ state $ \s->
