@@ -8,6 +8,26 @@ editing, HLS, Git and conversations do not require the THC compiler or runtime.
 
 ## Build the editor
 
+For a first session in a regular terminal, you can start with GHC 9.6 or newer,
+Cabal, `pkg-config` and utf8proc 2.10 or newer. Install its development files
+(`brew install utf8proc` on macOS), then run:
+
+```sh
+git clone --branch main https://github.com/ekmett/hide.git
+cd hide
+cabal run -f-window -f-web -f-terminal hide -- .
+```
+
+These flags leave out the native window, browser display and embedded shells.
+The terminal display supports file editing and conversations. Use the same flags
+with `cabal install exe:hide -f-window -f-web -f-terminal` to install the
+executable for use from another project's directory.
+
+Continue with [your first session](editing.md#your-first-session) to open, edit,
+save and exit. Use the same flags whenever you run from this checkout with Cabal.
+
+### Build with all frontends
+
 You need GHC 9.6 or newer, Cabal, `pkg-config` and the development files for
 utf8proc 2.10 or newer, SDL3 3.4 or newer, and libghostty-vt.
 Set up Ghostty using the [embedded terminal instructions](#embedded-terminal)
@@ -17,12 +37,10 @@ below before building, or omit it with `-f-terminal`. On macOS:
 brew install utf8proc sdl3
 ```
 
-On Debian/Ubuntu, the package is `libutf8proc-dev`; check that your distribution
-supplies the required version. Then clone the `main` branch and build:
+On Debian/Ubuntu, the package is `libutf8proc-dev`. Check that your distribution
+supplies the required version. From the checkout:
 
 ```sh
-git clone --branch main https://github.com/ekmett/hide.git
-cd hide
 cabal build all
 cabal run hide -- .
 ```

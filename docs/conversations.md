@@ -14,10 +14,13 @@ from the conversation's project directory. Right-click a linked image and choose
 
 ## Configure a provider
 
-**Options > Agents** configures an ACP stdio provider. Enter its executable,
-a JSON array of arguments and a JSON object of environment overrides. The
-executable is launched directly; arguments are not interpreted by a shell.
-Authenticate with the provider's own tools before starting it in the editor.
+Install and authenticate an Agent Client Protocol (ACP) provider that runs
+over standard input and output. This can be the agent's own executable in ACP
+mode or a separate adapter. In **Options > Agents**, enter the executable,
+its arguments as a JSON array and environment overrides as a JSON object.
+Select **OK** and look for **Agent configuration saved** in the status bar.
+The editor launches the executable directly, with one process argument per
+array item.
 
 For Codex, install the published
 [codex-acp adapter](https://github.com/agentclientprotocol/codex-acp) and enter:
@@ -40,25 +43,35 @@ project.
 ### Use another ACP agent
 
 Install and authenticate that agent's ACP stdio executable or adapter on the
-host running Hide. In **Options > Agents**, set **Executable** to its absolute
-path or a command on Hide's PATH. Put any adapter or stdio flags in
-**Arguments** as separate JSON strings, and any required overrides in
-**Environment**. The provider starts in the conversation's project directory.
+host running hide. Use the adapter's documented ACP command in **Options > Agents**.
+Set **Executable** to the program's absolute path or a command on the editor
+host's `PATH`. Put each ACP flag or argument in its own JSON string under
+**Arguments**. Use `[]` when the program needs no arguments, and `{}` for
+**Environment** when it needs no overrides.
 
-Open **Tools > Conversation** and send a short query. Hide negotiates ACP
-protocol version 1, opens a session and streams replies into the conversation.
-If the provider cannot be found, check the executable and PATH on the host
-running Hide. If the agent reports that authentication is required, sign in
-using its own tools on that host, then retry your query. Fork, resume, model
-controls and steering depend on the
-capabilities that the adapter advertises. See the
+To switch providers after chatting, let the active reply finish or use
+**Tools > Cancel reply** before saving the new settings. Saving disconnects
+the primary conversation from its current provider session. Choose
+**Tools > New conversation** to start with an empty transcript and send a query
+using the newly configured provider.
+
+The provider starts in the conversation's project directory. Fork, resume,
+model controls and steering depend on the capabilities it advertises. See the
 [provider integration contract](design/haskell-plugins.md#provider-acquisition-and-delivery)
 to integrate a different transport into the editor.
 
 ## Send a query
 
 Open **Tools > Conversation** (**Ctrl+Shift+C**, or **⇧⌘C** on macOS)
-and type in the draft at the bottom. The command focuses the existing conversation
+and type in the draft at the bottom. For a first query, open a source file and
+try “Read the open buffer for Main.hs and summarize what it does,” using the
+filename you opened. Press **Enter** (Return on Mac) to send with the default
+Query setting. The first query starts the provider and opens an ACP session.
+If it fails to launch, check the executable and `PATH` on the editor host. If
+the provider reports an authentication error, sign in with its tools on that
+host and retry.
+
+**Tools > Conversation** focuses the existing conversation
 without repainting its history or replacing its draft. Your messages
 align right in cyan; replies align left in gray. Code keeps its syntax colors.
 
@@ -66,8 +79,7 @@ align right in cyan; replies align left in gray. Code keeps its syntax colors.
 
 This recorded exchange asks the agent to explain the editor's own buffer implementation.
 The screenshot replays the recorded replies and rounded context usage through the current renderer.
-The cyan bubble at the bottom is the next draft, not a sent message. Press
-**Enter** (Return on Mac) to send it with the default Query setting. The title selects the model and effort; the lower-left
+The cyan bubble at the bottom holds the next draft. The title selects the model and effort; the lower-left
 counter reports context usage. Click the double chevron beside a run of tool
 calls to see the individual calls, then expand a call to inspect its details.
 
