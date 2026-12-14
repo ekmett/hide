@@ -16,7 +16,7 @@ import Control.Monad (unless,void)
 import Data.Aeson (decodeStrict',encode,object,(.=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import Data.IORef (newIORef,modifyIORef',readIORef)
+import Data.IORef (newIORef,modifyIORef',readIORef,writeIORef)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe,isJust)
 import qualified Data.Text as T
@@ -167,11 +167,32 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
                 (Provider.ProviderReply (tryReadMVar finishFirst) (takeMVar finishFirst) (pure ())) (pure ())))
               else completedTurn turn (pure (Right emptyTurnResult)))
             (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering"))))
-        await runtime label predicate desktop=timeout 5000000 (loop desktop) >>= maybe (error label) pure
-          where loop d=do
+        await runtime label predicate desktop=do
+          latest<-newIORef (summary desktop)
+          result<-timeout 5000000 (loop latest desktop)
+          case result of
+            Just ready->pure ready
+            Nothing->do
+              observed<-readIORef latest
+              launchCount<-length <$> readIORef launches
+              deliveryCount<-length <$> readIORef deliveries
+              error (label++"; latest (status, replying, queued): "++show observed++
+                "; acquisitions: "++show launchCount++"; deliveries: "++show deliveryCount)
+          where summary d=(classification (status d),agentReplying d,agentQueued d)
+                classification notice
+                  | "An agent operation is already pending." `T.isInfixOf` notice="control pending"
+                  | "Primary provider changed" `T.isInfixOf` notice="provider changed"
+                  | "Primary is preparing" `T.isInfixOf` notice="primary preparing"
+                  | "draft kept" `T.isInfixOf` notice="draft kept"
+                  | notice=="Conversation ready."="conversation ready"
+                  | notice=="Agent configuration saved."="configuration saved"
+                  | notice=="Query queued for preparation."="query queued"
+                  | otherwise="other status" :: T.Text
+                loop latest d=do
                   next<-Conversation.tickConversation runtime d
+                  writeIORef latest (summary next)
                   ready<-predicate next
-                  if ready then pure next else threadDelay 1000 >> loop next
+                  if ready then pure next else threadDelay 1000 >> loop latest next
         action runtime effects d=snd <$> conversationEffects runtime (\desktop _->pure (False,desktop)) d effects
         select runtime name d=do
           captured<-captureConversationOperation runtime d >>= either (error . T.unpack) pure

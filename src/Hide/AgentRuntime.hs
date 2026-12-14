@@ -668,15 +668,23 @@ failPrimaryControl runtime reason=withMVar (runtimeState runtime) $ \state->
 
 requestPrimaryControl :: MVar RuntimeState -> PrimaryControl -> MVar (Either Text a) -> IO (Either Text a)
 requestPrimaryControl state control reply=mask $ \restore->do
-  modifyMVar_ state $ \current->
-    if closed current then rejectPrimaryControl "Editor closed." control >> pure current
-    else if primaryControl current/=Nothing then rejectPrimaryControl "An agent operation is already pending." control >> pure current
-    else pure current {primaryControl=Just control,requests=requests current++[ControlPrimary control]}
+  modifyMVar_ state $ \current->if closed current then rejectPrimaryControl "Editor closed." control >> pure current else do
+    -- Retirement can resolve a control before its worker runs the finalizer.
+    -- Only an unanswered control owns the slot. Its finalizer checks identity.
+    let previous=primaryControl current
+    waiting<-maybe (pure False) primaryControlWaiting previous
+    if waiting then rejectPrimaryControl "An agent operation is already pending." control >> pure current
+      else do
+        let queued=maybe (requests current) (\old->withoutPrimaryControl old (requests current)) previous
+        pure current {primaryControl=Just control,requests=queued++[ControlPrimary control]}
   restore (readMVar reply) `finally` do
     rejectPrimaryControl "Agent control interrupted." control
     modifyMVar_ state $ \current->pure current
       {primaryControl=if primaryControl current==Just control then Nothing else primaryControl current
-      ,requests=filter (\request->case request of ControlPrimary queued->queued/=control; _->True) (requests current)}
+      ,requests=withoutPrimaryControl control (requests current)}
+
+withoutPrimaryControl :: PrimaryControl -> [AgentRequest] -> [AgentRequest]
+withoutPrimaryControl control=filter (\request->case request of ControlPrimary queued->queued/=control; _->True)
 
 matchingDelivery :: PrimaryDelivery -> AgentRequest -> Bool
 matchingDelivery delivery (DeliverPrimary other) = delivery==other
