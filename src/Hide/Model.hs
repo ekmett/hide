@@ -478,7 +478,6 @@ keyLabelWidth text = displayColumn text (T.length text)
 
 menuShortcut :: Desktop -> MenuItem -> Text
 menuShortcut d (MenuItem _ key cmd)
-  | cmd==HelpBack = keyLabel d key
   | nativeMac d,RegisteredMenu ref _<-cmd,Plugin.menuName ref `elem` ["hide.agents.new","hide.agents.open"],Nothing<-effectiveBindings d=keyLabel d (if Plugin.menuName ref=="hide.agents.new" then "Cmd+Shift+N" else "Cmd+Shift+C")
   | Just _<-effectiveBindings d = keyLabel d (fromMaybe "" (listToMaybe (commandBindingKeys d cmd)))
   | nativeMac d = keyLabel d $ fromMaybe key (lookup cmd [(New,"Cmd+N"),(Open,"Cmd+O"),(Save,"Cmd+S"),(SaveAs,"Cmd+Shift+S"),(Close,"Cmd+W"),(Quit,"Cmd+Q"),(Undo,"Cmd+Z"),(Redo,"Cmd+Shift+Z"),(Copy,"Cmd+C"),(Cut,"Cmd+X"),(Paste,"Cmd+V"),(SelectAll,"Cmd+A"),(Find,"Cmd+F"),(Replace,"Cmd+Option+F"),(FindNext,"Cmd+G"),(FindPrevious,"Cmd+Shift+G"),(Conversation,"Cmd+Shift+C"),(AgentNew,"Cmd+Shift+N")])
@@ -2277,7 +2276,7 @@ dispatchEvent (V.EvResize sw sh) d =
 dispatchEvent ev d | prefix d/=Nothing, not (wordStarPrefixOwner d) = dispatchEvent ev d {prefix=Nothing}
 dispatchEvent (V.EvKey key mods) d
   | prefix d/=Nothing, terminalContextReserved d key mods = dispatchEvent (V.EvKey key mods) d {prefix=Nothing}
-  | key==V.KLeft,mods==[V.MAlt],menu d==Nothing,commandEnabled d HelpBack,
+  | key==V.KLeft,mods==[V.MAlt],Nothing<-effectiveBindings d,menu d==Nothing,commandEnabled d HelpBack,
     drag d==Nothing,dragOriginal d==Nothing = runCommand HelpBack d
   | bindingInputAvailable d, not (terminalContextReserved d key mods), Just bindings<-effectiveBindings d =
       case Bindings.bindingAction bindings key mods of
@@ -4020,6 +4019,7 @@ bindingContext d
   | maybe False treeFocused (sideTree d) = Just Bindings.SidebarKeys
   | activeEditorMount d/=Nothing && maybe False (windowFocused d) (activeWindow d) || activeConversation d = Just Bindings.ConversationKeys
   | activeTerminal d/=Nothing = Just Bindings.TerminalKeys
+  | Just doc<-activeDocument d,documentLabel doc==Just "hide Help" = Just Bindings.HelpKeys
   | Just label<-activeDocument d >>= documentLabel,
     "Debugger " `T.isPrefixOf` label || "Source " `T.isPrefixOf` label = Just Bindings.DebuggerKeys
   | Just _<-activeDocument d = Just (if wordStar d && not (activeHex d) then fromMaybe Bindings.WordStarKeys (wordStarPrefixContext d) else Bindings.SourceKeys)

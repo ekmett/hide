@@ -302,6 +302,8 @@ platformBindings catalogue platform configuration=do
        (Paste,["Ctrl+V","Ctrl+Shift+V","Shift+Insert"]),(SelectAll,["Ctrl+A","Ctrl+Shift+A"]),
        (Redo,["Ctrl+Y","Ctrl+Shift+Y","Ctrl+Shift+Z"])]
     defaultsFor SourceKeys=defaults++navigationDefaults
+    defaultsFor HelpKeys=defaults++[(HelpBack,["Alt+Left"])]++
+      [(action,filter (/="Alt+Left") chords) | (action,chords)<-navigationDefaults]
     defaultsFor DebuggerKeys=defaults++navigationDefaults
     withoutWindowF6=map (\(action,chords)->(action,if action==NextWindow then filter (/="F6") chords else chords))
     navigationDefaults=horizontalDefaults++edgeDefaults++wordDefaults++

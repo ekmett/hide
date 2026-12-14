@@ -51,6 +51,19 @@ for(const target of [context.fullscreen,context.clipboardAction,context.resource
 }
 context.sessionFrontend=false;
 const editorKey=(name,flags={})=>key(name,{target:context.input,...flags});
+const clipboardBindings=context.frame.bindings;
+for(const [bindings,name,flags,modifiers] of [
+ [[['Alt+Left','hide.help.back']],'ArrowLeft',{altKey:true},['alt']],
+ [[['F11','hide.help.back']],'F11',{},[]],
+ [[], 'ArrowLeft',{altKey:true},['alt']],
+]){
+ context.frame.bindings=bindings;
+ assert.equal(editorKey(name,flags).prevented,true); // Keep browser history from handling Alt+Left.
+ assert.equal(packets.at(-1).type,'key');
+ assert.equal(packets.at(-1).key,name);
+ assert.deepEqual(Array.from(packets.at(-1).mods),modifiers);
+}
+context.frame.bindings=clipboardBindings;
 assert.equal(editorKey('Tab').prevented,true);assert.equal(packets.at(-1).key,'Tab');
 function beforeInput(inputType,flags={}){
  const event={inputType,preventDefault(){this.prevented=true;},...flags};

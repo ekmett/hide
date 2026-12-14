@@ -114,8 +114,9 @@ changing attachments selects the focused profile and context immediately:
 "hide.file.save" = ["Ctrl+Shift+S"]
 ```
 
-Contexts are `source`, `wordstar`, `wordstar-block`, `wordstar-quick`, `dialog`, `sidebar`, `conversation`, `messages`, `debugger` and
-`terminal`. A `global` table supplies explicitly configured commands to all of
+Contexts are `source`, `help`, `wordstar`, `wordstar-block`, `wordstar-quick`,
+`dialog`, `sidebar`, `conversation`, `messages`, `debugger` and `terminal`.
+A `global` table supplies explicitly configured commands to all of
 those contexts where the command and chord belong to the input owner; a context
 entry takes precedence over the same global command. Dialogs inherit only their
 focus and editing/search actions, and omit chords owned by dialog controls.
@@ -124,6 +125,9 @@ An override replaces all shortcuts for its command; `[]` explicitly unbinds it.
 Omitted commands retain their inherited defaults. Menu, context-menu and command status labels
 show the focused context's effective binding. Unbound commands retain their
 captions without a shortcut; their menu and status-bar actions remain available.
+In a platform's `help` table, set `"hide.help.back" = ["F11"]` to replace
+the default **Alt+Left** shortcut, or set it to `[]` to leave Back available
+through the Help menu.
 Conversation code drafts keep their fixed Query and Steer status actions, with
 Ctrl+Enter advertised for the opposite action.
 

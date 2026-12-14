@@ -26,6 +26,8 @@ import System.Directory
 import System.FilePath
 import System.IO
 import Hide.Buffer
+import Hide.Commands (configuredBindings)
+import Hide.Window (nativeMenuShortcut)
 import Hide.Conversation (renderReply)
 import Hide.GuestAccess
 import Hide.Links
@@ -138,6 +140,38 @@ checks=bracket temporary removePathForcibly $ \root->do
         (all (not . (`commandEnabled` HelpBack)) [contentsAgain,reopened])
       check "Back chord preserves ordinary source handling"
         (positionAfter backKey source==positionAfter backKey sourceWithoutHistory)
+      forM_ [("terminal",False,Nothing),("graphical",False,Just 1),("macos",True,Just 1)] $ \(profile,mac,video)->do
+        let configuration chords=M.singleton profile (M.singleton "help" (M.singleton "hide.help.back" chords))
+            maps config=either (error . T.unpack) id (configuredBindings [] config)
+            frontend state config=state {nativeMac=mac,videoMode=video,keyBindings=maps config}
+            stock=frontend jumped M.empty
+            custom=frontend jumped (configuration ["F11"])
+            disabled=frontend jumped (configuration [])
+            rebound=frontend jumped (M.singleton profile (M.singleton "help"
+              (M.fromList [("hide.help.back",["F11"]),("hide.cursor.left",["Left","Alt+Left"])])))
+            ordinary=frontend source M.empty
+            applyKey chord mods=fst . Protocol.applyInput (Protocol.Key chord mods)
+            backCaption state=[menuShortcut state item | item@(MenuItem _ _ HelpBack)<-menuItemsFor state (length menus-1)]
+            target state=documentMarkdownPath (doc state)==documentMarkdownPath (doc jumped)
+        check "Help shortcuts use the active platform's map"
+          (lookup "Alt+Left" (focusedBindingChords stock)==Just "hide.help.back" &&
+            restored (applyKey "ArrowLeft" [V.MAlt] stock) &&
+            boundKeyCommand V.KLeft [V.MAlt] ordinary==Just (CursorLeft False))
+        check "Remapped Help Back uses its new chord and menu caption"
+          (lookup "F11" (focusedBindingChords custom)==Just "hide.help.back" &&
+            backCaption custom==["F11"] && restored (applyKey "F11" [] custom) &&
+            target (applyKey "ArrowLeft" [V.MAlt] custom) &&
+            boundKeyCommand V.KLeft [V.MAlt] rebound==Just (CursorLeft False) &&
+            target (applyKey "ArrowLeft" [V.MAlt] rebound))
+        check "Unbinding Help Back removes the accelerator, leaving its menu command"
+          (backCaption disabled==[""] && target (applyKey "ArrowLeft" [V.MAlt] disabled) &&
+            restored (fst (Protocol.applyInput (Protocol.MenuCommand HelpBack) disabled)))
+        if mac then check "Cocoa's Help Back accelerator follows the focused map"
+          (nativeMenuShortcut stock HelpBack==("\xf702",4) &&
+            nativeMenuShortcut custom HelpBack==("\xf70e",0) &&
+            nativeMenuShortcut disabled HelpBack==("",0) &&
+            nativeMenuShortcut ordinary HelpBack==("",0))
+        else pure ()
       let originalPrivate=modifyHelpDoc (\value->value {documentPrivate=True}) original
       (privateHistory,_)<-followEditorLink True originalPrivate origin target
       guestBack<-Protocol.applyGuestInput (Protocol.Key "ArrowLeft" [V.MAlt]) privateHistory
