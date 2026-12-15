@@ -14,6 +14,7 @@ previous Help page and position.
 - [Switch buffer views](editing.md#buffer-views)
 - [Install and connect an agent provider](conversations.md#configure-a-provider)
 - [Send your first query](conversations.md#send-a-query)
+- [Try a conversation offline](conversations.md#try-a-conversation-offline)
 
 ## Getting started
 

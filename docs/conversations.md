@@ -102,36 +102,41 @@ to integrate a different transport into the editor.
 
 ### Try a conversation offline
 
-The `examples/acp/ready.py` example in a hide source checkout uses only the
-Python 3 standard library. It runs over ACP stdio without sign-in or a model.
-Every prompt gets the fixed reply `Ready.`. The example echoes no prompt or
-context and provides no tools or session history.
+Use `examples/acp/ready.py` from a hide checkout, or open the
+[ready.py source on GitHub](https://github.com/ekmett/hide/blob/main/examples/acp/ready.py)
+and save the raw file as `ready.py` on the editor host. The example uses only
+the Python 3 standard library. It runs over ACP stdio without network access,
+sign-in, or a model. Every prompt gets the fixed reply `Ready.`. The example
+echoes no prompt or context and provides no tools or session history.
 
-Open **Options > Agents…**. If the chooser appears, select **Add launch…**.
-Enter these values and choose **Save**:
+Open **Options > Agents…**. If you see a chooser, select **Add launch…** and
+choose **Continue**. On first use, the **Agent launch** form opens directly.
+Replace the prefilled values with these settings and choose **Save**:
 
 | Field | Value |
 | --- | --- |
 | Name | `Ready` |
 | Executable | `python3` |
-| Arguments | `["/absolute/path/to/hide/examples/acp/ready.py"]` |
+| Arguments | `["/absolute/path/to/ready.py"]` |
 | Environment | `{}` |
 
 Use an unused launch name and replace the example path with the script's
-absolute path on the editor host. To generate the Arguments value from the
-checkout, run:
+absolute path on the editor host. To generate the Arguments value, run this
+with the path to your copy of the script:
 
 ```sh
-python3 -c 'from pathlib import Path; import json; print(json.dumps([str(Path("examples/acp/ready.py").resolve())]))'
+python3 -c 'from pathlib import Path; import json, sys; print(json.dumps([str(Path(sys.argv[1]).resolve())]))' "examples/acp/ready.py"
 ```
 
 Keep paths with spaces inside the one JSON string. In an SSH session, use the
-checkout and Python executable on the remote host. Use `python` or the absolute
+script and Python executable on the remote host. Use `python` or the absolute
 path to Python 3 if that is how it is installed on the editor host.
 
 Choose **Tools > New conversation**, type a prompt, and press **Enter** to see
 `Ready.`. To switch back, open **Options > Agents…**, select **Use** followed by
-the previous launch's name, and choose **Continue**.
+the previous launch's name, and choose **Continue**. If this was your first
+saved launch, **Use Default** selects the built-in `codex-acp` launch. To set up
+another provider, see [Configure a provider](#configure-a-provider).
 
 ## Send a query
 

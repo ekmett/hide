@@ -3,6 +3,10 @@ SPDX-License-Identifier: BSD-2-Clause OR Apache-2.0 -->
 
 # An in-process Haskell agent provider
 
+To try ACP stdio with your existing hide executable, follow
+[Try a conversation offline](../conversations.md#try-a-conversation-offline).
+This guide shows how to link a Haskell provider into hide.
+
 [ExampleProvider.hs](https://github.com/ekmett/hide/blob/main/packages/hide-agent-api/example/ExampleProvider.hs)
 implements `StartAgentProvider` using the public `hide-agent-api`. It replies
 with fixed text and uses no credentials, network, subprocess or editor binaries.
