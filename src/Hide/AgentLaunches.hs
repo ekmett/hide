@@ -18,7 +18,7 @@ import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
-import Hide.Plugin.ConversationSession (LaunchSaveMode(..),ProviderSelection(..),agentLaunchName)
+import Hide.Plugin.ConversationSession (LaunchSaveMode(..),ProviderSelection(..),agentLaunchName,resumeIdValid)
 import Hide.Plugin.Provider
 import Hide.RemoteEndpoint (withSessionLock)
 import Hide.SessionServices (persistPrivateSettings)
@@ -122,9 +122,6 @@ persistAgentResumeRecord path launch directory ident
 
 resumeByteLimit :: Int
 resumeByteLimit=catalogueByteLimit+256*1024
-
-resumeIdValid :: Text -> Bool
-resumeIdValid ident=not (T.null ident) && T.length (T.take 4097 ident)<=4096 && not (T.any (<' ') ident)
 
 data PrivateFileFailure
   = MissingPrivateFile | UnreadablePrivateFile | NonregularPrivateFile | PrivateFileTooLarge | PrivateReadTimedOut

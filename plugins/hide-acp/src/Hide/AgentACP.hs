@@ -45,6 +45,7 @@ import System.Timeout (timeout)
 import qualified Hide.ACP as A
 import qualified Hide.AgentACP.Replay as Replay
 import Hide.Plugin.Agent
+import Hide.Plugin.ConversationSession (resumeIdValid)
 import Hide.Plugin.Provider
 
 -- | Decode advertised ACP v1 capabilities. IDs and values remain provider-owned. No hard-coded model or
@@ -131,7 +132,7 @@ startACPProvider kind _identity launch endpoints context host request emit=safel
       opened<-rpcWithReplay runtime replay (Just 30000000) method (object
         (["cwd" .= root,"mcpServers" .= servers]++maybe [] (\value->["sessionId" .= value]) key)) >>= require
       sid<-maybe (raise "Provider returned no valid session reference.") pure (field "sessionId" opened <|> resumed)
-      unless (not (T.null sid) && T.length sid<=4096 && not (T.any (<' ') sid)) (raise "Provider returned no valid session reference.")
+      unless (resumeIdValid sid) (raise "Provider returned no valid session reference.")
       when (source/=Nothing && Just sid==parentKey runtime) (raise "Provider fork reused the source session reference.")
       when (resumed/=Nothing && Just sid/=resumed) (raise "Provider load changed the saved session reference.")
       when (method=="session/load" && not (loadAcknowledged resumed opened))
@@ -500,7 +501,7 @@ pump runtime=do
       -- Install session state before waking setup, so adjacent updates bind to it.
       when openingSession $ case result of
         Right value->case field "sessionId" value <|> (if method `elem` ["session/load","session/resume"] then parentKey runtime else Nothing) of
-          Just sid | not (T.null sid),T.length sid<=4096,not (T.any (<' ') sid),
+          Just sid | resumeIdValid sid,
             method/="session/load" || loadAcknowledged (parentKey runtime) value,
             method/="session/fork" || Just sid/=parentKey runtime,
             method `notElem` ["session/load","session/resume"] || Just sid==parentKey runtime->do

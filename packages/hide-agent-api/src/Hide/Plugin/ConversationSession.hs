@@ -13,13 +13,17 @@
 -- provider/configuration before retiring or starting any provider resources.
 module Hide.Plugin.ConversationSession
   ( ConversationTarget(..), ConversationOperationTarget(..), ContextScope(..), ProviderSelection(..), LaunchSaveMode(..), agentLaunchName
-  , ConversationRequest(..)
+  , ConversationRequest(..), resumeIdValid
   ) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Char (isControl)
 import Hide.Plugin.Provider (ProviderLaunch)
+
+-- | The length check inspects at most one character past the session ID limit.
+resumeIdValid :: Text -> Bool
+resumeIdValid ident=not (T.null ident) && T.length (T.take 4097 ident)<=4096 && not (T.any (<' ') ident)
 
 -- | Immutable admission input captured at the human menu invocation. New selects
 -- Primary; Resume requires the originally selected view to be Primary. The

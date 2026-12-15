@@ -13,10 +13,11 @@ module PluginMenuCheck (checks) where
 import Control.Concurrent.Async (async, wait)
 import Control.Concurrent.MVar
 import Control.Exception (ErrorCall,try)
-import Control.Monad (unless,void)
+import Control.Monad (forM_,unless,void)
 import Data.Aeson
 import Data.IORef
 import qualified Data.Map.Strict as M
+import qualified Data.Text as T
 import Hide.Plugin.Provider (ProviderLaunch(..))
 import System.Timeout (timeout)
 import Hide.Plugin.Command
@@ -145,8 +146,22 @@ checks=do
           let initial=case Form.formSpec prepared of Form.InputFormSpec _ _ value _->Just value; _->Nothing
           check "plugin Resume declares a private form and keeps the remembered ID"
             (Form.formDisclosure (Form.formReference prepared)==Form.PrivateForm && initial==Just "private-resume-id")
-          invalid<-async (Form.invokeFormAction prepared (HumanMenu,2) (Form.TextValue "   ")) >>= wait
-          check "plugin Resume rejects whitespace-only input on its worker" (case invalid of Left InvalidArguments{}->True; _->False)
+          let privateMarker="private-invalid-session"
+              maximumId=T.replicate 4096 "x"
+              overlongId=privateMarker<>T.replicate (4097-T.length privateMarker) "x"
+          forM_ ["   ",overlongId] $ \value->do
+            invalid<-Form.invokeFormAction prepared (HumanMenu,2) (Form.TextValue value)
+            check "plugin Resume rejects invalid ID lengths without echoing their contents" (case invalid of
+              Left (InvalidArguments reason)->"4096" `T.isInfixOf` reason && not (privateMarker `T.isInfixOf` reason)
+              _->False)
+          forM_ ['\t','\n','\NUL'] $ \control->do
+            invalid<-Form.invokeFormAction prepared (HumanMenu,2) (Form.TextValue (T.snoc privateMarker control<>"invalid"))
+            check "private Resume form rejects embedded controls without echoing the input" (case invalid of
+              Left (InvalidArguments reason)->not (privateMarker `T.isInfixOf` reason)
+              _->False)
+          boundary<-Form.invokeFormAction prepared (HumanMenu,2) (Form.TextValue (" "<>maximumId<>" "))
+          check "plugin Resume accepts an ID of exactly 4096 characters after trimming"
+            (case boundary of Right (SessionRequest (ResumeConversation 1 sid))->sid==maximumId; _->False)
           loaded<-async (Form.invokeFormAction prepared (HumanMenu,2) (Form.TextValue "  another-id  ")) >>= wait
           check "Resume trims input and retains the original receipt across a changed context"
             (case loaded of Right (SessionRequest (ResumeConversation 1 "another-id"))->True; _->False)

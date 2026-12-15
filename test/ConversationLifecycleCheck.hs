@@ -344,6 +344,19 @@ disconnectedQueueChecks=bracket temporary removePathForcibly $ \root->
       check "late close of an older acquisition preserves the new bearer" . (==Just primary) =<< resolveAgentAccess access freshToken
       check "replacement preserves independent access to the stable agent" . (==Just primary) =<< resolveAgentAccess access independent
 
+      beforeInvalid<-captureConversationSession runtime replaced >>= either (error . T.unpack) pure
+      let privateMarker="private-invalid-session"
+      forM_ [privateMarker<>"\NULinvalid",privateMarker<>T.replicate 4096 "x"] $ \invalidId->do
+        rejected<-action runtime [ConversationSessionAction (Session.ResumeConversation
+          (Session.conversationReceipt beforeInvalid) invalidId)] replaced
+        afterInvalid<-captureConversationSession runtime rejected >>= either (error . T.unpack) pure
+        check "direct invalid Resume leaves the active session and its receipt intact"
+          (not (agentReplying rejected) && Session.conversationReceipt afterInvalid==Session.conversationReceipt beforeInvalid)
+        check "direct invalid Resume reports validation without echoing the private ID"
+          ("4096" `T.isInfixOf` status rejected && not (privateMarker `T.isInfixOf` status rejected))
+      check "direct invalid Resume does not revoke the current acquisition" . (==Just primary) =<< resolveAgentAccess access freshToken
+      check "direct invalid Resume never starts a replacement" . (==3) . length =<< readIORef grants
+
       let catalogueFile=config </> "agents.json"
           reload d=do
             captured<-captureConversationOperation runtime d >>= either (error . T.unpack) pure

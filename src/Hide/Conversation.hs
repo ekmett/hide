@@ -833,9 +833,11 @@ changeConversationSession runtime@(ConversationState _ ref _ agents)
   let current=not (questionsClosed s) && owner==sessionIdentity s && primary==AR.primaryAgent agents &&
         launch==expectedLaunch && client==expectedClient && session s==expectedSession && config==expectedConfig &&
         not (primaryBusy s) && dialog original==Nothing &&
-        maybe True (\sid->T.null (conversationTarget original) && not (T.null sid)) resume
+        (isNothing resume || T.null (conversationTarget original))
   if isNothing (conversationPresenter s) || isNothing (primaryInput s) then pure original {status=unavailableConversation}
     else if not current then pure original {status="Conversation session changed or is busy; invoke it again."}
+    else if maybe False (not . Session.resumeIdValid) resume then pure original
+      {status="Enter a single-line Session ID of 1–4096 characters without control characters."}
     else case startupProblem s resume of
       Just err->pure original {status=err}
       Nothing->do

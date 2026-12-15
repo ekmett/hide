@@ -51,7 +51,8 @@ withConversationMenus forms menus capture captureOperation inject cancel use=wit
   load<-command "hide.agents.load" "Resume conversation" (\ctx (receipt,raw)->
     if Sidebar.sidebarOrigin forms ctx/=Menu.HumanMenu then pure (Left (CommandRejected "Conversation session actions require the human.")) else do
       let sid=T.strip raw
-      if T.null sid then pure (Left (InvalidArguments "Enter a Session ID.")) else do
+      if not (resumeIdValid sid) then pure (Left (InvalidArguments
+        "Enter a single-line Session ID of 1–4096 characters without control characters.")) else do
         let copied=T.copy sid
         _<-evaluate (T.length copied)
         pure (Right (inject (ResumeConversation receipt copied))))
