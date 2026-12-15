@@ -56,7 +56,15 @@ checks=do
       let helper=root </> "helper"
           output=root </> "arguments"
           copied=root </> "bytes"
-      writeFile helper "#!/bin/sh\nprintf '%s\\000' \"$@\" > \"$THC_FILE_EXPORT_CHECK_ARGS\"\n/bin/cp \"$2\" \"$THC_FILE_EXPORT_CHECK_BYTES\"\nexec /bin/sleep 60\n"
+      -- File existence is the readiness signal, so publish only a full copy.
+      writeFile helper (unlines
+        [ "#!/bin/sh"
+        , "set -e"
+        , "printf '%s\\000' \"$@\" > \"$THC_FILE_EXPORT_CHECK_ARGS\""
+        , "/bin/cp \"$2\" \"${THC_FILE_EXPORT_CHECK_BYTES}.pending\""
+        , "/bin/mv \"${THC_FILE_EXPORT_CHECK_BYTES}.pending\" \"$THC_FILE_EXPORT_CHECK_BYTES\""
+        , "exec /bin/sleep 60"
+        ])
       permissions<-getPermissions helper
       setPermissions helper permissions {executable=True}
       setEnv "THC_EDIT_FILE_DRAG_HELPER" helper

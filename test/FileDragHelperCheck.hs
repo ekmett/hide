@@ -25,6 +25,7 @@ import System.Exit (ExitCode(..))
 import System.Process (readProcessWithExitCode)
 import System.IO (openTempFile,hClose)
 import System.Timeout (timeout)
+import Text.Read (readMaybe)
 import Hide.FileDragHelper
 
 checks :: IO ()
@@ -79,7 +80,13 @@ checks=bracket temporary removePathForcibly $ \root->
       failed<-runFileDragHelper file
       check "nonzero helper exit is explicit" (case failed of Left err->"7" `T.isInfixOf` err; _->False)
       removeFile output
-      writeFile helper "#!/bin/sh\nprintf '%s' \"$$\" > \"$THC_FILE_DRAG_CHECK_ARGS\"\nexec /bin/sleep 60\n"
+      writeFile helper (unlines
+        [ "#!/bin/sh"
+        , "set -e"
+        , "printf '%s' \"$$\" > \"${THC_FILE_DRAG_CHECK_ARGS}.pending\""
+        , "/bin/mv \"${THC_FILE_DRAG_CHECK_ARGS}.pending\" \"$THC_FILE_DRAG_CHECK_ARGS\""
+        , "exec /bin/sleep 60"
+        ])
       completed<-newEmptyMVar
       worker<-forkIO (void (runFileDragHelper file) `finally` putMVar completed ())
       started<-timeout 2000000 (awaitFile output)
@@ -88,8 +95,11 @@ checks=bracket temporary removePathForcibly $ \root->
       killThread worker
       stopped<-timeout 3000000 (takeMVar completed)
       check "helper cancellation finishes its owned worker" (started/=Nothing && stopped/=Nothing)
-      pid<-readFile output
-      (alive,_,_)<-readProcessWithExitCode "/bin/kill" ["-0",pid] ""
+      recordedPid<-readFile output
+      pid<-case readMaybe recordedPid of
+        Just value | value>(0::Int),show value==recordedPid->pure value
+        _->error "helper did not publish a positive PID"
+      (alive,_,_)<-readProcessWithExitCode "/bin/kill" ["-0",show pid] ""
       check "cancellation stops the helper process" (alive/=ExitSuccess)
     putStrLn "file drag helper checks passed"
   where
