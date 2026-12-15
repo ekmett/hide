@@ -875,6 +875,13 @@ and establish the exact session before returning a driver. The adapter waits for
 the host's first submitted prompt. A repeated private session key never identifies
 a new acquisition as the old one.
 
+For primary acquisition, return a nonempty `driverSessionKey` of at most
+4,096 characters with no characters in U+0000–U+001F. Use
+`Hide.Plugin.ConversationSession.resumeIdValid` to check this rule. Avoid
+surrounding whitespace and U+007F (DEL) so the key works in the Resume form.
+An invalid key fails primary startup before replay is adopted or the key is
+saved.
+
 `AgentDriver.driverDeliver` receives the host's exact `ProviderTurnId`, attributed
 `HubMessage`, additional text blocks and a one-shot `ProviderSubmission`. It
 returns `ProviderTurn` after the prepared prompt enters the transport queue.

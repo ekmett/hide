@@ -916,13 +916,21 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
       identity<-newProviderIdentity
       initialTurn<-if isNothing attempt then Just <$> newProviderTurnId else pure Nothing
       metadata<-newIORef (StartupMetadata Nothing Nothing)
+      rejected<-newIORef False
       closedFlag<-traverse (evaluate . attemptProviderClosed) attempt
-      let emit event=do
-            case event of
-              AH.ProviderClosed->mapM_ (\closed->writeIORef closed True) closedFlag
-              _->pure ()
-            AR.publishProviderEvent agents identity event
-      let retire=AR.retirePrimaryAcquisition agents identity
+      let publish=AR.publishProviderEvent agents identity
+          emit AH.ProviderClosed=do
+            stoppingRejected<-readIORef rejected
+            unless stoppingRejected $ do
+              mapM_ (\closed->writeIORef closed True) closedFlag
+              publish AH.ProviderClosed
+          emit event=publish event
+          retire=AR.retirePrimaryAcquisition agents identity
+          stopRejected driver=do
+            -- Retirement owns this driver. Its close callback must not
+            -- replace the acquisition error with a generic disconnect.
+            writeIORef rejected True
+            retire `finally` AH.driverStop driver
       AR.beginPrimaryAcquisition agents identity
       worker<-(asyncWithUnmask $ \unmask->(do
         root<-unmask (canonicalizePath directory)
@@ -935,10 +943,15 @@ start (ConversationState _ ref _ agents) attempt d=mask_ $ do
         let host=(AR.primaryProviderHost agents identity root)
               {providerReplay=captureReplay <$ resume}
         acquired<-acquire PrimaryProvider identity launch endpoints "" host request emit `onException` void sealReplay
-        history<-sealReplay
         case acquired of
-          Left err->retire >> pure (Left err)
-          Right driver->pure (Right (AcquiredPrimary root driver history))) `onException` retire) `onException` retire
+          Left err->void sealReplay >> retire >> pure (Left err)
+          Right driver->do
+            (valid,history)<-(do
+              history<-sealReplay
+              valid<-evaluate (Session.resumeIdValid (AH.driverSessionKey driver))
+              pure (valid,history)) `onException` stopRejected driver
+            if valid then pure (Right (AcquiredPrimary root driver history))
+              else stopRejected driver >> pure (Left "The agent provider returned an invalid Session ID.")) `onException` retire) `onException` retire
       writeIORef ref s {provider=launch,providerName=if sameLaunch then providerName s else Nothing,
         providerSavedName=if sameLaunch then providerSavedName s else Nothing,
         connectionIdentity=Just identity,latestConnectionIdentity=Just identity,promptPreparation=Just (StartingClient attempt initialTurn metadata worker),

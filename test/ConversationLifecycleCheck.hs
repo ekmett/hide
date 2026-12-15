@@ -146,13 +146,19 @@ resumePersistenceChecks=bracket temporary removePathForcibly $ \root->
     releaseFirst<-newEmptyMVar
     releaseNewest<-newEmptyMVar
     exiting<-newEmptyMVar
+    malformedStopped<-newEmptyMVar
+    malformedStops<-newIORef (0::Int)
     attempts<-newIORef []
     let caps=AH.Capabilities False False False []
-        acquire _ _ _ _ _ _ request _=pure $ case AH.startResume request of
+        malformedId="private-malformed\NULsession"
+        driverFor sid stop=AH.AgentDriver root sid caps
+          (const (pure (Right caps))) (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult)))
+          (pure ()) stop (\_ _ _ _->pure (Left "No steering"))
+        acquire _ _ _ _ _ _ request emit=pure $ case AH.startResume request of
           Just "failed"->Left "Fixture startup refused."
-          requested->Right (AH.AgentDriver root (fromMaybe "first" requested) caps
-            (const (pure (Right caps))) (\turn _ _ _->completedTurn turn (pure (Right emptyTurnResult)))
-            (pure ()) (pure ()) (\_ _ _ _->pure (Left "No steering")))
+          Just "malformed-driver"->Right (driverFor malformedId
+            (modifyIORef' malformedStops (+1) >> emit ProviderAgent.ProviderClosed >> void (tryPutMVar malformedStopped ())))
+          requested->Right (driverFor (fromMaybe "first" requested) (pure ()))
         persistResume persistRecord path launch cwd ident=do
           modifyIORef' attempts (++[ident])
           case ident of
@@ -185,9 +191,22 @@ resumePersistenceChecks=bracket temporary removePathForcibly $ \root->
               waitFor runtime (maybe False ((=="Cannot start agent") . dialogTitle) . dialog) failed
             kept<-captureConversationSession runtime rolledBack >>= either (error . T.unpack) pure
             check "failed startup leaves the latest adopted ID intact" (Session.conversationResumeId kept=="latest")
+            malformed<-sessionMenuAction runtime AgentResume (Just "malformed-driver")
+              (fst (runCommand DialogCancel rolledBack))
+            rejected<-await "malformed provider-issued session ID causes startup failure" $
+              waitFor runtime (maybe False ((=="Cannot start agent") . dialogTitle) . dialog) malformed
+            await "driver with malformed session ID was stopped" (takeMVar malformedStopped)
+            check "intentional driver close preserves the private validation error"
+              (status rejected=="The agent provider returned an invalid Session ID." && case dialog rejected of
+                Just dg->"invalid Session ID" `T.isInfixOf` T.unwords (body dg) &&
+                  not ("private-malformed" `T.isInfixOf` T.unwords (body dg))
+                _->False)
+            stillKept<-captureConversationSession runtime rejected >>= either (error . T.unpack) pure
+            check "rejecting a malformed provider-issued ID preserves the remembered session"
+              (Session.conversationResumeId stillKept=="latest" && not ("private-malformed" `T.isInfixOf` status rejected))
             putMVar releaseFirst ()
             path<-await "latest write reached its gate" (takeMVar newestSave)
-            noticed<-Conversation.tickConversation runtime rolledBack
+            noticed<-Conversation.tickConversation runtime rejected
             check "failure of an older write does not replace the current status"
               (not ("Outdated write failure" `T.isInfixOf` status noticed))
             putMVar exiting path
@@ -197,6 +216,7 @@ resumePersistenceChecks=bracket temporary removePathForcibly $ \root->
       path<-await "latest save is queued for shutdown" (takeMVar exiting)
       putMVar releaseNewest ()
       await "shutdown drained the latest resume record" (wait worker)
+      check "the malformed provider driver is stopped exactly once" . (==1) =<< readIORef malformedStops
       check "only the in-flight record and latest adopted record reach persistence" . (==["first","latest"]) =<< readIORef attempts
       saved<-decodeStrict' <$> BS.readFile path
       check "normal shutdown leaves the latest adopted record on disk"
